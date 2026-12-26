@@ -1045,4 +1045,40 @@ mod tests {
         assert!(got.is_empty(), "{got:?}");
         assert_eq!(got.skipped_unknown_root, 1);
     }
+
+    /// Record a copy of the rig's row at `rel/name`; its path.
+    fn record(rig: &Rig, root: &str, rel: &str, name: &str) -> String {
+        let path = rig.path(&format!("{rel}/{name}"));
+        rig.db
+            .record_snapshot_target(rig.id, &rig.path(root), &path)
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn a_recorded_copy_in_another_directory_of_a_verified_target_is_looked_at() {
+        let rig = Rig::new();
+        record(&rig, "a", "a/old", SNAP);
+        let copy = rig.copy_in("a/old");
+        assert_kept(&rig, &rig.plan(), &format!("there is a copy at {copy}"));
+        std::fs::remove_dir(copy).unwrap();
+        apply(&rig.db, &rig.plan()).unwrap();
+        assert_eq!(rig.row_path(), None);
+    }
+
+    #[test]
+    fn a_recorded_path_that_is_not_the_snapshot_keeps_the_row() {
+        let rig = Rig::new();
+        record(&rig, "a", "a/nvme", "home.20261224T0308");
+        assert_kept(&rig, &rig.plan(), "under no configured target");
+    }
+
+    #[test]
+    fn a_copy_recorded_on_an_unverified_target_is_never_the_new_name() {
+        let mut rig = Rig::new();
+        record(&rig, "b", "b/nvme", SNAP);
+        rig.copy_in("b/nvme");
+        rig.verified.roots.pop();
+        assert_kept(&rig, &rig.plan(), "target b is not mounted");
+    }
 }
