@@ -89,7 +89,8 @@
 //! is not what it will see there, so it is unknown — a unit tree under one
 //! may hold any unit. A word that is not there, and nowhere boot could see
 //! another, is nothing to run. One exception under `/run`: what the image's
-//! own `tmpfiles.d` makes there — one plain `f`/`f+`/`d` line, nothing else
+//! own `tmpfiles.d` makes there — one plain `f`/`f+`/`d` line (a file may have
+//! one `w+` line appending to it), nothing else
 //! naming it, a parent or a glob matching it ([`tmpfiles`]) — is read as the
 //! file (a script too) or directory it makes, on the limit below for what a
 //! running system puts in place. Another under a mount point: a program,
