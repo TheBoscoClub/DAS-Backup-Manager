@@ -1117,6 +1117,8 @@ struct ScrubTargetView {
     /// The attempt's bytes and counters were never read (bd
     /// DAS-Backup-Manager-su1b.22): shown as `unknown`, never as a 0.
     figures_unknown: bool,
+    /// The attempt ended with its duration never measured (bd su1b.35).
+    duration_unknown: bool,
     counters_summary: Option<String>,
     /// Extra error detail for the "error" source (a read failure that is
     /// neither "state entry present" nor "no record at all").
@@ -1137,6 +1139,7 @@ impl ScrubTargetView {
             duration_secs: None,
             bytes_scrubbed: None,
             figures_unknown: false,
+            duration_unknown: false,
             counters_summary: None,
             detail: None,
         }
@@ -1153,6 +1156,7 @@ impl ScrubTargetView {
                 (_, Some("paused")) => "PAUSED",
                 (_, Some("interrupted")) => "INTERRUPTED",
                 (Some(true), _) => "OK",
+                (None, Some("finished")) => "UNPROVEN",
                 (Some(false), Some("aborted")) => "ABORTED",
                 (Some(false), Some("canceled")) => "CANCELED",
                 (Some(false), Some("finished")) => "ERRORS",
@@ -1273,7 +1277,7 @@ fn build_scrub_target_view(
     if let Some(fs) = state.and_then(|s| s.filesystems.get(&fsuuid)) {
         view.source = "state";
         view.outcome = Some(fs.last_attempt.effective_outcome());
-        view.last_success_epoch = fs.last_success_epoch;
+        view.last_success_epoch = fs.proven_success_epoch();
         if fs.last_attempt.is_in_progress() {
             // Written before the scrub began, or when it paused for a backup
             // (bd DAS-Backup-Manager-su1b.2): it has no result yet, and the
@@ -1289,9 +1293,10 @@ fn build_scrub_target_view(
             view.ok = None;
             view.detail = Some(paused_detail(&fs.last_attempt));
         } else {
-            view.ok = Some(fs.last_attempt.ok);
+            view.ok = (!fs.last_attempt.is_unproven()).then_some(fs.last_attempt.ok);
             view.finished_epoch = Some(fs.last_attempt.finished_epoch);
-            view.duration_secs = Some(fs.last_attempt.duration_secs);
+            view.duration_secs = fs.last_attempt.known_duration();
+            view.duration_unknown = view.duration_secs.is_none();
             view.figures_unknown = fs.last_attempt.counters_unknown;
             view.bytes_scrubbed = (!view.figures_unknown).then_some(fs.last_attempt.bytes_scrubbed);
             view.counters_summary = Some(fs.last_attempt.counters_summary());
@@ -1306,7 +1311,7 @@ fn build_scrub_target_view(
         Ok(record) => {
             view.source = "btrfs";
             view.outcome = Some(record.outcome().as_str().to_string());
-            view.ok = Some(record.is_clean());
+            view.ok = (!record.is_unproven()).then_some(record.is_clean());
             view.finished_epoch = Some(record.finished_epoch());
             if record.is_clean() {
                 view.last_success_epoch = Some(record.finished_epoch());
@@ -1406,7 +1411,13 @@ fn format_scrub_status(views: &[ScrubTargetView], config: &Config) -> String {
         let duration = v
             .duration_secs
             .map(format_duration_secs)
-            .unwrap_or_else(|| "-".to_string());
+            .unwrap_or_else(|| {
+                if v.duration_unknown {
+                    scrub::UNKNOWN.to_string()
+                } else {
+                    "-".to_string()
+                }
+            });
         out.push_str(&format!(
             "{:<24} {:<15} {:>6} {:>12} {:>10}\n",
             v.label,
@@ -1461,7 +1472,7 @@ fn format_scrub_status(views: &[ScrubTargetView], config: &Config) -> String {
 fn scrub_status_class(word: &str) -> &'static str {
     match word {
         "OK" | "RUNNING" => "OK",
-        "NEVER SCRUBBED" | "PAUSED" | "YIELDED" => "WARN",
+        "NEVER SCRUBBED" | "PAUSED" | "YIELDED" | "UNPROVEN" => "WARN",
         _ => "FAIL",
     }
 }
@@ -5566,6 +5577,7 @@ mod tests {
                         outcome: "finished".into(),
                         ok,
                         finished_epoch: 1_785_000_100,
+                        bytes_scrubbed: 4096,
                         ..Default::default()
                     },
                 },
@@ -5635,6 +5647,7 @@ mod tests {
                     outcome: "finished".into(),
                     ok: true,
                     finished_epoch: 1_785_000_100,
+                    bytes_scrubbed: 4096,
                     ..Default::default()
                 },
             },
@@ -5643,6 +5656,39 @@ mod tests {
         let shown = format_scrub_status(&[v], &config);
         assert!(!shown.contains("NEEDS ATTENTION"), "{shown}");
         assert!(shown.contains("\nRESULT\n"), "{shown}");
+    }
+
+    /// bd su1b.35: an interrupted attempt whose duration was never read says
+    /// `unknown` in the table and `null` in JSON, not `0m 0s`.
+    #[test]
+    fn status_says_unknown_for_a_duration_never_read() {
+        let uuid = "99999999-9999-9999-9999-999999999999";
+        let config = test_config(&[("cut-target", uuid)]);
+        let mut state = scrub::ScrubState::default();
+        state.filesystems.insert(
+            uuid.into(),
+            scrub::FsState {
+                target_label: "cut-target".into(),
+                mountpoint: "/mnt/cut-target".into(),
+                last_success_epoch: None,
+                last_attempt: scrub::AttemptState {
+                    outcome: "interrupted".into(),
+                    finished_epoch: 1_785_000_100,
+                    counters_unknown: true,
+                    ..Default::default()
+                },
+            },
+        );
+        let v = build_scrub_target_view(&config, "cut-target", Some(&state));
+        assert_eq!(v.duration_secs, None);
+        assert!(scrub_target_json(&v).contains("\"duration_secs\":null"));
+        let shown = format_scrub_status(&[v], &config);
+        assert!(!shown.contains("0m 0s"), "{shown}");
+        let row = shown
+            .lines()
+            .find(|l| l.starts_with("cut-target "))
+            .expect("a table row");
+        assert!(row.trim_end().ends_with(scrub::UNKNOWN), "{shown}");
     }
 
     /// bd 3gzs.11: bytes scrubbed are shown when measured and withheld when the
@@ -5672,6 +5718,33 @@ mod tests {
         };
         assert_eq!(view_of(false).bytes_scrubbed, Some(4096));
         assert_eq!(view_of(true).bytes_scrubbed, None);
+    }
+
+    /// bd DAS-Backup-Manager-nsvh: a success filed for a scrub that read
+    /// nothing is UNPROVEN in `scrub status`, with no age taken from it.
+    #[test]
+    fn a_filed_success_with_nothing_scrubbed_is_unproven() {
+        let uuid = "66666666-6666-6666-6666-666666666666";
+        let config = test_config(&[("empty-read", uuid)]);
+        let mut state = scrub::ScrubState::default();
+        state.filesystems.insert(
+            uuid.into(),
+            scrub::FsState {
+                target_label: "empty-read".into(),
+                mountpoint: "/mnt/empty-read".into(),
+                last_success_epoch: Some(900_000),
+                last_attempt: scrub::AttemptState {
+                    outcome: "finished".into(),
+                    ok: true,
+                    finished_epoch: 900_000,
+                    ..Default::default()
+                },
+            },
+        );
+        let v = build_scrub_target_view(&config, "empty-read", Some(&state));
+        assert_eq!(v.status_word(), "UNPROVEN");
+        assert_eq!((v.ok, v.last_success_epoch), (None, None));
+        assert_eq!(scrub_status_class(v.status_word()), "WARN");
     }
 
     /// A pass the signal stopped is INTERRUPTED in the table whatever its `ok`.
@@ -5914,6 +5987,7 @@ t_resumed:0|duration:120|canceled:0|finished:1\n"
             yields: Vec::new(),
             pending_yield: None,
             paused: None,
+            stopped: Vec::new(),
             interruption_record_read: false,
         }
     }

@@ -262,7 +262,7 @@ pub fn scrub_health_for(
         // failure. A WARN while it lasts; only the age of the last success
         // can make it a FAIL, as it would any other day.
         let age = fs
-            .last_success_epoch
+            .proven_success_epoch()
             .map(|t| age_days_between(now_epoch, t));
         return ScrubHealth {
             status: match age {
@@ -270,7 +270,7 @@ pub fn scrub_health_for(
                 _ => ScrubHealthStatus::Warn,
             },
             fsuuid: None,
-            last_success_epoch: fs.last_success_epoch,
+            last_success_epoch: fs.proven_success_epoch(),
             age_days: age,
             last_outcome: Some("paused".to_string()),
             last_ok: None,
@@ -280,6 +280,23 @@ pub fn scrub_health_for(
                 attempt.yielded_epoch,
                 attempt.yielded_to.clone().unwrap_or_default(),
             )),
+        };
+    }
+    if attempt.is_unproven() {
+        // Finished having read nothing (bd DAS-Backup-Manager-nsvh): a WARN,
+        // never OK; only the age of the last proven success can make it FAIL.
+        let success = fs.proven_success_epoch();
+        let age = success.map(|t| age_days_between(now_epoch, t));
+        return ScrubHealth {
+            status: match age {
+                Some(a) if a > i64::from(fail_age_days) => ScrubHealthStatus::Fail,
+                _ => ScrubHealthStatus::Warn,
+            },
+            last_success_epoch: success,
+            age_days: age,
+            last_outcome: Some(UNPROVEN.to_string()),
+            error_total: attempt.error_total_known(),
+            ..ScrubHealth::not_applicable()
         };
     }
     if !attempt.ok && !running_now {
@@ -294,9 +311,9 @@ pub fn scrub_health_for(
         return ScrubHealth {
             status: ScrubHealthStatus::Fail,
             fsuuid: None,
-            last_success_epoch: fs.last_success_epoch,
+            last_success_epoch: fs.proven_success_epoch(),
             age_days: fs
-                .last_success_epoch
+                .proven_success_epoch()
                 .map(|t| age_days_between(now_epoch, t)),
             last_outcome: Some(attempt.effective_outcome()),
             last_ok: Some(false),
@@ -309,7 +326,7 @@ pub fn scrub_health_for(
     // Latest attempt passed clean. Age off `last_success_epoch` — set by the
     // engine whenever `ok`, and the field the config thresholds are
     // documented against — never off `attempt.finished_epoch` directly.
-    let Some(success_epoch) = fs.last_success_epoch else {
+    let Some(success_epoch) = fs.proven_success_epoch() else {
         // Defensive: `ok == true` should always carry a `last_success_epoch`
         // (the engine sets both together in `merge_pass_into_state`), but a
         // health check must never trust that invariant blindly — fall back
@@ -336,6 +353,9 @@ pub fn scrub_health_for(
         paused: None,
     }
 }
+
+/// [`ScrubHealth::last_outcome`] of a scrub that read nothing.
+const UNPROVEN: &str = "unproven";
 
 /// The health line of a scrub paused by hand (bd DAS-Backup-Manager-su1b.15):
 /// since when, for how long, by whom, and how to resume it.
@@ -1430,6 +1450,13 @@ pub fn get_health_with(
             ScrubHealthStatus::Warn if scrub_health.paused.is_some() => {
                 warnings.push(paused_scrub_line(&target.label, &scrub_health, now_epoch))
             }
+            ScrubHealthStatus::Warn if scrub_health.last_outcome.as_deref() == Some(UNPROVEN) => {
+                warnings.push(format!(
+                    "Target '{}': {}",
+                    target.label,
+                    scrub::UNPROVEN_WHY
+                ))
+            }
             ScrubHealthStatus::Warn => warnings.push(format!(
                 "Target '{}': last successful scrub is {} day(s) old (warn threshold {}d)",
                 target.label,
@@ -2508,6 +2535,31 @@ Overall:
                 messages: Vec::new(),
                 ..Default::default()
             },
+        }
+    }
+
+    /// bd DAS-Backup-Manager-nsvh: "finished" with nothing scrubbed is a
+    /// warning that says nothing about the data, whether an earlier version
+    /// filed it as a success or this one filed it as not ok.
+    #[test]
+    fn scrub_health_nothing_scrubbed_is_a_warn_and_never_the_last_success() {
+        let mut old = fs_state_clean(0);
+        old.last_attempt.bytes_scrubbed = 0;
+        let h = scrub_health_for(Some(&old), NOW, 45, 75);
+        assert_eq!(h.status, ScrubHealthStatus::Warn);
+        assert_eq!((h.last_success_epoch, h.age_days), (None, None));
+        assert_eq!(h.last_outcome.as_deref(), Some("unproven"));
+        assert_eq!(h.last_ok, None);
+
+        for (age, status) in [
+            (10, ScrubHealthStatus::Warn),
+            (100, ScrubHealthStatus::Fail),
+        ] {
+            let mut new = fs_state_bad_latest("finished", 0, Some(age));
+            new.last_attempt.bytes_scrubbed = 0;
+            let h = scrub_health_for(Some(&new), NOW, 45, 75);
+            assert_eq!(h.status, status);
+            assert_eq!(h.age_days, Some(age));
         }
     }
 

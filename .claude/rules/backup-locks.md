@@ -76,7 +76,8 @@ Detail per section: `.claude/docs/rules-reference/backup.md` §Maintenance Inter
   a process holding a file there open for writing (fdinfo `O_WRONLY`/`O_RDWR`, a shared writable map, a use
   that cannot be read) → never signalled, the target refused, the holders named; PID 1, a kernel thread,
   the job or an ancestor → refused; else SIGTERM, 10 s, SIGKILL, 5 s, the start time read again before each
-  signal, every signal named in the job's log (the script's report row too). Never in a test build.
+  signal, every signal named in the job's log (the script's report row too; the scrub report's
+  `PROCESSES STOPPED` rows, `ProgressCallback::on_stopped`, bd `su1b.32`). Never in a test build.
   btrfs maintenance on it (`exclusive_operation` not `none`, a running scrub, a `btrfs`/`btrbk` process) → a
   writer: refused. A cwd/root/exe counts by its mount id (statx), never its path. A dry run (`--report-only`,
   `ensure_targets_mounted_dry_run`) → says "would stop"/"would unmount", touches nothing; such a target is not mounted.

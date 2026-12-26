@@ -1414,20 +1414,42 @@ fn clear_logged(
     match crate::holders::clear_holders(&env, mounts) {
         Ok(done) => {
             say(&done.lines);
-            Ok(done
+            let sent: Vec<String> = done
                 .signalled
                 .iter()
                 .map(|(pid, sig, cmd)| {
                     let who = done.who.get(pid).map_or("", String::as_str);
                     format!("{} to pid {pid} ({cmd}; {who})", sig.name())
                 })
-                .collect())
+                .collect();
+            progress.on_stopped(&sent);
+            Ok(sent)
         }
         Err(r) => {
             say(&r.lines);
+            progress.on_stopped(&signals_in(&r.lines));
             Err(r.why)
         }
     }
+}
+
+/// The signals a refusal had already sent, read from its `signal` rows (a
+/// refusal carries no list of them), in the words of a clearing that went
+/// through (bd DAS-Backup-Manager-su1b.32).
+fn signals_in(lines: &[String]) -> Vec<String> {
+    let prefix = crate::holders::row("signal", "");
+    lines
+        .iter()
+        .filter_map(|l| l.strip_prefix(&prefix))
+        .filter(|l| !l.contains(" not sent: "))
+        .map(|l| {
+            let l = l.replacen(" pid ", " to pid ", 1);
+            match l.rsplit_once(", user ") {
+                Some((process, who)) => format!("{process}; user {who}"),
+                None => l,
+            }
+        })
+        .collect()
 }
 
 /// Each of `mounts` as two aligned rows (bd DAS-Backup-Manager-3gzs.14): the
@@ -4172,9 +4194,13 @@ mod tests {
         stages: Mutex<Vec<(String, u64)>>,
         steps: Mutex<Vec<(u64, u64, String)>>,
         logs: Mutex<Vec<(LogLevel, String)>>,
+        stopped: Mutex<Vec<String>>,
     }
 
     impl ProgressCallback for Recorder {
+        fn on_stopped(&self, sent: &[String]) {
+            self.stopped.lock().unwrap().extend_from_slice(sent);
+        }
         fn on_stage(&self, stage: &str, total_steps: u64) {
             self.stages
                 .lock()
@@ -6149,6 +6175,30 @@ mod tests {
             notes[0].detail.contains("SIGTERM to pid 310 (bash;"),
             "{notes:?}"
         );
+    }
+
+    /// Every signal a clearing sends is handed to the job's progress, also
+    /// when it then refuses (bd su1b.32).
+    #[test]
+    fn a_clearing_hands_every_signal_to_the_jobs_progress() {
+        for (survives, signals) in [(false, 1), (true, 2)] {
+            let scratch = Scratch::new();
+            let (config, mut host, runner, _mnt) =
+                raid1_mounted_by_udisks(&scratch, reader_at(300, "/run/media/u/das/a"));
+            if survives {
+                host.survive = vec![300];
+            }
+            let progress = Recorder::default();
+            let result = host.mount_targets(&config, &progress, &runner);
+            assert_eq!(result.is_err(), survives);
+            let got = progress.stopped.lock().unwrap().clone();
+            assert_eq!(got.len(), signals, "{got:?}");
+            assert!(
+                got[0].starts_with("SIGTERM to pid 300 (dolphin; user ")
+                    && got[0].ends_with("unit session-2.scope)"),
+                "{got:?}"
+            );
+        }
     }
 
     /// A process writing to it is never signalled: nothing of the other

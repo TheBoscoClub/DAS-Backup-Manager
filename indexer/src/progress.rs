@@ -34,6 +34,11 @@ pub trait ProgressCallback: Send + Sync {
     /// Log message at the given level.
     fn on_log(&self, level: LogLevel, message: &str);
 
+    /// Processes a mount clearing stopped, each as `SIGTERM to pid 300
+    /// (command; user u, unit s)`, for a job that reports them (bd
+    /// DAS-Backup-Manager-su1b.32). Already said by [`Self::on_log`].
+    fn on_stopped(&self, _sent: &[String]) {}
+
     /// Operation completed.
     fn on_complete(&self, success: bool, summary: &str);
 

@@ -3665,6 +3665,18 @@ with whom it yielded to and when, and
 judges it by the age of the last success while its process lives in this
 boot; one whose process is gone reads as interrupted.
 .PP
+A process the stop policy (see
+.BR "backup clear\-target" )
+stops so that a filesystem can be mounted is named in the pass report and in
+what
+.B "scrub run"
+prints: its pid, command, user, unit and signal, in a
+.B WARN
+line and under
+.BR "PROCESSES STOPPED" ,
+in the backup report's row form. A report with one never reads
+.BR "ALL SCRUBS COMPLETED CLEANLY" .
+.PP
 .B btrdasd scrub run
 .RB [ \-\-config
 .IR PATH ]
@@ -3707,16 +3719,32 @@ is a scrub ended by
 .BR "btrdasd scrub pause" :
 the line says since when and by whom; it is resumable and not a failure.
 .PP
+.B UNPROVEN
+is a scrub that finished with no errors having read nothing (0 bytes
+scrubbed; a filesystem in use holds data or tree blocks to read). It is a warning, not a failure and not a clean scrub: no age is taken
+from it, the pass report reads
+.B "COMPLETED WITH WARNINGS"
+(unless something failed), a paused pass scrubs that filesystem again, and a
+scrub owed after a degraded period stays owed.
+.B "btrdasd health"
+warns, and fails once the last proven success is older than
+.BR fail_age_days .
+.PP
 An
 .B INTERRUPTED
-pass shows the error counters its btrfs status record held at the
-interruption. When that record could not be read, or is not this run's, the
-byte count and
+pass shows the error counters, byte count and duration its btrfs status record
+held at the interruption (for a resumed scrub the duration covers the whole
+scrub). When that record could not be read, or is not this run's, the byte
+count, the duration and
 .B errors=
 read
 .BR unknown :
 never 0 and never
 .BR "no errors" .
+A duration never measured is
+.B null
+in
+.BR \-\-json .
 .PP
 .B btrdasd scrub status
 .RB [ \-\-config

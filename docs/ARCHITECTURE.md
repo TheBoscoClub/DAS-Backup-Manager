@@ -464,11 +464,14 @@ of letting it wait:
   leaves those filesystems out (`labels_already_scrubbed`: a log line each, a `DONE` report row) and so
   begins at the paused one. Anything doubtful scrubs: no marker, a stale one, a clock gone back, an
   unreadable state file, a UUID that cannot be resolved.
-- *Unread figures* (bd `DAS-Backup-Manager-su1b.22`): an `interrupted` attempt files the counters and bytes its
+- *Unread figures* (bd `DAS-Backup-Manager-su1b.22`): an `interrupted` attempt files the counters, bytes and duration its
   btrfs status record held at the interruption (the record must be this run's, the same freshness anchor as a
   finished pass). A record that is missing, unreadable or stale, and every `paused` attempt, files
   `counters_unknown: true` (counters and `bytes_scrubbed` are then placeholders, absent in older files = measured):
   `scrub status` and the report print `unknown`, health's `error_total` is `null`, never 0 or "no errors".
+  The duration comes from the same record (bd `DAS-Backup-Manager-su1b.35`). No key marks it unread:
+  `duration_secs` stays a number for every reader, and a 0 is a measurement only under an outcome read from a
+  record (`finished`, `canceled`, `aborted`); under any other it reads `unknown` (`--json`: `null`).
 - *In the GUI* (bd `DAS-Backup-Manager-su1b.18`): the Health dashboard's Drives tab has **Pause Scrub** (offered
   while a target's latest attempt reads `running` or `yielded`) and **Resume Scrub** (offered while one reads
   `paused`). They call the helper's `ScrubPause` / `ScrubResume`, which call `pause_pass_at` /
@@ -489,6 +492,9 @@ of letting it wait:
 reports per-filesystem age (days since the last `finished`, zero-error scrub), WARN/FAIL against
 `[scrub].warn_age_days` / `fail_age_days`, and an immediate FAIL for any aborted/canceled/errored
 latest attempt or nonzero error counter — regardless of how recent or clean an earlier success was.
+A `finished`, error-free attempt that read 0 bytes is **unproven** (bd `DAS-Backup-Manager-nsvh`): WARN, never
+OK, and no success age is taken from it, including one an earlier version filed as a success; `scrub status`
+shows `UNPROVEN` and the pass report reads `COMPLETED WITH WARNINGS` when nothing failed.
 A scrub is recorded `running` (pid and boot id) before it starts and replaced by its result as soon as
 its filesystem is done; a pass caught by SIGTERM/SIGINT/SIGHUP stops its `btrfs scrub`, records
 `interrupted` with the signal, skips the remaining targets, unmounts, and dies of that signal, so the

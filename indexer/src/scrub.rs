@@ -196,8 +196,17 @@
 //!   the optional `counters_unknown: true` marks `bytes_scrubbed`,
 //!   `error_total` and `counters` as placeholders: readers print `unknown`,
 //!   never 0 or "no errors". Absent (older files) means measured.
+//! * `last_attempt.duration_secs` is a measurement when above 0, or when
+//!   `outcome` is `finished`, `canceled` or `aborted`; otherwise a 0 means
+//!   never measured (bd DAS-Backup-Manager-su1b.35), shown as `unknown`.
 //!   `ok` is the single authoritative pass/fail bit: `outcome == "finished"`
-//!   **and** no error counters **and** no engine-level errors.
+//!   **and** no error counters **and** no engine-level errors **and**
+//!   `bytes_scrubbed` above zero.
+//! * A `finished`, error-free attempt with `bytes_scrubbed` 0 is **unproven**
+//!   (bd DAS-Backup-Manager-nsvh): a filesystem in use has blocks to read,
+//!   so nothing was read. It is a warning, not a failure, and not a success:
+//!   readers never take a last success from it (older files filed it `ok`,
+//!   with `last_success_epoch` at its finish; [`FsState::proven_success_epoch`]).
 //! * `paused_pass` (optional, bd DAS-Backup-Manager-su1b.24) is present only
 //!   while a pass ended by `btrdasd scrub pause` waits to be resumed:
 //!   `origin_epoch` (its first part's start), `paused_epoch`, and `finished`
@@ -595,7 +604,17 @@ impl ScrubStatusRecord {
     /// True only for a completed scrub with no damage counters — the single
     /// gate that the 2026-05-24 aborted record has to fail.
     pub fn is_clean(&self) -> bool {
-        self.outcome() == ScrubOutcome::Finished && !self.counters().has_errors()
+        self.outcome() == ScrubOutcome::Finished
+            && !self.counters().has_errors()
+            && self.bytes_scrubbed() > 0
+    }
+
+    /// Finished with no damage counted and nothing read: it proves nothing
+    /// (bd DAS-Backup-Manager-nsvh).
+    pub fn is_unproven(&self) -> bool {
+        self.outcome() == ScrubOutcome::Finished
+            && !self.counters().has_errors()
+            && self.bytes_scrubbed() == 0
     }
 }
 
@@ -1384,6 +1403,16 @@ impl AttemptState {
         }
     }
 
+    /// A `finished` attempt with no errors that read nothing, whatever `ok`
+    /// says (an earlier version filed it `true`; bd DAS-Backup-Manager-nsvh).
+    pub fn is_unproven(&self) -> bool {
+        self.outcome == "finished"
+            && !self.counters_unknown
+            && self.error_total == 0
+            && self.messages.is_empty()
+            && self.bytes_scrubbed == 0
+    }
+
     /// Whether this record says the pass is in progress: `running`
     /// (scrubbing now) or `yielded` (paused for a backup, waiting to resume;
     /// bd DAS-Backup-Manager-su1b.2).
@@ -1418,6 +1447,10 @@ impl AttemptState {
     }
 }
 
+/// What an unproven result says (bd DAS-Backup-Manager-nsvh).
+pub const UNPROVEN_WHY: &str =
+    "the scrub finished having read nothing, so the data is not proven clean";
+
 /// What a reader prints for a figure that was never measured.
 pub const UNKNOWN: &str = "unknown";
 
@@ -1431,6 +1464,16 @@ pub struct FsState {
     #[serde(default)]
     pub last_success_epoch: Option<i64>,
     pub last_attempt: AttemptState,
+}
+
+impl FsState {
+    /// [`Self::last_success_epoch`], unless it is the finish of an unproven
+    /// attempt (bd DAS-Backup-Manager-nsvh): that success was never one.
+    pub fn proven_success_epoch(&self) -> Option<i64> {
+        let unproven = self.last_attempt.is_unproven()
+            && self.last_success_epoch == Some(self.last_attempt.finished_epoch);
+        self.last_success_epoch.filter(|_| !unproven)
+    }
 }
 
 /// The whole state file. See the module docs for the schema contract.
@@ -1538,7 +1581,12 @@ pub fn labels_already_scrubbed_in(
         .into_iter()
         .filter(|label| {
             let done = resolve_target_fsuuid(config, label).is_ok_and(|uuid| {
-                marker.finished.contains(&uuid) && !raid_record_may_owe_scrub(record_dir, &uuid)
+                marker.finished.contains(&uuid)
+                    && !raid_record_may_owe_scrub(record_dir, &uuid)
+                    && !state
+                        .filesystems
+                        .get(&uuid)
+                        .is_some_and(|f| f.last_attempt.is_unproven())
             });
             if done {
                 progress.on_log(
@@ -1701,6 +1749,7 @@ fn next_paused_pass(prior: Option<PausedPass>, pass: &ScrubPass) -> Option<Pause
             && r.interrupted_by.is_none()
             && r.errors.is_empty()
             && r.outcome == Some(ScrubOutcome::Finished)
+            && !r.unproven()
             && !r.fsuuid.is_empty();
         if scrubbed && !finished.contains(&r.fsuuid) {
             finished.push(r.fsuuid.clone());
@@ -1731,7 +1780,7 @@ fn merge_result_into_state(
         let prior_success = state
             .filesystems
             .get(&result.fsuuid)
-            .and_then(|f| f.last_success_epoch);
+            .and_then(FsState::proven_success_epoch);
         let last_success_epoch = if ok {
             Some(if result.finished_epoch > 0 {
                 result.finished_epoch
@@ -1865,6 +1914,9 @@ pub struct ScrubFsResult {
     /// Set when a pause request ended the pass while this filesystem's scrub
     /// was stopped for it: filed `paused`, not counted as a failure.
     pub paused: Option<PausedBy>,
+    /// Processes stopped to mount this filesystem, one `SIGTERM to pid N
+    /// (…)` each (bd DAS-Backup-Manager-su1b.32): named in the report.
+    pub stopped: Vec<String>,
     /// Set when an interrupted filesystem's status record was read and
     /// belongs to this run, so `counters` and `bytes_scrubbed` are its
     /// figures as of the interruption (bd DAS-Backup-Manager-su1b.22).
@@ -1893,7 +1945,24 @@ pub struct ScrubYield {
     pub paused_secs: Option<u64>,
 }
 
+impl AttemptState {
+    /// The attempt's wall time, `None` when it was never measured (bd
+    /// DAS-Backup-Manager-su1b.35). `duration_secs` stays a number in the
+    /// file, so every reader, older ones included, still loads it: only an
+    /// outcome read from a fresh status record makes its 0 a measurement.
+    /// For a resumed scrub the record's duration covers the whole scrub.
+    pub fn known_duration(&self) -> Option<u64> {
+        let from_record = matches!(self.outcome.as_str(), "finished" | "canceled" | "aborted");
+        (self.duration_secs > 0 || from_record).then_some(self.duration_secs)
+    }
+}
+
 impl ScrubFsResult {
+    /// As [`AttemptState::known_duration`], before the result is filed.
+    fn known_duration(&self) -> Option<u64> {
+        (self.duration_secs > 0 || self.outcome.is_some()).then_some(self.duration_secs)
+    }
+
     fn new(target_label: &str) -> Self {
         Self {
             target_label: target_label.to_string(),
@@ -1912,6 +1981,7 @@ impl ScrubFsResult {
             yields: Vec::new(),
             pending_yield: None,
             paused: None,
+            stopped: Vec::new(),
             interruption_record_read: false,
         }
     }
@@ -1937,9 +2007,19 @@ impl ScrubFsResult {
         }
     }
 
-    /// A filesystem passed only if it finished, has no damage counters, and
-    /// the engine hit no problems around it.
+    /// A filesystem passed only if it finished, read something, has no damage
+    /// counters, and the engine hit no problems around it.
     pub fn ok(&self) -> bool {
+        self.finished_without_fault() && self.bytes_scrubbed > 0
+    }
+
+    /// Finished with no fault found, but nothing read: neither a pass nor a
+    /// failure (bd DAS-Backup-Manager-nsvh).
+    pub fn unproven(&self) -> bool {
+        self.finished_without_fault() && self.bytes_scrubbed == 0
+    }
+
+    fn finished_without_fault(&self) -> bool {
         self.errors.is_empty()
             && self.outcome == Some(ScrubOutcome::Finished)
             && !self.counters.has_errors()
@@ -1949,6 +2029,8 @@ impl ScrubFsResult {
     pub fn status_word(&self) -> &'static str {
         if self.ok() {
             "OK"
+        } else if self.unproven() {
+            "UNPROVEN"
         } else if self.paused.is_some() {
             "PAUSED"
         } else if self.interrupted_by.is_some() {
@@ -1989,7 +2071,7 @@ impl ScrubPass {
         // A filesystem paused by hand is not a failure (bd DAS-Backup-Manager-su1b.15).
         self.results
             .iter()
-            .filter(|r| !r.ok() && r.paused.is_none())
+            .filter(|r| !r.ok() && !r.unproven() && r.paused.is_none())
             .count()
     }
 
@@ -2493,6 +2575,61 @@ fn describe_failure(result: &ScrubFsResult) -> String {
     }
 }
 
+/// Run `mount` with a progress that keeps, on `result`, every process a
+/// clearing inside it stopped.
+fn mounting_recorded<T>(
+    result: &mut ScrubFsResult,
+    progress: &dyn ProgressCallback,
+    mount: impl FnOnce(&dyn ProgressCallback) -> T,
+) -> T {
+    let recorder = StopRecorder {
+        inner: progress,
+        stopped: std::sync::Mutex::new(Vec::new()),
+    };
+    let out = mount(&recorder);
+    result.stopped.extend(
+        recorder
+            .stopped
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    out
+}
+
+/// A job's progress that also keeps what was stopped, all else passed on.
+struct StopRecorder<'a> {
+    inner: &'a dyn ProgressCallback,
+    stopped: std::sync::Mutex<Vec<String>>,
+}
+
+impl ProgressCallback for StopRecorder<'_> {
+    fn on_stage(&self, stage: &str, total_steps: u64) {
+        self.inner.on_stage(stage, total_steps);
+    }
+    fn on_progress(&self, current: u64, total: u64, message: &str) {
+        self.inner.on_progress(current, total, message);
+    }
+    fn on_throughput(&self, bytes_per_sec: u64) {
+        self.inner.on_throughput(bytes_per_sec);
+    }
+    fn on_log(&self, level: LogLevel, message: &str) {
+        self.inner.on_log(level, message);
+    }
+    fn on_stopped(&self, sent: &[String]) {
+        self.stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(sent);
+        self.inner.on_stopped(sent);
+    }
+    fn on_complete(&self, success: bool, summary: &str) {
+        self.inner.on_complete(success, summary);
+    }
+    fn cancel_token(&self) -> Option<&crate::progress::CancelToken> {
+        self.inner.cancel_token()
+    }
+}
+
 /// Mount, scrub, parse, unmount — one filesystem, under the maintenance lock
 /// `held` proves.
 fn scrub_one_target(
@@ -2530,15 +2667,18 @@ fn scrub_one_target(
     // end-of-pass check (a degraded one shows its absent member missing all
     // its life, its period recorded at the mount; bd su1b.14, review note 1).
     let mut guard_normal = false;
-    match ensure_mounted(
-        &mount_point,
-        &fsuuid,
-        &config.das.mount_opts,
-        guarded,
-        &mut guard_normal,
-        progress,
-        held,
-    ) {
+    let mounted = mounting_recorded(&mut result, progress, |progress| {
+        ensure_mounted(
+            &mount_point,
+            &fsuuid,
+            &config.das.mount_opts,
+            guarded,
+            &mut guard_normal,
+            progress,
+            held,
+        )
+    });
+    match mounted {
         Ok(mounted_by_engine) => result.mounted_by_engine = mounted_by_engine,
         Err(e) => {
             result.errors.push(e);
@@ -2758,6 +2898,7 @@ fn pays_owed_scrub(guarded: bool, result: &ScrubFsResult) -> bool {
         && result.errors.is_empty()
         && result.interrupted_by.is_none()
         && result.outcome == Some(ScrubOutcome::Finished)
+        && result.bytes_scrubbed > 0
         && result.counters.uncorrectable_errors == 0
 }
 
@@ -2805,6 +2946,7 @@ fn take_interrupted_figures(
     }
     result.counters = record.counters();
     result.bytes_scrubbed = record.bytes_scrubbed();
+    result.duration_secs = record.duration_secs();
     result.interruption_record_read = true;
 }
 
@@ -4111,6 +4253,7 @@ struct Segments {
     launched: bool,
     yields: Vec<ScrubYield>,
     errors: Vec<String>,
+    stopped: Vec<String>,
 }
 
 impl Segments {
@@ -4141,6 +4284,7 @@ impl Segments {
         }
         self.launched |= segment.scrub_launched;
         self.errors.extend(segment.errors.iter().cloned());
+        self.stopped.extend(segment.stopped.iter().cloned());
     }
 
     fn paused_secs(&self) -> u64 {
@@ -4180,6 +4324,9 @@ impl Segments {
         let mut errors = self.errors;
         errors.append(&mut last.errors);
         last.errors = errors;
+        let mut stopped = self.stopped;
+        stopped.append(&mut last.stopped);
+        last.stopped = stopped;
         let mut yields = self.yields;
         yields.append(&mut last.yields);
         last.yields = yields;
@@ -4347,6 +4494,8 @@ fn scrub_targets_yielding(
                         r.duration_secs
                     ),
                 );
+            } else if r.unproven() {
+                progress.on_log(LogLevel::Warning, &format!("{label}: {UNPROVEN_WHY}"));
             } else {
                 progress.on_log(
                     LogLevel::Error,
@@ -4697,7 +4846,7 @@ fn record_running(
     let last_success_epoch = state
         .filesystems
         .get(marker.fsuuid)
-        .and_then(|f| f.last_success_epoch);
+        .and_then(FsState::proven_success_epoch);
     state.filesystems.insert(
         marker.fsuuid.to_string(),
         FsState {
@@ -4749,7 +4898,7 @@ fn record_yielded(
     let last_success_epoch = state
         .filesystems
         .get(&mark.fsuuid)
-        .and_then(|f| f.last_success_epoch);
+        .and_then(FsState::proven_success_epoch);
     state.filesystems.insert(
         mark.fsuuid.clone(),
         FsState {
@@ -4846,6 +4995,9 @@ fn attention_block(pass: &ScrubPass) -> String {
     let mut problems: Vec<(&str, String)> =
         pass.errors.iter().map(|e| ("FAILED", e.clone())).collect();
     for result in &pass.results {
+        if let Some(note) = stop_note(result) {
+            problems.push(("WARN", format!("{}: {}", note.label, note.detail)));
+        }
         if let Some(p) = &result.paused {
             problems.push((
                 "PAUSED",
@@ -4855,6 +5007,8 @@ fn attention_block(pass: &ScrubPass) -> String {
                     result.target_label, p.by
                 ),
             ));
+        } else if result.unproven() {
+            problems.push(("WARN", format!("{}: {UNPROVEN_WHY}", result.target_label)));
         } else if !result.ok() {
             problems.push((
                 "FAILED",
@@ -4873,6 +5027,16 @@ fn attention_block(pass: &ScrubPass) -> String {
     r
 }
 
+/// What was stopped to mount one filesystem, as the backup report's note
+/// (bd DAS-Backup-Manager-su1b.32); `None` when nothing was.
+fn stop_note(result: &ScrubFsResult) -> Option<crate::mount::ClearNote> {
+    (!result.stopped.is_empty()).then(|| crate::mount::ClearNote {
+        label: result.target_label.clone(),
+        outcome: crate::mount::ClearOutcome::Stopped,
+        detail: format!("{}: {}", crate::mount::STOPPED, result.stopped.join(", ")),
+    })
+}
+
 /// `RESULT`: one row per filesystem, status first, one clause for why; empty
 /// when the pass had none (a skipped pass).
 fn result_block(pass: &ScrubPass, thin: &str) -> String {
@@ -4889,12 +5053,14 @@ fn result_block(pass: &ScrubPass, thin: &str) -> String {
         .unwrap_or(0);
     let mut r = format!("\nRESULT\n{thin}\n");
     for result in &pass.results {
-        let class = if result.paused.is_some() {
+        let class = if result.paused.is_some() || result.unproven() {
             "WARN"
-        } else if result.ok() {
+        } else if !result.ok() {
+            "FAIL"
+        } else if result.stopped.is_empty() {
             "OK"
         } else {
-            "FAIL"
+            "WARN"
         };
         r.push_str(&format!(
             "  {class:<6}{:<w$} {} (outcome {}, errors {})\n",
@@ -4944,6 +5110,13 @@ pub fn format_scrub_report(pass: &ScrubPass, config: &Config) -> String {
         "SKIPPED (another scrub was running)"
     } else if pass.status == PassStatus::Paused && pass.success() {
         "PAUSED (resumes on `btrdasd scrub resume`)"
+    } else if pass.success()
+        && pass
+            .results
+            .iter()
+            .any(|r| r.unproven() || !r.stopped.is_empty())
+    {
+        "COMPLETED WITH WARNINGS"
     } else if pass.success() {
         "ALL SCRUBS COMPLETED CLEANLY"
     } else {
@@ -4993,7 +5166,9 @@ pub fn format_scrub_report(pass: &ScrubPass, config: &Config) -> String {
             } else {
                 format_bytes(result.bytes_scrubbed)
             },
-            format_duration(result.duration_secs)
+            result
+                .known_duration()
+                .map_or_else(|| UNKNOWN.to_string(), format_duration)
         ));
         r.push_str(&format!(
             "    uuid={} outcome={} errors={}\n",
@@ -5012,6 +5187,20 @@ pub fn format_scrub_report(pass: &ScrubPass, config: &Config) -> String {
              its findings were in that report\n",
             "DONE"
         ));
+    }
+
+    let stops: Vec<String> = pass
+        .results
+        .iter()
+        .filter_map(stop_note)
+        .map(|note| note.row())
+        .collect();
+    if !stops.is_empty() {
+        r.push_str(&format!("\nPROCESSES STOPPED\n{thin}\n"));
+        for row in &stops {
+            r.push_str(row);
+            r.push('\n');
+        }
     }
 
     let yields: Vec<String> = pass
@@ -5603,6 +5792,29 @@ mod tests {
             std::os::unix::fs::symlink(&target, devices.join(m.entry)).unwrap();
         }
         root
+    }
+
+    /// bd DAS-Backup-Manager-su1b.9: a `prio_aging_expire` that is there but
+    /// cannot be read (a directory in its place) says so, not "without".
+    #[test]
+    fn an_unreadable_prio_aging_expire_is_said_to_be_unreadable() {
+        let root = fake_sysfs(&[member("sdi1", "sdi", Some(MQ), None)]);
+        let devices = root.path().join("fs/btrfs").join(FS).join("devices");
+        let part = fs::canonicalize(devices.join("sdi1")).unwrap();
+        fs::create_dir(
+            part.parent()
+                .unwrap()
+                .join("queue/iosched/prio_aging_expire"),
+        )
+        .unwrap();
+        let choice = choose_scrub_io_class(root.path(), FS);
+        assert!(
+            choice
+                .why
+                .starts_with("sdi: cannot read prio_aging_expire: "),
+            "{}",
+            choice.why
+        );
     }
 
     #[test]
@@ -7653,6 +7865,7 @@ mod interrupted_pass_tests {
         let clean = || {
             let mut r = ScrubFsResult::new("pair");
             r.outcome = Some(ScrubOutcome::Finished);
+            r.bytes_scrubbed = 4096;
             r
         };
         assert!(pays_owed_scrub(true, &clean()));
@@ -7767,6 +7980,56 @@ mod interrupted_pass_tests {
         assert_eq!(stale.counters, ScrubCounters::default());
     }
 
+    /// bd su1b.35: the record that holds the counters holds the duration.
+    #[test]
+    fn an_interrupted_attempt_takes_the_duration_of_its_status_record() {
+        let mut record = damaged_record(1_000_000);
+        record.devices[0].duration_secs = 13;
+        let mut r = interrupted_result();
+        take_interrupted_figures(&mut r, Ok(record), 1_000_000);
+        let a = filed(&r);
+        assert_eq!((a.duration_secs, a.known_duration()), (13, Some(13)));
+    }
+
+    /// bd su1b.35: with no usable record the duration is unknown, in the
+    /// state file's readers and in the report, never 0 s; a finished
+    /// scrub's 0 is a measurement. No key is added to the state file, so an
+    /// old file reads the same way and an old reader still loads a new one.
+    #[test]
+    fn an_unmeasured_duration_is_unknown_never_zero() {
+        let mut stale = interrupted_result();
+        take_interrupted_figures(&mut stale, Ok(damaged_record(500_000)), 1_000_000);
+        assert_eq!(filed(&stale).known_duration(), None);
+        let attempt = |outcome: &str| AttemptState {
+            outcome: outcome.into(),
+            ..Default::default()
+        };
+        for outcome in ["interrupted", "paused", "error", "running", "yielded"] {
+            assert_eq!(attempt(outcome).known_duration(), None, "{outcome}");
+        }
+        for outcome in ["finished", "canceled", "aborted"] {
+            assert_eq!(attempt(outcome).known_duration(), Some(0), "{outcome}");
+        }
+        let pass = ScrubPass {
+            status: PassStatus::Completed,
+            started_epoch: 1_000_000,
+            finished_epoch: 1_003_000,
+            results: vec![stale],
+            errors: Vec::new(),
+            already_scrubbed: Vec::new(),
+        };
+        let text = format_scrub_report(&pass, &Config::default());
+        // The filesystem's row: status, bytes, duration.
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("  primary ") && l.contains("INTERRUPTED"))
+            .unwrap_or_else(|| panic!("no row: {text}"));
+        assert!(
+            row.ends_with(&format!("{UNKNOWN:<11} {UNKNOWN}")),
+            "{row:?}"
+        );
+    }
+
     /// A paused filesystem has measured nothing yet, and is still no failure.
     #[test]
     fn a_paused_attempt_files_unknown_figures_and_stays_not_a_failure() {
@@ -7850,6 +8113,7 @@ mod interrupted_pass_tests {
         let mut result = ScrubFsResult::new("primary");
         result.fsuuid = "uuid-a".into();
         result.outcome = Some(ScrubOutcome::Finished);
+        result.bytes_scrubbed = 4096;
         result.started_epoch = 1;
         result.finished_epoch = 500;
         record_result_logged(&path, &result, &NullProgress);
@@ -7894,6 +8158,7 @@ mod interrupted_pass_tests {
             ran.lock().unwrap().push(label.to_string());
             let mut r = ScrubFsResult::new(label);
             r.outcome = Some(ScrubOutcome::Finished);
+            r.bytes_scrubbed = 4096;
             r
         };
         let results = drive_pass(&two_target_config(), &NullProgress, &stop, &scrub_one);
@@ -7963,6 +8228,7 @@ mod yield_tests {
         let mut r = ScrubFsResult::new(label);
         r.fsuuid = format!("u-{label}");
         r.outcome = Some(ScrubOutcome::Finished);
+        r.bytes_scrubbed = 4096;
         r.scrub_launched = true;
         r.started_epoch = 1_000;
         r.finished_epoch = 2_000;
@@ -9467,5 +9733,269 @@ mod yield_tests {
         let outcome = pause_pass_at(&p, "tester", Duration::from_secs(5), POLL).unwrap();
         pass.join().unwrap();
         assert_eq!(outcome, PauseOutcome::EndedUnpaused);
+    }
+}
+
+/// A scrub that "finished" having read nothing proves nothing (bd
+/// DAS-Backup-Manager-nsvh): a filesystem in use has blocks to read, so zero
+/// is a reading that was never taken, not a clean result.
+#[cfg(test)]
+mod nothing_scrubbed_tests {
+    use super::*;
+    use crate::progress::NullProgress;
+
+    const FS: &str = "5eed00c1-0000-4000-8000-0000000000c1";
+
+    fn record(data: u64, tree: u64) -> ScrubStatusRecord {
+        parse_scrub_status(
+            &format!(
+                "scrub status:1\n{FS}:1|data_bytes_scrubbed:{data}|tree_bytes_scrubbed:{tree}|\
+                 t_start:1000000|duration:5|canceled:0|finished:1\n"
+            ),
+            FS,
+        )
+        .unwrap()
+    }
+
+    fn result(data: u64, tree: u64) -> ScrubFsResult {
+        let mut r = ScrubFsResult::new("primary");
+        r.fsuuid = FS.into();
+        apply_status_record(&mut r, FS, &record(data, tree), 1_000_000);
+        r
+    }
+
+    fn pass_of(results: Vec<ScrubFsResult>, status: PassStatus) -> ScrubPass {
+        ScrubPass {
+            status,
+            started_epoch: 1_000_000,
+            finished_epoch: 1_000_100,
+            results,
+            errors: Vec::new(),
+            already_scrubbed: Vec::new(),
+        }
+    }
+
+    /// What an earlier version filed for such a record: a success.
+    fn filed_as_success() -> ScrubState {
+        let mut state = ScrubState::default();
+        state.filesystems.insert(
+            FS.into(),
+            FsState {
+                target_label: "primary".into(),
+                mountpoint: "/mnt/primary".into(),
+                last_success_epoch: Some(900_000),
+                last_attempt: AttemptState {
+                    outcome: "finished".into(),
+                    ok: true,
+                    started_epoch: 899_990,
+                    finished_epoch: 900_000,
+                    ..Default::default()
+                },
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn a_finished_record_with_nothing_scrubbed_is_not_clean() {
+        assert!(!record(0, 0).is_clean());
+        let r = result(0, 0);
+        assert!(!r.ok());
+        assert_eq!(r.status_word(), "UNPROVEN");
+        assert!(!pays_owed_scrub(true, &r), "a RAID debt paid by nothing");
+        // An empty filesystem still has its trees: that is a real scrub.
+        assert!(record(0, 262_144).is_clean());
+        assert!(result(0, 262_144).ok());
+    }
+
+    #[test]
+    fn it_refreshes_no_success_age_and_is_scrubbed_again_after_a_pause() {
+        let mut state = ScrubState::default();
+        merge_pass_into_state(
+            &mut state,
+            &pass_of(vec![result(4096, 0)], PassStatus::Completed),
+        );
+        let proven = state.filesystems[FS].last_success_epoch;
+        assert!(proven.is_some());
+        let pass = pass_of(vec![result(0, 0)], PassStatus::Paused);
+        assert_eq!((pass.failed_count(), pass.clean_count()), (0, 0));
+        merge_pass_into_state(&mut state, &pass);
+        assert_eq!(state.filesystems[FS].last_success_epoch, proven);
+        assert!(state.paused_pass.unwrap().finished.is_empty());
+    }
+
+    #[test]
+    fn the_report_warns_and_never_says_all_clean() {
+        let pass = pass_of(vec![result(0, 0)], PassStatus::Completed);
+        let report = format_scrub_report(&pass, &Config::default());
+        assert!(
+            report.contains("Status: COMPLETED WITH WARNINGS"),
+            "{report}"
+        );
+        assert!(!report.contains("ALL SCRUBS"), "{report}");
+        assert!(report.contains("WARN    primary: "), "{report}");
+        assert!(report.contains("WARN  primary UNPROVEN"), "{report}");
+        assert!(report.contains("not proven"), "{report}");
+    }
+
+    #[test]
+    fn a_success_filed_by_an_earlier_version_is_not_carried_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scrub-state.json");
+        save_state_to(&filed_as_success(), &path).unwrap();
+        record_running(
+            &path,
+            &RunningMarker {
+                label: "primary",
+                fsuuid: FS,
+                mountpoint: "/mnt/primary",
+                started_epoch: 1_000_000,
+            },
+            &NullProgress,
+        )
+        .unwrap();
+        assert_eq!(
+            load_state_from(&path).unwrap().filesystems[FS].last_success_epoch,
+            None
+        );
+        let mut state = filed_as_success();
+        let mut failed = result(4096, 0);
+        failed.errors.push("umount failed".into());
+        merge_pass_into_state(&mut state, &pass_of(vec![failed], PassStatus::Completed));
+        assert_eq!(state.filesystems[FS].last_success_epoch, None);
+    }
+
+    #[test]
+    fn a_paused_pass_does_not_leave_out_a_filesystem_with_nothing_scrubbed() {
+        let mut config = Config::default();
+        config.targets.push(crate::config::Target {
+            label: "primary".into(),
+            serial: String::new(),
+            serials: Vec::new(),
+            mount_uuid: Some(FS.into()),
+            mount: "/mnt/primary".into(),
+            role: crate::config::TargetRole::Primary,
+            retention: crate::config::Retention::default(),
+            display_name: String::new(),
+            esp_partuuid: None,
+        });
+        let mut state = filed_as_success();
+        state.paused_pass = Some(PausedPass {
+            origin_epoch: 899_000,
+            paused_epoch: 901_000,
+            finished: vec![FS.into()],
+        });
+        let records = tempfile::tempdir().unwrap();
+        assert!(
+            labels_already_scrubbed_in(&state, &config, 902_000, records.path(), &NullProgress)
+                .is_empty()
+        );
+    }
+}
+
+/// What the leftover stop policy stopped reaches the scrub report (bd
+/// DAS-Backup-Manager-su1b.32), as it reaches the backup's.
+#[cfg(test)]
+mod stopped_process_tests {
+    use super::*;
+    use crate::progress::TestProgress;
+
+    const SENT: &str = "SIGTERM to pid 300 (dolphin; user user, unit session-2.scope)";
+
+    fn scrubbed(label: &str) -> ScrubFsResult {
+        let mut r = ScrubFsResult::new(label);
+        r.fsuuid = format!("u-{label}");
+        r.outcome = Some(ScrubOutcome::Finished);
+        r.bytes_scrubbed = 4096;
+        r
+    }
+
+    fn pass_of(results: Vec<ScrubFsResult>) -> ScrubPass {
+        ScrubPass {
+            status: PassStatus::Completed,
+            started_epoch: 1_000_000,
+            finished_epoch: 1_000_100,
+            results,
+            errors: Vec::new(),
+            already_scrubbed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn what_a_clearing_stops_during_the_mount_is_kept_on_the_result() {
+        let progress = TestProgress::new();
+        let mut result = ScrubFsResult::new("primary");
+        let out = mounting_recorded(&mut result, &progress, |p| {
+            p.on_log(LogLevel::Warning, "said");
+            p.on_stopped(&[SENT.to_string()]);
+            p.on_stopped(&["SIGKILL to pid 301 (tail; user user, unit none)".to_string()]);
+            7
+        });
+        assert_eq!(out, 7);
+        assert_eq!(result.stopped.len(), 2, "{:?}", result.stopped);
+        assert_eq!(result.stopped[0], SENT);
+        assert!(
+            progress
+                .logs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, m)| m == "said")
+        );
+    }
+
+    /// A pause for a backup cuts a filesystem into segments: what either of
+    /// them stopped stays.
+    #[test]
+    fn a_yield_keeps_what_every_segment_stopped() {
+        let mut first = ScrubFsResult::new("primary");
+        first.stopped = vec!["one".into()];
+        let mut last = scrubbed("primary");
+        last.stopped = vec!["two".into()];
+        let mut segments = Segments::default();
+        segments.add(&first);
+        assert_eq!(segments.finish(last).stopped, ["one", "two"]);
+    }
+
+    #[test]
+    fn the_report_names_every_stopped_process_in_the_backup_report_s_row() {
+        let mut clean = scrubbed("primary");
+        clean.stopped = vec![SENT.into()];
+        let mut failed = ScrubFsResult::new("recovery-a");
+        failed.stopped = vec!["SIGKILL to pid 9 (tail; user user, unit none)".into()];
+        failed.errors.push("will not unmount".into());
+        let mut config = Config::default();
+        config.email.enabled = true;
+        config.email.from = "das@example.org".into();
+        config.email.to = "user@example.org".into();
+
+        let mailer = crate::report::RecordingMailer::accepting();
+        let pass = pass_of(vec![clean.clone()]);
+        email_scrub_report(&pass, &config, &TestProgress::new(), &mailer);
+        let sent = format!("{:?}", mailer.sent());
+        assert!(sent.contains("SUCCESS WITH WARNINGS"), "{sent}");
+
+        let report = format_scrub_report(&pass, &config);
+        let row = format!(
+            "  Target primary        WARN  (before the mount: stopped what held it: {SENT})"
+        );
+        assert!(report.lines().any(|l| l == row), "{report}");
+        assert!(
+            report.contains("Status: COMPLETED WITH WARNINGS"),
+            "{report}"
+        );
+        assert!(
+            report.contains("WARN    primary: stopped what held it: "),
+            "{report}"
+        );
+        assert!(report.contains("WARN  primary OK"), "{report}");
+
+        let both = pass_of(vec![clean, failed]);
+        let report = format_scrub_report(&both, &config);
+        assert!(report.contains("Status: FAILURES DETECTED"), "{report}");
+        assert!(report.contains("pid 9 (tail;"), "{report}");
+        assert!(report.contains("pid 300 (dolphin;"), "{report}");
+        // The journal of `btrdasd scrub run` names them too.
+        assert!(format_scrub_run(&both, "completed").contains("pid 300 (dolphin;"));
     }
 }
