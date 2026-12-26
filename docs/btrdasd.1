@@ -3696,6 +3696,18 @@ is a scrub ended by
 .BR "btrdasd scrub pause" :
 the line says since when and by whom; it is resumable and not a failure.
 .PP
+.B UNPROVEN
+is a scrub that finished with no errors having read nothing (0 bytes
+scrubbed; a filesystem always holds tree blocks, so even an empty one reads
+some). It is a warning, not a failure and not a clean scrub: no age is taken
+from it, the pass report reads
+.B "COMPLETED WITH WARNINGS"
+(unless something failed), a paused pass scrubs that filesystem again, and a
+scrub owed after a degraded period stays owed.
+.B "btrdasd health"
+warns, and fails once the last proven success is older than
+.BR fail_age_days .
+.PP
 An
 .B INTERRUPTED
 pass shows the error counters its btrfs status record held at the
