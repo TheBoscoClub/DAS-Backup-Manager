@@ -6,8 +6,8 @@
 # /etc/das-backup/config.toml (btrdasd config derive-recovery). Then, only when
 # the state is older than the data (a night the state pass failed), an
 # incremental index catch-up in the background.
-# Version: 2.1.1
-# Date: 2026-11-21
+# Version: 2.1.2
+# Date: 2026-12-26
 #
 # The live state (bd DAS-Backup-Manager-eg4j.10) is a subvolume at the drive's
 # top level, .das-recovery-state/current: each boot a writable snapshot of the
@@ -104,7 +104,7 @@ LIVE="$LIVE_DIR/current"
 LIVE_NEXT="$LIVE_DIR/next"
 LIVE_PREV="$LIVE_DIR/previous"
 LIVE_FSROOT="/$LIVE_REL/current" # what findmnt must read at the state directory
-HEADER_TEXT='Recovery disk boots take longer than a normal boot: this disk is a 2 TB USB drive, and it prepares the latest backup index and settings before the desktop appears. Do not power off or unplug it while it does this.'
+HEADER_TEXT='Preparing the latest backup index and settings: this takes longer than a normal boot. Do not power off or unplug it.'
 T0=$SECONDS
 PREV_TOTAL=""
 SPLASH=""
@@ -144,6 +144,20 @@ splash_init() {
     PREV_TOTAL=$(sed -n 's/^total=//p' "$TIMINGS" 2>/dev/null | head -1) || :
     [[ "$PREV_TOTAL" =~ ^[123456789][[:digit:]]{0,5}$ ]] || PREV_TOTAL=""
 }
+# splash_text <text>: at most 254 bytes of it. plymouth's client sends nothing
+# at 255 and aborts with a core dump above that (measured on 26.134.222; bd
+# DAS-Backup-Manager-eg4j.11). A cut text ends in "..." and never inside a
+# character.
+splash_text() {
+    local LC_ALL=C t=$1
+    if ((${#t} > 254)); then
+        t=${t:0:251}
+        while [[ "$t" == *[$'\x80'-$'\xbf'] ]]; do t=${t%?}; done
+        [[ "$t" != *[$'\xc0'-$'\xff'] ]] || t=${t%?}
+        t+="..."
+    fi
+    printf '%s' "$t"
+}
 # phase <key> <text>: records when the phase began and shows it. A countdown
 # exists only when the previous boot measured a total (a sane one: 1..999999),
 # only on the working phases, and only while time is left.
@@ -156,7 +170,7 @@ phase() {
         ((left <= 0)) || msg+=" — about $left s remaining, measured at the last boot"
     fi
     say "das-recovery-state-sync: $text"
-    [[ -z "$SPLASH" ]] || "$PLYMOUTH" display-message --text="$msg" 2>/dev/null || :
+    [[ -z "$SPLASH" ]] || "$PLYMOUTH" display-message --text="$(splash_text "$msg")" 2>/dev/null || :
 }
 # measure: each phase's seconds and the total, replacing the previous
 # measurement; called only on a boot that reached "ready".

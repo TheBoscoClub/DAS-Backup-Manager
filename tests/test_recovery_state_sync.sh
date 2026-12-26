@@ -159,6 +159,13 @@ S
 cat >"$BIN/plymouth" <<'S'
 #!/bin/bash
 echo "plymouth $*" >>"$STUB_LOG"
+# As the real client (measured on plymouth 26.134.222, bd eg4j.11): 254 bytes
+# of text are shown, 255 send nothing, 256 and more fail its assertion.
+LC_ALL=C; text=${2#--text=}
+if [[ "${1:-}" == display-message ]] && ((${#text} > 254)); then
+    echo "PLYMOUTH TOO LONG ${#text}" >>"$STUB_LOG"
+    exit 134
+fi
 [[ -z "${STUB_PLYMOUTH_SLOW:-}" || "${1:-}" != display-message ]] || sleep "$STUB_PLYMOUTH_SLOW"
 [[ "${1:-}" != --ping || -z "${STUB_PLYMOUTH_DOWN:-}" ]]
 S
@@ -493,7 +500,7 @@ check "mount (failure): still unmounted on exit" has "$LOG" "umount $R"
 echo "== D9: the splash says what is happening, and why"
 fixture; rm -f "${WORK:?}/timings"; run
 check "d9: exit 0" test "$RC" -eq 0
-check "d9: the header is the spec's sentence" has "$LOG" 'display-message --text=DAS recovery disk, Bay 1. Recovery disk boots take longer than a normal boot: this disk is a 2 TB USB drive, and it prepares the latest backup index and settings before the desktop appears. Do not power off or unplug it while it does this.'
+check "d9: the header says what is happening and what not to do" has "$LOG" 'display-message --text=DAS recovery disk, Bay 1. Preparing the latest backup index and settings: this takes longer than a normal boot. Do not power off or unplug it.'
 check "d9: phases in order" test "$(grep -o 'finding the newest backup\|preparing the configuration\|preparing the backup index\|ready: index from' "$LOG" | tr '\n' '|')" = "finding the newest backup|preparing the configuration|preparing the backup index|ready: index from|"
 check "d9: first boot, no countdown (review focus 4)" test "$(grep -c 'measured at the last boot' "$LOG")" -eq 0
 check "d9: a measurement was written" grep -q '^total=[0-9]' "$WORK/timings"
@@ -511,6 +518,14 @@ check "d9 second boot: the countdown names its measurement" grep -q 'about [0-9]
 # spends a second or two before the first phase; the total, less those
 check "d9 second boot: the first phase shows the whole measured total" grep -Eq 'finding the newest backup — about (40|39|38) s remaining' "$LOG"
 check "d9 second boot: the measurement is replaced, not appended" test "$(grep -c '^total=' "$WORK/timings")" -eq 1
+
+echo "== D9: no message is longer than plymouth takes (bd eg4j.11)"
+fixture; printf 'total=999999\n' >"$WORK/timings"; run
+check "d9 length: exit 0" test "$RC" -eq 0
+check "d9 length: every message of a normal boot fits, with the longest countdown" test "$(grep -c 'PLYMOUTH TOO LONG' "$LOG")" -eq 0
+fixture; sed -i "s/^bay=.*/bay=$(printf 'é%.0s' {1..200})/" "$R/etc/das-backup/recovery-drive"; run
+check "d9 length: a text too long is cut to fit" test "$(grep -c 'PLYMOUTH TOO LONG' "$LOG")" -eq 0
+check "d9 length: ...said to be cut, between characters" grep -qaE -- '--text=DAS recovery disk, Bay é+\.\.\.$' "$LOG"
 
 echo "== D9: plymouth absent or not running costs nothing"
 fixture; run STUB_PLYMOUTH_DOWN=1

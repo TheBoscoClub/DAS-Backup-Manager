@@ -252,6 +252,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A recovery drive's boot shows its progress messages, and no longer dumps core over them** (`das-recovery-state-sync.sh` 2.1.2, bd `DAS-Backup-Manager-eg4j.11`): plymouth's client takes at most 254 bytes of text and aborts above 255, and the fixed header alone was over 200, so almost every message aborted it, three or four core dumps a boot; the header is shorter, and a longer text is cut
+
 - **A recovery drive updated twice in a short time no longer reads STALE** (`recovery-os-vm.sh` 2.8.2, bd `DAS-Backup-Manager-eg4j.41`): with nothing to upgrade pacman logs a start and no finish, as it does for an attempt that failed; the unattended session, which has pacman's exit status, now adds a line to that OS's `pacman.log`, and the reading takes only that line as an applied upgrade
 
 - **What a provision says about itself** (`recovery-os-vm.sh` 2.8.1, bd `DAS-Backup-Manager-eg4j.13`, `eg4j.7`): report text, and time counted as a gap that was not one
