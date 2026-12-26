@@ -1,6 +1,6 @@
 #!/bin/bash
 # recovery-os-vm.sh - update a recovery drive's own OS by booting it in a VM
-# Version: 2.8.0
+# Version: 2.8.1
 # Date: 2026-12-26
 #
 # Each role = "mirror" target (a 2 TB recovery drive) carries a fully
@@ -666,6 +666,7 @@ P_DOCS=()             # provision: the installation's own documents, $LOCAL_DOCS
 LOCAL_DOCS_DIR=""     # provision: where they are, [recovery_os].local_docs_dir as dump-env resolved it (load_targets)
 LOCAL_DOCS_ERROR=""   # ...or why dump-env could not resolve it
 PROVISION_STAMP=""    # provision: the stamp of every *.replaced.<stamp> name
+PROVISION_NEW_STARTED=false # provision: the new OS was started (its first boot)
 PAYLOAD_ISO=""        # provision, session --package: the payload cdrom image, removed at the end
 PACKAGE_FILE=""       # session --package: the das-backup-manager package to install
 PACKAGE_SHA=""        # ...and the sha256 it must have
@@ -992,17 +993,18 @@ disk_sources() {
 # Whether $1 is in the domain's persistent definition. When that cannot be
 # read the answer is yes: the cautious one, since "no" lets the lock go.
 disk_in_definition() {
-    local xml src
+    local xml src found=1
     if ! xml="$(virsh_ dumpxml --inactive "$DOMAIN" 2>&1)"; then
         warn "cannot read $DOMAIN's definition: $xml"
         return 0
     fi
+    # Read to the end: leaving early breaks the writer's pipe.
     while IFS= read -r src; do
         if [[ "$src" == "$1" ]]; then
-            return 0
+            found=0
         fi
     done < <(disk_sources "$xml")
-    return 1
+    return "$found"
 }
 
 current_state() {
@@ -5545,6 +5547,7 @@ cause_text() {
         unmaskable-units) printf 'the boot record names units the guard cannot mask' ;;
         reporter-silent) printf "the guard's reporter went silent" ;;
         slot-not-refreshed) printf 'slot B (the previous kernel set) was not refreshed' ;;
+        package-cdrom-left) printf "the package's cdrom could not be taken out again" ;;
         *) printf 'an unknown cause' ;;
     esac
 }
@@ -6077,6 +6080,8 @@ request_shutdown() {
         sleep "$POLL_SECS"
         SHUTDOWN_SECS=$((SECONDS - start))
         state="$(current_state)"
+        # A look like any other: a slow power-off is not a gap between two.
+        guard_clock_tick "$state"
         if [[ "$state" == "shut off" ]]; then
             log "the recovery OS shut down on request"
             return 0
@@ -7227,15 +7232,16 @@ attach_cdrom() {
 # the definition cannot be read (CDROM_WHY) -- which proves neither an attach
 # nor a detach.
 cdrom_defined() {
-    local xml src
+    local xml src found=1
     if ! xml="$(virsh_ dumpxml --inactive "$DOMAIN" 2>&1)"; then
         CDROM_WHY="cannot read $DOMAIN's definition: $(printable "$xml")"
         return 2
     fi
+    # Read to the end: leaving early breaks the writer's pipe.
     while IFS= read -r src; do
-        [[ "$src" != "$1" ]] || return 0
+        [[ "$src" != "$1" ]] || found=0
     done < <(disk_sources "$xml")
-    return 1
+    return "$found"
 }
 detach_cdrom() {
     local f="$STATE_DIR/$LABEL.cdrom-$2.xml" out=""
@@ -7417,6 +7423,8 @@ provision_install() {
         return 1
     fi
     progress boot ok "the live system's guest agent answers"
+    # The summary's row until the first boot says what its guard did.
+    PROVISION_LIVE_GUARD="booted; its guest agent answered"
     for entry in "${steps[@]}"; do
         read -r name limit fn <<<"$entry"
         if ! run_stage "$name" "$limit" "$("$fn")"; then
@@ -7484,7 +7492,7 @@ guest_until() {
 # the live system's can answer for it), the disk first in the boot order --
 # then the proof, and only after it delete-replaced. 1 when it stopped.
 provision_first_boot() {
-    local live status shot newest synced
+    local live status shot newest synced synced_said
     check_guard off
     if ((J_BOOTS > 0)); then
         live="guard: engaged in the live system"
@@ -7516,6 +7524,7 @@ provision_first_boot() {
     fi
     progress start start "booting the new OS from $DISK"
     start_guarded
+    PROVISION_NEW_STARTED=true
     progress start ok "the new OS is booting"
     if ! wait_guest_ready "$AGENT_SECS" first-boot; then
         provision_halt first-boot
@@ -7545,6 +7554,7 @@ provision_first_boot() {
     newest=${newest%%[[:space:]]*}
     case "$status" in
         "no state snapshot")
+            synced_said="no state yet"
             if [[ "$newest" != none ]]; then
                 provision_stop first-boot "state sync found no state snapshot, but the drive holds $newest"
                 return 1
@@ -7559,6 +7569,7 @@ provision_first_boot() {
         "synced "*)
             synced=${status#synced }
             synced=${synced%%;*}
+            synced_said="state synced from das-state.$synced"
             if [[ "das-state.$synced" != "$newest" ]]; then
                 provision_stop first-boot "state sync says it synced das-state.$synced, but the newest complete state snapshot on the drive is $newest"
                 return 1
@@ -7585,7 +7596,7 @@ provision_first_boot() {
     else
         warn "desktop: kwin_wayland and plasmashell running; no screenshot ($SHOT_WHY)"
     fi
-    progress first-boot ok "kernel $KERNEL, desktop up, no state yet"
+    progress first-boot ok "kernel $KERNEL, desktop up, $synced_said"
     if ! run_stage delete-replaced 600 "$(step_prov_delete_replaced)"; then
         provision_halt delete-replaced
         return 1
@@ -7598,7 +7609,7 @@ provision_first_boot() {
 # Give everything back and say how it ended (every provision that took the
 # lock ends here, or in on_exit).
 provision_giveback() {
-    local undo="" line
+    local undo="" line status kernel capture="none (undo)" needs=""
     check_guard off
     progress giveback start
     trap '' INT TERM HUP
@@ -7626,18 +7637,27 @@ provision_giveback() {
     else
         line="Provisioned $LABEL: back in service only after the next backup run records it (its record must read \"btrbk at boot: no\")"
     fi
+    status="$(session_status)"
+    kernel=${KERNEL:-unknown}
+    [[ "$PROVISION_NEW_STARTED" == true ]] || kernel="not read (the new OS was not booted)"
+    [[ -z "$CAPTURE_FILE" ]] || capture="$(dirname -- "$CAPTURE_FILE")"
+    if [[ "$status" == 5 ]]; then
+        local cause
+        for cause in $(exit5_causes); do needs+="${needs:+; }$(cause_text "$cause")"; done
+        needs=$'\n'"  Needs a look  $needs"
+    fi
     cat <<EOF
 Provision done -- $LABEL ($PROVISION_STAMP)
   Disk          $DISK ($DISK_DEV)
   Live system   ${PROVISION_LIVE_GUARD:-not booted}
   Guard         $GUARD_RESULT
-  Kernel        ${KERNEL:-unknown}
+  Kernel        $kernel
   Given back    detached; $HOLDER_RESULT; btrfs device scan $SCAN_RESULT; $MOUNT_RESULT
   Egress rule   $EGRESS_RESULT
-  Capture       ${CAPTURE_FILE:+$(dirname -- "$CAPTURE_FILE")}${CAPTURE_FILE:-none (undo)}
+  Capture       $capture$needs
 $line
 EOF
-    session_exit "$(session_status)"
+    session_exit "$status"
 }
 
 # --undo: the live system boots (the old OS cannot while set aside, and the

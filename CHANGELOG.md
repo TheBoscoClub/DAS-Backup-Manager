@@ -246,6 +246,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **What a provision says about itself** (`recovery-os-vm.sh` 2.8.1, bd `DAS-Backup-Manager-eg4j.13`, `eg4j.7`): report text, and time counted as a gap that was not one
+  - The first-boot line names the state the sync unit synced, instead of always `no state yet`
+  - A provision that ends 5 names each cause in a `Needs a look` row; a package cdrom left behind has a text of its own
+  - The wait for a power-off is watched time, so a slow shutdown no longer turns a clean run into exit 5; a real gap during that wait is still counted
+  - A run stopped before the first boot says the live system booted and that the new OS was not booted, and `Capture` prints its directory once
+  - No more `printf: write error: Broken pipe` when the domain's definition is searched for a disk or cdrom
+
 - **A row renamed from its source path takes the copy kept longest** (bd `DAS-Backup-Manager-eg4j.37`): `reconcile` took the first target in config order, so with a short-retention mirror listed before the primary the row was dropped when the mirror's copy expired, though the primary still held one. Of the verified copies it now takes the one whose target has the longest retention window; equal windows keep config order
 
 - **Clearing another program's mount checks more than the mount id, and a refusal names its real reason** (bd `DAS-Backup-Manager-eg4j.22`)

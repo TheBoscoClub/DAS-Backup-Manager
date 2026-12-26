@@ -729,6 +729,9 @@ case "$cmd" in
             echo $(($(cat "$S/shutdown_ignore") - 1)) >"$S/shutdown_ignore"
         elif [[ -f "$S/states.after_shutdown" ]]; then
             cp "$S/states.after_shutdown" "$S/states"
+        elif [[ -f "$S/shutdown_takes" ]]; then
+            # A slow power-off: the domain reads off that many seconds later.
+            (sleep "$(cat "$S/shutdown_takes")" && printf 'shut off\n' >"$S/states") >/dev/null 2>&1 &
         fi
         echo "Domain 'recovery-os-updater' is being shutdown"
         ;;
@@ -1432,7 +1435,7 @@ run_stopped() {
     dpid=$!
     set +m
     for ((i = 0; i < 200; i++)); do
-        if grep -q 'waiting for the recovery OS to be shut down in its VM' "$T/driver.out"; then break; fi
+        if grep -q "${WAIT_TEXT:-waiting for the recovery OS to be shut down in its VM}" "$T/driver.out"; then break; fi
         sleep 0.05
     done
     sleep 0.2
@@ -6843,6 +6846,9 @@ has "provision: desktop proven" "$OUT" "desktop: kwin_wayland and plasmashell ru
 has "provision: the live system's guard said" "$OUT" "guard: engaged in the live system"
 has "provision: the capture kept" "$(cat "$CAPDIR_A"/*/capture.txt 2>/dev/null)" "top: @.archive.20260301-1200"
 has "provision: the old record kept beside it" "$(cat "$CAPDIR_A"/*/record.json 2>/dev/null)" '"btrbk_at_boot"'
+has "provision: the first-boot line says there was no state to sync" "$OUT" "first-boot ok kernel 7.2.9-1-cachyos, desktop up, no state yet"
+has "provision: the live system's row says it booted" "$OUT" "Live system   guard: engaged in the live system"
+lacks "provision, exit 0: no cause named" "$OUT" "Needs a look"
 has "provision: the last line" "$OUT" "Provisioned system-recovery-A-2tb: back in service only after the next backup run records it"
 has "provision: history mode" "$(file "$H")" '"mode":"provision"'
 has "provision: history stamp" "$(file "$H")" "\"stamp\":\"${STAMP_LINE#DAS_INSTALL_STAMP=}\""
@@ -6857,6 +6863,11 @@ echo 2 >"$S/stage.pacstrap.rc"
 run_driver_env "${PROV[@]}"
 check "provision, pacstrap fails: exit 7" "$RC" "7"
 has "provision, pacstrap fails: named" "$OUT" "stopped at pacstrap"
+has "provision, pacstrap fails: the live system was booted, said" "$OUT" "Live system   booted; its guest agent answered"
+has "provision, pacstrap fails: no kernel of an OS never booted" "$OUT" "Kernel        not read (the new OS was not booted)"
+capdir=$(find "$T/var/lib/das-backup/recovery-os-provision/system-recovery-A-2tb" -mindepth 1 -maxdepth 1 -type d 2>/dev/null) || capdir=""
+check "provision, pacstrap fails: the capture directory, once" "$(grep '^  Capture ' <<<"$OUT" || :)" "  Capture       $capdir"
+has "provision, pacstrap fails: the set-aside name carries the whole stamp" "$OUT" "the old OS is set aside as *.replaced.${capdir##*/}; "
 lacks "provision, pacstrap fails: nothing after it" "$(file "$S/stages.log")" "configure"
 lacks "provision, pacstrap fails: nothing deleted" "$(file "$S/stages.log")" "delete-replaced"
 has "provision, pacstrap fails: how to undo" "$OUT" "provision system-recovery-A-2tb --undo --iso"
@@ -7137,6 +7148,65 @@ lacks "undo dry run: nothing booted" "$(tail -n 3 "$S/events")" "virsh start"
 provision_fixture
 run_driver_env provision A --undo --iso "$ISO" --package "$PKG"
 check "undo with --package: usage" "$RC" "2"
+
+echo "--- the first-boot line after a state sync (bd eg4j.13)"
+provision_fixture
+printf 'synced 20261012T1533\n' >"$S/guest.sync-status"
+printf 'das-state.20261012T1533\n' >"$S/guest.das-state"
+: >"$S/guest.db"
+run_driver_env "${PROV[@]}"
+check "provision, state synced: exit 0" "$RC" "0"
+has "provision, state synced: the first-boot line says so" "$OUT" "first-boot ok kernel 7.2.9-1-cachyos, desktop up, state synced from das-state.20261012T1533"
+lacks "provision, state synced: never 'no state yet'" "$OUT" "no state yet"
+
+echo "--- a provision that ends 5 names its causes (bd eg4j.13)"
+provision_fixture
+: >"$S/scan_fail"
+: >"$S/ip_del_fail"
+run_driver_env "${PROV[@]}"
+check "provision, two causes: exit 5" "$RC" "5"
+has "provision, two causes: both named in the summary" "$OUT" "Needs a look  the egress rule was not taken out; the btrfs device scan failed"
+cause_list=$( (source "$REPO/scripts/recovery-os-vm.sh"; declare -f exit5_causes) | grep -oE 'echo [a-z]+(-[a-z]+)+' | awk '{print $2}')
+matches "the causes are read from exit5_causes" "$cause_list" "package-cdrom-left"
+for c in $cause_list; do
+    lacks "cause $c has a text" "$( (source "$REPO/scripts/recovery-os-vm.sh"; cause_text "$c"))" "an unknown cause"
+done
+
+echo "--- the wait for a power-off is watched time (bd eg4j.13)"
+unattended_fixture
+: >"$S/guest_ignores_shutdown"
+echo 6 >"$S/shutdown_takes"
+GRACE=40 CLOCK_GAP=4 run_driver session A --unattended
+check "unattended, a slow power-off: exit 0" "$RC" "0"
+has "unattended, a slow power-off: it did wait for it" "$OUT" "the recovery OS shut down on request"
+lacks "unattended, a slow power-off: no gap" "$OUT" "passed between two looks"
+unattended_fixture
+: >"$S/guest_ignores_shutdown"
+echo 3 >"$S/shutdown_takes"
+WAIT_TEXT="asking the recovery OS to shut down" GRACE=60 CLOCK_GAP=4 STOP_SECS=8 run_stopped session A --unattended
+check "unattended, stopped 8 s during the power-off wait: exit 5" "$RC" "5"
+matches "unattended, stopped 8 s during the power-off wait: the gap counted" "$OUT" "passed in 1 gap between two looks"
+
+echo "--- a definition is read to its end: no broken pipe (bd eg4j.7)"
+# SIGPIPE ignored, as in a systemd unit: a reader that leaves early makes the
+# writer say "write error: Broken pipe".
+for fn in cdrom_defined disk_in_definition; do
+    out=$(
+        trap '' PIPE
+        REPO="$REPO" FN="$fn" timeout 60 bash -c '
+            source "$REPO/scripts/recovery-os-vm.sh"
+            virsh_() {
+                local i
+                printf "<disk type=\x27file\x27>\n<source file=\x27/wanted\x27/>\n</disk>\n"
+                for ((i = 0; i < 3000; i++)); do
+                    printf "<disk type=\x27file\x27>\n<source file=\x27/other-%s-padding-padding-padding\x27/>\n</disk>\n" "$i"
+                done
+            }
+            "$FN" /wanted && echo found
+        ' 2>&1
+    ) || :
+    check "$fn: found, and nothing else said" "$out" "found"
+done
 
 echo "--- across every test above: destroy is unreachable after a resume (I-1)"
 check "no virsh destroy of a domain that was resumed, in any test" "$(grep -c '^destroy after a resume' "$DESTROY_LOG")" "0"
