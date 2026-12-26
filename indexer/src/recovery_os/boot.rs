@@ -310,8 +310,8 @@ const MAX_NESTED: usize = 8;
 /// a directory searched for a program, a path another interpreter's script
 /// names. Every other bound here is on one line, script or word, and what
 /// they allow multiplies (bd DAS-Backup-Manager-eg4j.36). The heaviest
-/// ordinary OS the tests make takes 90; 413 units ([`MAX_UNITS`]) of a
-/// service that heavy each would take 37170.
+/// ordinary OS the tests make takes 90; the 413 units of the host this
+/// was written on, each that heavy, would take 37170.
 const MAX_STEPS: usize = 1 << 19;
 /// Where systemd looks for a program named without a path, on a system
 /// that merged sbin into bin as Arch has: systemd.service(5), "Command
@@ -14165,6 +14165,7 @@ mod tests {
             write(root, "usr/share/plain/sub/conf", "x\n");
             write(root, "usr/share/factory/etc/pam.d/other", "x\n");
             write(root, "usr/share/linked/conf", "x\n");
+            write(root, "run/plain/conf", "x\n");
             link(root, "usr/share/linked/sub", "/run");
             link(root, "usr/share/factory/etc/linked", "/run");
             link(root, "usr/share/file", "/run/job");
@@ -14182,6 +14183,10 @@ mod tests {
             format!("C /etc/d - - - - /usr/share/gone\nw+ /etc/d/sub/job {append}"),
             format!("C /etc/d - - - - /usr/share/%m\nw+ /etc/d/sub/job {append}"),
             format!("C /etc/d - - - - /run/plain\nw+ /etc/d/sub/job {append}"),
+            // `..`, which a link before it may take anywhere.
+            format!("C /etc/d - - - - /usr/share/plain/../linked\nw+ /etc/d/sub/job {append}"),
+            format!("C /etc/d - - - - /usr/share/linked/sub/../plain\nw+ /etc/d/sub/job {append}"),
+            format!("C /etc/d - - - - /../usr/share/plain\nw+ /etc/d/sub/job {append}"),
             // Whichever line comes first.
             format!("w+ /etc/d/sub/job {append}\nC /etc/d - - - - /usr/share/linked"),
         ]
