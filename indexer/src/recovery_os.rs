@@ -1617,6 +1617,12 @@ pub fn status_noting_until(
                                      (see the ESP row)"
                                         .to_string(),
                                 );
+                            } else if why.contains(crate::mount::ESP_DEVICE_UNKNOWN) {
+                                assessment.warnings.push(
+                                    "the ESP was not read: another program has it mounted and \
+                                     its device could not be read (see the ESP row)"
+                                        .to_string(),
+                                );
                             }
                             assessment.esp = Some(format!("not checked: {why}"));
                         }
@@ -4782,6 +4788,29 @@ mod tests {
             "{}",
             format_section(&entries, &current_host())
         );
+        // Mounted by another program, the partition's device not told (bd
+        // DAS-Backup-Manager-eg4j.22): the same level, its own reason.
+        let entries = read(&listed, &|_, _| {
+            Some(Err(
+                "PARTUUID=x is mounted at /run/media/u/E: no such device — not read (mounted by \
+                 another program, its device unknown)"
+                    .to_string(),
+            ))
+        });
+        let a4 = assessment(&entries);
+        assert!(
+            a4.warnings
+                .iter()
+                .any(|w| w.contains("its device could not be read")),
+            "{:?}",
+            a4.warnings
+        );
+        assert!(
+            !a4.warnings.iter().any(|w| w.contains("holds its mount")),
+            "{:?}",
+            a4.warnings
+        );
+        assert_eq!(classify(&entries, None).0, RecordStatus::Warn);
         // Read and complete: said, so it is never mistaken for not asked.
         let entries = read(&listed, &|_, _| {
             Some(Ok(esp::Findings {

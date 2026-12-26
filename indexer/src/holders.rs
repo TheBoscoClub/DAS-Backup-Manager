@@ -72,6 +72,20 @@ pub struct MountEntry {
     pub super_options: String,
 }
 
+impl MountEntry {
+    /// Whether this is the mount `scanned` was: its id, and what the id was
+    /// given to — device, directory shown, filesystem type — since the kernel
+    /// gives a freed id out again (bd DAS-Backup-Manager-eg4j.22). Not the
+    /// options (a remount changes them) nor the source (a rescan can rename
+    /// a btrfs member).
+    pub fn is_same_mount(&self, scanned: &MountEntry) -> bool {
+        self.id == scanned.id
+            && self.dev == scanned.dev
+            && self.root == scanned.root
+            && self.fstype == scanned.fstype
+    }
+}
+
 /// `\040`, `\011`, `\012`, `\134`: how mountinfo escapes a path.
 fn unescape(field: &str) -> String {
     let b = field.as_bytes();

@@ -232,6 +232,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Clearing another program's mount checks more than the mount id, and a refusal names its real reason** (bd `DAS-Backup-Manager-eg4j.22`)
+  - Before each `umount` the topmost mount at the path must have the scanned mount's device number, root and filesystem type as well as its id: the kernel gives a freed id out again, and a reused one would have passed
+  - Another filesystem mounted over the scanned mount is named (type, source, mount id) instead of `no longer the mount that was scanned`
+  - A recovery drive's ESP that another program unmounted while the reading looked is said to have changed, not that another partition carries the same PARTUUID; that text now names the other partition's device number. Not read either way
+  - An ESP another program has mounted, whose partition's device cannot be read, is a WARNING like a held one, with its own reason; it was only an `ESP  not checked` row
+
 - **Boot verdict no longer crashes on deeply nested commands** (bd `DAS-Backup-Manager-eg4j.26`): more than eight commands inside one another on a line read "may", and braces and globs expand without recursion
 
 - **Stock `tmpfiles.d` is read again** (bd `DAS-Backup-Manager-eg4j.23`): systemd's own links under `/run` no longer void the reading, so `/run/initramfs` is no longer a reason for "may"
