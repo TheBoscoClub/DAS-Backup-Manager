@@ -430,7 +430,7 @@ fn targets_not_looked_at(
 }
 
 /// Whether `name` is one plain path component.
-fn one_component(name: &str) -> bool {
+pub(crate) fn one_component(name: &str) -> bool {
     let mut parts = Path::new(name).components();
     matches!(parts.next(), Some(Component::Normal(p)) if p == name) && parts.next().is_none()
 }
@@ -438,7 +438,7 @@ fn one_component(name: &str) -> bool {
 /// Look at `dir/<dirname>`: `WouldDelete` when it is a real directory in a
 /// real directory. Only a name that is certainly absent is `AlreadyGone`; a
 /// link, a file, or a path that cannot be read is skipped.
-fn look(dir: &Path, dirname: &str) -> CopyResult {
+pub(crate) fn look(dir: &Path, dirname: &str) -> CopyResult {
     for path in [dir.to_path_buf(), dir.join(dirname)] {
         match std::fs::symlink_metadata(&path) {
             Ok(m) if m.is_dir() => {}
@@ -636,7 +636,8 @@ fn source_copies(
 /// Prune the snapshots with no copy left behind; for the others drop only the
 /// records of the copies that went, and name the row by the copy that keeps it
 /// findable longest: one at its place on a configured target, else the source
-/// copy (under no target, so no reconcile judges it), else whatever is left. A
+/// copy (reconcile drops that row only once no copy is left anywhere,
+/// [`crate::reconcile::plan`]), else whatever is left. A
 /// path under a retired mount comes last: `reconcile --forget-root` drops the
 /// rows named by one, with every other record they have.
 fn update_index(job: &DeletionJob<'_>, plan: &ForgetPlan, copies: &[SnapshotCopy]) -> Vec<String> {
