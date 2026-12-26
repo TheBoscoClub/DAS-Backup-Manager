@@ -492,7 +492,7 @@ of letting it wait:
 reports per-filesystem age (days since the last `finished`, zero-error scrub), WARN/FAIL against
 `[scrub].warn_age_days` / `fail_age_days`, and an immediate FAIL for any aborted/canceled/errored
 latest attempt or nonzero error counter — regardless of how recent or clean an earlier success was.
-A `finished`, error-free attempt that read 0 bytes is **unproven** (bd `DAS-Backup-Manager-nsvh`): WARN, never
+A `finished`, error-free attempt that read no data (metadata alone does not count) is **unproven** (bd `DAS-Backup-Manager-nsvh`): WARN, never
 OK, and no success age is taken from it, including one an earlier version filed as a success; `scrub status`
 shows `UNPROVEN` and the pass report reads `COMPLETED WITH WARNINGS` when nothing failed.
 A scrub is recorded `running` (pid and boot id) before it starts and replaced by its result as soon as

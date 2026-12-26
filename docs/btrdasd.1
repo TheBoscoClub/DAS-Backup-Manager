@@ -3720,8 +3720,9 @@ is a scrub ended by
 the line says since when and by whom; it is resumable and not a failure.
 .PP
 .B UNPROVEN
-is a scrub that finished with no errors having read nothing (0 bytes
-scrubbed; a filesystem in use holds data or tree blocks to read). It is a warning, not a failure and not a clean scrub: no age is taken
+is a scrub that finished with no errors having read no data
+(metadata alone does not count: a backup target holds data; an empty one
+reads this until a scrub that follows its first backup). It is a warning, not a failure and not a clean scrub: no age is taken
 from it, the pass report reads
 .B "COMPLETED WITH WARNINGS"
 (unless something failed), a paused pass scrubs that filesystem again, and a

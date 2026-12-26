@@ -234,7 +234,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A second snapshot taken in the same minute is indexed** (bd `DAS-Backup-Manager-su1b.36`): btrbk names it `<name>.<stamp>_1`, which neither the index walk nor the health count recognised, so it was sent and never searchable
 
-- **A scrub that finished having read nothing is no longer clean** (bd `DAS-Backup-Manager-nsvh`): it reads `UNPROVEN` (a warning) in `scrub status`, health and the report, takes no last-success age, is scrubbed again on resume and leaves a RAID-1 scrub owed
+- **A scrub that finished having read no data is no longer clean** (bd `DAS-Backup-Manager-nsvh`): it reads `UNPROVEN` (a warning) in `scrub status`, health and the report, takes no last-success age, is scrubbed again on resume and leaves a RAID-1 scrub owed
 
 - **The scrub report names the processes stopped to mount a filesystem** (bd `DAS-Backup-Manager-su1b.32`): a `PROCESSES STOPPED` section with pid, command, user, unit and signal, as the backup report has
 

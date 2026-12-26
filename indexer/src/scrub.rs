@@ -203,8 +203,8 @@
 //!   **and** no error counters **and** no engine-level errors **and**
 //!   `bytes_scrubbed` above zero.
 //! * A `finished`, error-free attempt with `bytes_scrubbed` 0 is **unproven**
-//!   (bd DAS-Backup-Manager-nsvh): a filesystem in use has blocks to read,
-//!   so nothing was read. It is a warning, not a failure, and not a success:
+//!   (bd DAS-Backup-Manager-nsvh): it read no data (tree blocks alone are
+//!   filed as 0), and a backup target holds data. It is a warning, not a failure, and not a success:
 //!   readers never take a last success from it (older files filed it `ok`,
 //!   with `last_success_epoch` at its finish; [`FsState::proven_success_epoch`]).
 //! * `paused_pass` (optional, bd DAS-Backup-Manager-su1b.24) is present only
@@ -553,8 +553,15 @@ impl ScrubStatusRecord {
         total
     }
 
-    /// Total bytes read by the scrub (data + metadata, all devices).
+    /// Total bytes read by the scrub (data + metadata, all devices). 0 for a
+    /// finished scrub that read no data: a backup target holds data, so its
+    /// tree blocks alone are no proof (bd DAS-Backup-Manager-nsvh).
     pub fn bytes_scrubbed(&self) -> u64 {
+        if self.outcome() == ScrubOutcome::Finished
+            && self.devices.iter().all(|d| d.data_bytes_scrubbed == 0)
+        {
+            return 0;
+        }
         self.devices
             .iter()
             .map(|d| d.data_bytes_scrubbed + d.tree_bytes_scrubbed)
@@ -9803,9 +9810,27 @@ mod nothing_scrubbed_tests {
         assert!(!r.ok());
         assert_eq!(r.status_word(), "UNPROVEN");
         assert!(!pays_owed_scrub(true, &r), "a RAID debt paid by nothing");
-        // An empty filesystem still has its trees: that is a real scrub.
-        assert!(record(0, 262_144).is_clean());
-        assert!(result(0, 262_144).ok());
+    }
+
+    /// The 2026-05-24 record: finished, no errors, no data read, on a drive
+    /// holding a terabyte. The tree blocks alone say nothing about the data.
+    #[test]
+    fn a_finished_record_that_read_only_tree_blocks_is_unproven() {
+        assert!(!record(0, 262_144).is_clean());
+        let r = result(0, 262_144);
+        assert_eq!(r.status_word(), "UNPROVEN");
+        assert!(!pays_owed_scrub(true, &r), "a RAID debt paid by no data");
+        assert!(result(4096, 262_144).ok());
+        // Cut short, the tree bytes read so far are the figure.
+        let cut = parse_scrub_status(
+            &format!(
+                "scrub status:1\n{FS}:1|data_bytes_scrubbed:0|tree_bytes_scrubbed:262144|\
+                 t_start:1000000|duration:5|canceled:1|finished:0\n"
+            ),
+            FS,
+        )
+        .unwrap();
+        assert_eq!(cut.bytes_scrubbed(), 262_144);
     }
 
     #[test]
