@@ -980,7 +980,7 @@ impl Database {
 
     /// Forget the copies of `snapshot_id` at `gone` paths, keeping the
     /// snapshot and its files. `repoint` becomes the snapshot's own path:
-    /// `reconcile::plan_reconcile` judges a snapshot by that path alone, so a
+    /// `reconcile::plan_reconcile` judges a path on a target by itself, so a
     /// row left naming a deleted copy would be pruned on the next walk with
     /// the records of the copies that remain
     /// (bd DAS-Backup-Manager-eg4j.27).
@@ -1296,6 +1296,7 @@ impl Database {
             spans_removed: spans_removed + merged_away,
             spans_repaired: repaired_first + repaired_last,
             files_removed,
+            snapshots_renamed: 0,
         })
     }
 

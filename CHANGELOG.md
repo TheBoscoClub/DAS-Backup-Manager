@@ -232,6 +232,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Search no longer keeps a snapshot that btrbk pruned from the source** (bd `DAS-Backup-Manager-eg4j.33`): `reconcile`, and the pass inside `walk`, never judged an index row named by its source path
+  - The row goes only when the source volume and every configured target are mounted, verified and hold no copy; if a target holds one, the row is renamed to that copy's path
+  - Anything that cannot be told keeps the row and is printed with the reason (`kept` and `renamed` in `reconcile --json`)
+
 - **Boot verdict no longer crashes on deeply nested commands** (bd `DAS-Backup-Manager-eg4j.26`): more than eight commands inside one another on a line read "may", and braces and globs expand without recursion
 
 - **Stock `tmpfiles.d` is read again** (bd `DAS-Backup-Manager-eg4j.23`): systemd's own links under `/run` no longer void the reading, so `/run/initramfs` is no longer a reason for "may"

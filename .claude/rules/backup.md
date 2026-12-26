@@ -104,6 +104,7 @@ Edit `config.toml`/`btrbk.conf` between runs: sync rewrites `btrbk.conf` before 
 - Mutating an already-sent LOCAL parent silently desynchronises source and target.
 - In-place purging of a file is safe only in snapshots that are neither send sources nor received.
 - `btrdasd purge` → deletes the source copy as well as every target's (btrbk re-sends any source snapshot a target lacks); `forget` → targets only; a copy left behind keeps its index record, exit 3 (`forget::delete_copies`, bd `eg4j.27`); a source that no longer sends the series to the row's directory → its copy named, never deleted; a lock held → exit 75 (bd `eg4j.28`).
+- An index row named by a source path → `reconcile::plan` prunes it only when the source and EVERY configured target are verified and hold no copy; a copy on a target → the row renamed to it; anything unknown → kept and printed (bd `eg4j.33`).
 
 ## Restore Destination Policy (since 0.7.20.0)
 

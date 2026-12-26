@@ -24,10 +24,21 @@
 //! the parent filesystem" hazard already documented for backup targets
 //! (`.claude/rules/backup.md`, `bd DAS-Backup-Manager-9on`) and on the source side
 //! in `doctor.rs`.
+//!
+//! # Rows named by a source path (bd DAS-Backup-Manager-eg4j.33)
+//!
+//! A purge that could not delete the source copy names the row by it, and
+//! btrbk deletes that snapshot later. Its absence alone proves nothing: a
+//! backup in between can have put copies back on the targets. Such a row goes
+//! only when the source volume and every configured target are shown to be the
+//! right filesystems and none holds a copy ([`plan`]).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::db::Snapshot;
+use crate::btrbk_conf::{normalise_dir, source_subdir};
+use crate::config::{Config, Source};
+use crate::db::{Database, Snapshot};
+use crate::forget::{CopyResult, look, one_component};
 use crate::maintenance::{HoldsMaintenance, MaintenanceHeld};
 use crate::scrub;
 
@@ -106,13 +117,16 @@ pub fn try_acquire_locks(job: &str) -> Result<LockAttempt, scrub::ScrubError> {
     )
 }
 
-/// Rows removed by a prune pass.
+/// Rows removed, and renamed, by a prune pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PruneStats {
     pub snapshots_removed: usize,
     pub spans_removed: usize,
     pub spans_repaired: usize,
     pub files_removed: usize,
+    /// Rows named by a source snapshot that is gone, now named by a copy on a
+    /// target ([`apply`]).
+    pub snapshots_renamed: usize,
 }
 
 /// What a reconcile pass intends to do, before any row is touched.
@@ -123,20 +137,26 @@ pub struct ReconcilePlan {
     /// Under a CONFIGURED target root that is not mounted right now. Transient:
     /// the next pass with that target mounted will resolve it.
     pub skipped_unmounted: usize,
-    /// Under no configured target root at all — typically a mount path retired by
-    /// a rename. Permanently unreachable: the root will never be mounted again, so
+    /// Under no configured target root and in no configured source's snapshot
+    /// directory — typically a mount path retired by a rename. Permanently unreachable: the root will never be mounted again, so
     /// no reconcile can ever confirm these paths are gone, and they would otherwise
     /// be counted as "unmounted" forever and mask the transient number
     /// (bd DAS-Backup-Manager-wl8). Clearing them needs `btrdasd reindex --rebuild`.
     pub skipped_unknown_root: usize,
     /// Snapshots whose path was confirmed present.
     pub confirmed_present: usize,
+    /// Rows named by a source snapshot that is gone while a target holds a
+    /// copy: `(id, path of that copy)`, the row's new name.
+    pub renamed: Vec<(i64, String)>,
+    /// Rows named by a source path that may or may not be the last trace of a
+    /// copy: `<path>: <why it cannot be told>`. Never pruned.
+    pub kept: Vec<String>,
 }
 
 impl ReconcilePlan {
     /// Whether this plan would change anything.
     pub fn is_empty(&self) -> bool {
-        self.doomed.is_empty()
+        self.doomed.is_empty() && self.renamed.is_empty()
     }
 }
 
@@ -186,6 +206,175 @@ where
     }
 
     plan
+}
+
+/// Whether `volume` holds the filesystem `device` names, mounted at its top
+/// level, else why not (`adopt::verify_volume` in production).
+pub type VolumeCheck<'a> = &'a dyn Fn(&str, &str) -> Result<(), String>;
+
+/// Decide what one pass does to the index, changing nothing.
+///
+/// A row under a target is judged by its path ([`plan_reconcile`]); one named
+/// by a configured source's snapshot path by every place a copy can be
+/// ([`judge_source_row`]).
+pub fn plan(
+    database: &Database,
+    config: &Config,
+    verified: &VerifiedRoots,
+    check_volume: VolumeCheck<'_>,
+) -> rusqlite::Result<ReconcilePlan> {
+    let configured: Vec<String> = config.targets.iter().map(|t| t.mount.clone()).collect();
+    let (on_source, others): (Vec<Snapshot>, Vec<Snapshot>) =
+        database.list_snapshots()?.into_iter().partition(|s| {
+            root_for(&s.path, &configured).is_none() && sources_naming(config, s).next().is_some()
+        });
+    let mut plan = plan_reconcile(&others, &verified.roots, &configured, path_exists);
+    for snap in &on_source {
+        match judge_source_row(database, config, verified, check_volume, snap)? {
+            SourceRow::Present => plan.confirmed_present += 1,
+            SourceRow::Gone => plan.doomed.push(snap.id),
+            SourceRow::CopyAt(path) => plan.renamed.push((snap.id, path)),
+            SourceRow::Unknown(why) => plan.kept.push(format!("{}: {why}", snap.path)),
+        }
+    }
+    Ok(plan)
+}
+
+/// Carry out `plan` on the index. Nothing on any disk is touched.
+pub fn apply(database: &Database, plan: &ReconcilePlan) -> rusqlite::Result<PruneStats> {
+    for (id, path) in &plan.renamed {
+        database.drop_snapshot_copies(*id, &[], Some(path))?;
+    }
+    Ok(PruneStats {
+        snapshots_renamed: plan.renamed.len(),
+        ..database.prune_snapshots(&plan.doomed)?
+    })
+}
+
+/// What is known of a snapshot whose row is named by its source path.
+enum SourceRow {
+    /// The source snapshot is there.
+    Present,
+    /// It is not, and neither is a copy on any configured target.
+    Gone,
+    /// It is not, but a target holds a copy, here.
+    CopyAt(String),
+    /// One of the places could not be looked at, or what is there does not
+    /// settle it; the reason.
+    Unknown(String),
+}
+
+/// The configured sources whose snapshot directory `snap` is named in.
+fn sources_naming<'a>(config: &'a Config, snap: &'a Snapshot) -> impl Iterator<Item = &'a Source> {
+    let dirname = format!("{}.{}", snap.name, snap.ts);
+    config.sources.iter().filter(move |s| {
+        let dir = Path::new(&s.volume).join(&s.snapshot_dir);
+        one_component(&dirname) && Path::new(&snap.path) == dir.join(&dirname)
+    })
+}
+
+/// Judge a row named by a source path. `Gone` needs every place to have been
+/// looked at and to be empty: the source volume, and EVERY configured target,
+/// not only those the source sends to today (`target_labels` may have been
+/// wider when the copy was made). A target without a `mount_uuid` cannot be
+/// shown to be the right filesystem, so its lack of a copy proves nothing.
+fn judge_source_row(
+    database: &Database,
+    config: &Config,
+    verified: &VerifiedRoots,
+    check_volume: VolumeCheck<'_>,
+    snap: &Snapshot,
+) -> rusqlite::Result<SourceRow> {
+    let dirname = format!("{}.{}", snap.name, snap.ts);
+    let mut dirs = vec![snap.source.clone()];
+    for owner in sources_naming(config, snap) {
+        // Every device named for the volume must be the one mounted there.
+        for s in &config.sources {
+            if normalise_dir(&s.volume) == normalise_dir(&owner.volume)
+                && let Err(why) = check_volume(&s.volume, &s.device)
+            {
+                return Ok(SourceRow::Unknown(format!("source {}: {why}", s.label)));
+            }
+        }
+        let dir = Path::new(&owner.volume).join(&owner.snapshot_dir);
+        match look(&dir, &dirname) {
+            CopyResult::AlreadyGone => {}
+            CopyResult::WouldDelete => return Ok(SourceRow::Present),
+            other => return Ok(SourceRow::Unknown(unreadable(other))),
+        }
+        // Relabelled since: a backup puts new copies there. Rows of their own
+        // stand for those once a walk has seen them.
+        let now = normalise_dir(source_subdir(owner));
+        if !dirs.contains(&now)
+            && database
+                .snapshot_id_by_key(&now, &snap.name, &snap.ts)?
+                .is_none()
+        {
+            dirs.push(now);
+        }
+    }
+
+    let configured: Vec<String> = config.targets.iter().map(|t| t.mount.clone()).collect();
+    let mut places: Vec<PathBuf> = Vec::new();
+    let mut unknown = None;
+    for target in &config.targets {
+        if verified.roots.contains(&target.mount) {
+            places.extend(dirs.iter().map(|d| Path::new(&target.mount).join(d)));
+        }
+        if verified.unchecked.contains(&target.label) {
+            unknown.get_or_insert(format!(
+                "target {} has no mount_uuid, so what is mounted there is not verified",
+                target.label
+            ));
+        } else if !verified.roots.contains(&target.mount) {
+            let refused = verified.refused.iter().find(|(m, _)| *m == target.mount);
+            unknown.get_or_insert(refused.map_or_else(
+                || format!("target {} is not mounted", target.label),
+                |(_, why)| why.clone(),
+            ));
+        }
+    }
+    for (_, path) in database.targets_for_snapshot(snap.id)? {
+        match (root_for(&path, &configured), Path::new(&path).parent()) {
+            (Some(root), Some(dir)) if Path::new(&path).ends_with(&dirname) => {
+                // One on a target that was not verified is unknown already.
+                if verified.roots.iter().any(|r| r == root) && !places.iter().any(|p| p == dir) {
+                    places.push(dir.to_path_buf());
+                }
+            }
+            _ => {
+                unknown.get_or_insert(format!(
+                    "a copy is recorded at {path}, under no configured target"
+                ));
+            }
+        }
+    }
+    for dir in places {
+        match look(&dir, &dirname) {
+            CopyResult::AlreadyGone => {}
+            CopyResult::WouldDelete => {
+                let path = dir.join(&dirname).to_string_lossy().into_owned();
+                // Only a copy in the row's own directory is what a walk knows
+                // it by, and a path names one row only.
+                if dir.ends_with(&snap.source) && !database.snapshot_exists(&path)? {
+                    return Ok(SourceRow::CopyAt(path));
+                }
+                unknown.get_or_insert(format!("there is a copy at {path}"));
+            }
+            other => {
+                unknown.get_or_insert(unreadable(other));
+            }
+        }
+    }
+    Ok(unknown.map_or(SourceRow::Gone, SourceRow::Unknown))
+}
+
+/// Why a [`look`] that found neither a snapshot nor its absence settles nothing.
+fn unreadable(seen: CopyResult) -> String {
+    match seen {
+        CopyResult::Skipped(why) => why,
+        other => format!("cannot be judged ({other:?})"),
+    }
 }
 
 /// What the host says about a mount point: `(filesystem UUID, FSROOT)`, from
@@ -657,5 +846,203 @@ mod tests {
     fn path_exists_distinguishes_present_from_absent() {
         assert!(path_exists("/"));
         assert!(!path_exists("/nonexistent-xyzzy-12345"));
+    }
+
+    // --- rows named by their source path (bd DAS-Backup-Manager-eg4j.33) ---
+
+    const SNAP: &str = "home.20261225T0308";
+
+    /// Two targets and a source on plain directories, holding no copy, and one
+    /// row named by the source path, as a purge that left only that copy does.
+    struct Rig {
+        dir: tempfile::TempDir,
+        config: Config,
+        db: Database,
+        id: i64,
+        verified: VerifiedRoots,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().display().to_string();
+            let mut text = format!(
+                "[general]\nversion = \"1\"\ninstall_prefix = \"/usr\"\ndb_path = \"/x.db\"\n\
+                 [init]\nsystem = \"systemd\"\n\
+                 [schedule]\nincremental = \"03:00\"\nfull = \"Sun 04:00\"\nrandomized_delay_min = 0\n\
+                 [[source]]\nlabel = \"nvme\"\nvolume = \"{root}/src\"\n\
+                 device = \"/dev/null\"\nsubvolumes = [{{ name = \"@home\" }}]\n"
+            );
+            for t in ["a", "b"] {
+                text.push_str(&format!(
+                    "[[target]]\nlabel = \"{t}\"\nserial = \"S{t}\"\nmount = \"{root}/{t}\"\n\
+                     role = \"primary\"\n[target.retention]\ndaily = 7\n"
+                ));
+                std::fs::create_dir_all(dir.path().join(t).join("nvme")).unwrap();
+            }
+            text.push_str(
+                "[esp]\nenabled = false\n[email]\nenabled = false\n[gui]\nenabled = false\n",
+            );
+            std::fs::create_dir_all(dir.path().join("src/.btrbk-snapshots")).unwrap();
+            let db = Database::open(":memory:").unwrap();
+            let id = db
+                .insert_snapshot(
+                    "home",
+                    "20261225T0308",
+                    "nvme",
+                    &format!("{root}/src/.btrbk-snapshots/{SNAP}"),
+                )
+                .unwrap();
+            Self {
+                config: Config::from_toml(&text).unwrap(),
+                db,
+                id,
+                verified: VerifiedRoots {
+                    roots: vec![format!("{root}/a"), format!("{root}/b")],
+                    ..Default::default()
+                },
+                dir,
+            }
+        }
+
+        fn path(&self, rel: &str) -> String {
+            self.dir.path().join(rel).display().to_string()
+        }
+
+        /// Put a copy of the snapshot in `rel`; its path.
+        fn copy_in(&self, rel: &str) -> String {
+            let path = self.path(&format!("{rel}/{SNAP}"));
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        }
+
+        fn plan(&self) -> ReconcilePlan {
+            plan(&self.db, &self.config, &self.verified, &|_, _| Ok(())).unwrap()
+        }
+
+        fn row_path(&self) -> Option<String> {
+            self.db.snapshot_path_by_id(self.id).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_row_named_by_a_pruned_source_snapshot_goes_when_no_target_has_a_copy() {
+        let rig = Rig::new();
+        let stats = apply(&rig.db, &rig.plan()).unwrap();
+        assert_eq!(
+            rig.row_path(),
+            None,
+            "search still shows a snapshot no disk has"
+        );
+        assert_eq!(stats.snapshots_removed, 1);
+    }
+
+    #[test]
+    fn a_row_whose_source_snapshot_is_still_there_stays_as_it_is() {
+        let rig = Rig::new();
+        let source = rig.copy_in("src/.btrbk-snapshots");
+        let got = rig.plan();
+        assert!(got.is_empty() && got.kept.is_empty(), "{got:?}");
+        assert_eq!((got.confirmed_present, got.skipped_unknown_root), (1, 0));
+        // Also beside a copy on a target: purge finds the source copy by it.
+        rig.copy_in("b/nvme");
+        apply(&rig.db, &rig.plan()).unwrap();
+        assert_eq!(rig.row_path(), Some(source));
+    }
+
+    #[test]
+    fn a_copy_a_later_backup_put_on_a_target_keeps_the_row_under_its_path() {
+        let rig = Rig::new();
+        let copy = rig.copy_in("b/nvme");
+        let stats = apply(&rig.db, &rig.plan()).unwrap();
+        assert_eq!((stats.snapshots_removed, stats.snapshots_renamed), (0, 1));
+        assert_eq!(rig.row_path(), Some(copy.clone()));
+        // From here on it is judged like every other row on a target.
+        assert_eq!(rig.plan().confirmed_present, 1);
+        std::fs::remove_dir(copy).unwrap();
+        apply(&rig.db, &rig.plan()).unwrap();
+        assert_eq!(rig.row_path(), None);
+    }
+
+    /// The row is untouched and the one reason given holds `why`.
+    fn assert_kept(rig: &Rig, got: &ReconcilePlan, why: &str) {
+        let before = rig.row_path();
+        assert!(before.is_some());
+        assert!(got.is_empty(), "{got:?}");
+        assert_eq!(got.kept.len(), 1, "{got:?}");
+        assert!(got.kept[0].contains(why), "{got:?}");
+        apply(&rig.db, got).unwrap();
+        assert_eq!(rig.row_path(), before);
+    }
+
+    #[test]
+    fn a_source_volume_that_is_not_verified_keeps_the_row() {
+        let rig = Rig::new();
+        rig.copy_in("b/nvme");
+        let down = |_: &str, _: &str| Err("the volume is not mounted".to_string());
+        let got = plan(&rig.db, &rig.config, &rig.verified, &down).unwrap();
+        assert_kept(&rig, &got, "source nvme: the volume is not mounted");
+    }
+
+    #[test]
+    fn a_target_that_could_not_be_looked_at_keeps_the_row() {
+        let mut rig = Rig::new();
+        let b = rig.verified.roots.pop().unwrap();
+        assert_kept(&rig, &rig.plan(), "target b is not mounted");
+        rig.verified.refused = vec![(b.clone(), "b: another filesystem".into())];
+        assert_kept(&rig, &rig.plan(), "b: another filesystem");
+        rig.verified.refused.clear();
+        rig.verified.roots.push(b);
+        rig.verified.unchecked = vec!["b".into()];
+        assert_kept(&rig, &rig.plan(), "target b has no mount_uuid");
+    }
+
+    #[test]
+    fn a_target_the_source_no_longer_sends_to_counts_too() {
+        let mut rig = Rig::new();
+        rig.config.sources[0].target_labels = vec!["a".into()];
+        rig.verified.roots.pop();
+        assert_kept(&rig, &rig.plan(), "target b is not mounted");
+    }
+
+    #[test]
+    fn a_place_that_cannot_be_read_keeps_the_row() {
+        for place in ["src/.btrbk-snapshots", "b/nvme"] {
+            let rig = Rig::new();
+            std::fs::write(rig.path(&format!("{place}/{SNAP}")), "").unwrap();
+            assert_kept(&rig, &rig.plan(), "is not a directory");
+        }
+    }
+
+    #[test]
+    fn a_copy_recorded_under_no_configured_target_keeps_the_row() {
+        let rig = Rig::new();
+        rig.db
+            .record_snapshot_target(rig.id, "/mnt/old", &format!("/mnt/old/nvme/{SNAP}"))
+            .unwrap();
+        assert_kept(&rig, &rig.plan(), "under no configured target");
+    }
+
+    #[test]
+    fn a_copy_in_the_directory_of_a_relabelled_source_keeps_the_row_until_it_is_indexed() {
+        let mut rig = Rig::new();
+        rig.config.sources[0].label = "moved".into();
+        let copy = rig.copy_in("a/moved");
+        assert_kept(&rig, &rig.plan(), &format!("there is a copy at {copy}"));
+        rig.db
+            .insert_snapshot("home", "20261225T0308", "moved", &copy)
+            .unwrap();
+        apply(&rig.db, &rig.plan()).unwrap();
+        assert_eq!(rig.row_path(), None);
+        assert_eq!(rig.db.list_snapshots().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_path_of_no_configured_source_is_never_judged() {
+        let mut rig = Rig::new();
+        rig.config.sources[0].snapshot_dir = ".elsewhere".into();
+        let got = rig.plan();
+        assert!(got.is_empty(), "{got:?}");
+        assert_eq!(got.skipped_unknown_root, 1);
     }
 }

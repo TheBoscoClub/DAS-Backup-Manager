@@ -168,6 +168,28 @@ pruned. Spans that merely touch a pruned snapshot have their endpoints moved
 inward to the nearest surviving snapshot of the same series rather than being
 deleted, so a file is never dropped from snapshots that still exist.
 .PP
+A row named by its
+.B source
+path (what
+.B purge
+leaves when it could not delete the source copy) is judged by every place a
+copy can be. It is pruned only when the source volume is mounted and is the
+configured filesystem, the snapshot is absent there, and every configured
+target is mounted, verified by its
+.B mount_uuid
+and holds no copy. If the source snapshot is gone but a target holds a copy, the
+row is renamed to that copy's path. If anything cannot be told (a source volume
+or target not mounted or not verified, a place that cannot be read, a copy
+recorded under a mount path no longer configured) the row is kept and listed
+with the reason
+.RB ( "Kept (cannot tell)" ;
+.B kept
+with
+.BR \-\-json ).
+Source volumes are not mounted for this: the walk
+.B backup\-run.sh
+runs has them mounted. Snapshots themselves are never deleted.
+.PP
 Targets are mounted for the duration of the pass and unmounted afterward.
 .B btrdasd reconcile
 takes the maintenance interlock without waiting: while a backup, scrub or
@@ -202,7 +224,7 @@ Default:
 .IR /etc/das\-backup/config.toml .
 .TP
 .B \-\-dry\-run
-Report what would be removed without changing anything.
+Report what would be removed or renamed without changing anything.
 .TP
 .BI \-\-forget\-root " PATH"
 First drop every index row recorded under

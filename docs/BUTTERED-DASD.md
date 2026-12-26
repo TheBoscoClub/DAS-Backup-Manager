@@ -69,7 +69,7 @@ backup-run.sh                   btrdasd CLI
 | `subvol` | `src/subvol.rs` | Subvolume CRUD operations (`btrdasd subvol add/remove`) |
 | `scanner` | `src/scanner.rs` | Filesystem traversal with walkdir |
 | `indexer` | `src/indexer.rs` | Snapshot discovery, span logic, walk orchestration |
-| `reconcile` | `src/reconcile.rs` | Prune index rows for snapshots gone from disk; mountpoint-gated |
+| `reconcile` | `src/reconcile.rs` | Prune index rows for snapshots gone from disk; mountpoint-gated; a row named by a source path goes only when no target has a copy |
 | `forget` | `src/forget.rs` | Snapshot selection + deletion for `forget`/`purge`; live-series guard |
 | `main` | `src/main.rs` | CLI with clap subcommands |
 | `setup/mod` | `src/setup/mod.rs` | Setup subcommand routing and root check |
@@ -260,6 +260,12 @@ sudo btrdasd reconcile --forget-root /mnt/old-target
 Reconcile is **mountpoint-gated**: it will not prune rows for a target that is not currently
 mounted, because an unmounted target is indistinguishable from an empty one and pruning on
 that basis would discard a valid index.
+
+A row named by its *source* path (what `purge` leaves when it could not delete the source copy)
+is pruned only when the source volume is mounted and verified, the snapshot is gone from it, and
+every configured target is mounted, verified and holds no copy. If a target holds one, the row
+is renamed to that copy's path. If anything cannot be told, the row is kept and printed with the
+reason. `reconcile` mounts no source volume: the walk in `backup-run.sh` runs while they are mounted.
 
 ### Subvolume sync and expiry
 

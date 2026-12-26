@@ -262,14 +262,36 @@ fn run_reconcile(
     verified: &reconcile::VerifiedRoots,
     dry_run: bool,
 ) -> rusqlite::Result<reconcile::PruneStats> {
-    let roots: Vec<String> = cfg.targets.iter().map(|t| t.mount.clone()).collect();
-    let mounted = &verified.roots;
-    let snapshots = database.list_snapshots()?;
-    let plan = reconcile::plan_reconcile(&snapshots, mounted, &roots, reconcile::path_exists);
-    if dry_run || plan.is_empty() {
-        return Ok(reconcile::PruneStats::default());
+    let (plan, stats) = reconcile_index(database, cfg, verified, dry_run)?;
+    for kept in &plan.kept {
+        eprintln!("Reconcile kept {kept}");
     }
-    database.prune_snapshots(&plan.doomed)
+    Ok(stats)
+}
+
+/// Plan one reconcile pass and, unless `dry_run`, carry it out. No source is
+/// mounted for it: a row that needs one not mounted now is kept, and said.
+fn reconcile_index(
+    database: &Database,
+    cfg: &Config,
+    verified: &reconcile::VerifiedRoots,
+    dry_run: bool,
+) -> rusqlite::Result<(reconcile::ReconcilePlan, reconcile::PruneStats)> {
+    let plan = reconcile::plan(database, cfg, verified, &|volume, device| {
+        buttered_dasd::adopt::verify_volume(
+            &buttered_dasd::fsutil::SystemRunner,
+            &buttered_dasd::health::is_mountpoint,
+            volume,
+            device,
+        )
+        .map(drop)
+    })?;
+    let stats = if dry_run {
+        reconcile::PruneStats::default()
+    } else {
+        reconcile::apply(database, &plan)?
+    };
+    Ok((plan, stats))
 }
 
 #[derive(Subcommand)]
@@ -2917,8 +2939,17 @@ fn walk_report(
             "Reconciled: {} stale snapshots pruned ({} spans repaired, {} removed, {} files dropped)\n",
             stats.snapshots_removed, stats.spans_repaired, stats.spans_removed, stats.files_removed
         )),
+        Ok(stats) if stats.snapshots_renamed > 0 => {}
         Ok(_) => out.push_str("Reconciled: index already consistent\n"),
         Err(e) => warning = Some(format!("Warning: reconcile failed: {e}")),
+    }
+    if let Ok(stats) = reconciled
+        && stats.snapshots_renamed > 0
+    {
+        out.push_str(&format!(
+            "Reconciled: {} snapshots gone from the source now listed at their copy on a target\n",
+            stats.snapshots_renamed
+        ));
     }
     for r in &result.results {
         out.push_str(&format!(
@@ -3368,29 +3399,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            let roots: Vec<String> = cfg.targets.iter().map(|t| t.mount.clone()).collect();
             let verified = checked_roots(&cfg);
             failures.extend(verified.refused.iter().map(|(_, why)| why.clone()));
+            let outcome = reconcile_index(&database, &cfg, &verified, dry_run);
             let mounted = verified.roots;
-            let snapshots = database.list_snapshots();
-            let outcome = snapshots.map(|snaps| {
-                let plan =
-                    reconcile::plan_reconcile(&snaps, &mounted, &roots, reconcile::path_exists);
-                let stats = if dry_run || plan.is_empty() {
-                    Ok(reconcile::PruneStats::default())
-                } else {
-                    database.prune_snapshots(&plan.doomed)
-                };
-                (plan, stats)
-            });
             let still_mounted = guard.unmount(&progress);
 
             let (plan, stats) = outcome?;
-            let stats = stats?;
 
             if json {
                 println!(
-                    "{{\"dry_run\":{},\"mounted_roots\":{},\"doomed\":{},\"present\":{},\"skipped_unmounted\":{},\"skipped_unknown_root\":{},\"snapshots_removed\":{},\"spans_repaired\":{},\"spans_removed\":{},\"files_removed\":{}}}",
+                    "{{\"dry_run\":{},\"mounted_roots\":{},\"doomed\":{},\"present\":{},\"skipped_unmounted\":{},\"skipped_unknown_root\":{},\"snapshots_removed\":{},\"spans_repaired\":{},\"spans_removed\":{},\"files_removed\":{},\"renamed\":{},\"kept\":{}}}",
                     dry_run,
                     mounted.len(),
                     plan.doomed.len(),
@@ -3400,7 +3419,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     stats.snapshots_removed,
                     stats.spans_repaired,
                     stats.spans_removed,
-                    stats.files_removed
+                    stats.files_removed,
+                    plan.renamed.len(),
+                    serde_json::json!(plan.kept)
                 );
             } else {
                 println!("Mounted target roots: {}", mounted.len());
@@ -3408,11 +3429,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Skipped (unmounted):  {}", plan.skipped_unmounted);
                 if plan.skipped_unknown_root > 0 {
                     println!(
-                        "Skipped (retired root): {} — under a mount path no longer in \
-                         config; unreachable by any reconcile, clear with \
+                        "Skipped (retired root): {} — under a mount path or source \
+                         snapshot directory no longer in config; unreachable by any reconcile, clear with \
                          `btrdasd reindex --rebuild`",
                         plan.skipped_unknown_root
                     );
+                }
+                for kept in &plan.kept {
+                    println!("Kept (cannot tell):   {kept}");
+                }
+                for (_, path) in &plan.renamed {
+                    println!("Source copy gone:     now listed at {path}");
                 }
                 println!("Stale (absent):       {}", plan.doomed.len());
                 if dry_run {
@@ -3421,8 +3448,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("\nIndex already consistent.");
                 } else {
                     println!(
-                        "\nPruned {} snapshots, repaired {} spans, removed {} spans, dropped {} files.",
+                        "\nPruned {} snapshots, renamed {}, repaired {} spans, removed {} spans, dropped {} files.",
                         stats.snapshots_removed,
+                        stats.snapshots_renamed,
                         stats.spans_repaired,
                         stats.spans_removed,
                         stats.files_removed
@@ -6829,6 +6857,7 @@ t_resumed:0|duration:120|canceled:0|finished:1\n"
             spans_repaired: 6,
             spans_removed: 7,
             files_removed: 8,
+            snapshots_renamed: 0,
         };
         (result, Ok(stats))
     }
@@ -6856,6 +6885,21 @@ t_resumed:0|duration:120|canceled:0|finished:1\n"
                 None
             )
         );
+    }
+
+    #[test]
+    fn walk_says_when_the_reconcile_only_renamed() {
+        let (result, stats) = walked(0);
+        let renamed = stats.map(|s| reconcile::PruneStats {
+            snapshots_renamed: 1,
+            ..s
+        });
+        let (out, _) = walk_report(false, &result, &renamed);
+        assert!(
+            out.contains("Reconciled: 1 snapshots gone from the source"),
+            "{out}"
+        );
+        assert!(!out.contains("already consistent"), "{out}");
     }
 
     #[test]
