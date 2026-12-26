@@ -6563,11 +6563,14 @@ for words in "A" "A B"; do
     configured_fixture "@/gone.pkg.tar.zst"
     run_driver_env session "${drives[@]}" --unattended
     package_refused "configured, $words, missing" 1 "[recovery_os].package in $T/config.toml: $T/gone.pkg.tar.zst is not a readable file"
-    configured_fixture "@/unreadable.pkg.tar.zst"
-    printf 'pkg' >"$T/unreadable.pkg.tar.zst"
-    chmod 000 "$T/unreadable.pkg.tar.zst"
-    run_driver_env session "${drives[@]}" --unattended
-    package_refused "configured, $words, unreadable" 1 "[recovery_os].package in $T/config.toml: $T/unreadable.pkg.tar.zst is not a readable file"
+    # root reads through mode 000, so only an unprivileged run can make it unreadable
+    if ((EUID != 0)); then
+        configured_fixture "@/unreadable.pkg.tar.zst"
+        printf 'pkg' >"$T/unreadable.pkg.tar.zst"
+        chmod 000 "$T/unreadable.pkg.tar.zst"
+        run_driver_env session "${drives[@]}" --unattended
+        package_refused "configured, $words, unreadable" 1 "[recovery_os].package in $T/config.toml: $T/unreadable.pkg.tar.zst is not a readable file"
+    fi
     configured_fixture "@/${PKG##*/}" "${PKG_SHA//[0-9]/0}"
     run_driver_env session "${drives[@]}" --unattended
     package_refused "configured, $words, another sha256" 1 "[recovery_os].package_sha256 in $T/config.toml"
