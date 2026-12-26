@@ -45,11 +45,14 @@
 //! reads as arithmetic, with no command substitution in it, are no commands;
 //! a command substitution in double quotes is read as an unquoted one; its
 //! brace expansion is each word it makes; builtins are not looked up — a
-//! function's name is,
-//! as a wrapper, `exec` or a branch where it is not defined runs the
-//! program. When a cron daemon is among the units, its tables and scripts
-//! are read the same way. Each runner's config is the `-c` it passes, else
-//! btrbk's default; it is only `lstat`ed.
+//! function's name is, as a wrapper, `exec` or a branch where it is not
+//! defined runs the program. Quoting is read as who reads it does: bash's
+//! `$'…'` and `$"…"` ([`ansi_c`]), systemd's C-style escapes
+//! ([`systemd_escape`]), and env's options run together or shortened
+//! ([`env_option`]), one it does not know as unknown (bd
+//! DAS-Backup-Manager-eg4j.26). When a cron daemon is among the units, its
+//! tables and scripts are read the same way. Each runner's config is the `-c`
+//! it passes, else btrbk's default; it is only `lstat`ed.
 //!
 //! Everything is read with the parent module's rules: `O_NOATIME`, absent
 //! told from unreadable, and nothing written. A link is never read on a
@@ -92,20 +95,24 @@
 //! plain words): a program named through a variable or in an option's
 //! value, or a variable after a literal prefix (`/root/bin/$JOB`); a bare
 //! name given to a program that looks it up itself (`chronic`, `command`,
-//! `eval`, `screen`); a program behind a wrapper this does not know; a
-//! binary; a file with no `#!` line that is run anyway (a shell or `execvp`
-//! runs it as sh) or sourced; what a shell reads from stdin or a
-//! here-document; another interpreter's calls beyond the above; a relative
-//! argument; a program put in place at boot and then run, or written to a
-//! memory filesystem other than `/run` (a tmpfs `/tmp`); `DefaultEnvironment=`
-//! in `system.conf` and a login shell's `/etc/profile.d`; a function named
-//! like an [`INERT`] program that a script gets from a file it sources; a
-//! command substitution in a `for`, `select` or `case` header; a directory
-//! only that OS can resolve at the front of a unit's `PATH` once a script
-//! sets its own, where a program found in a directory the script added
-//! hides it; units generators create at boot (and `systemd.unit=` on the kernel
-//! command line), units udev, D-Bus or mounts start, user units and user
-//! managers, and `/etc/rc.local`.
+//! `eval`, `screen`); a program behind a wrapper this does not know, or
+//! behind one other than env by options run together or shortened (`su -lc`,
+//! `timeout -vk 5 10`, `flock --comm`) or by an env assignment whose name is
+//! no shell variable's (`a.b=c`); a bare name after systemd's `|` prefix with
+//! another before it (`-|`); a program whose own name holds a `$`, a glob
+//! character or a `~`, however quoted; a binary; a file with no `#!` line
+//! that is run anyway (a shell or `execvp` runs it as sh) or sourced; what a
+//! shell reads from stdin or a here-document; another interpreter's calls
+//! beyond the above; a relative argument; a program put in place at boot and
+//! then run, or written to a memory filesystem other than `/run` (a tmpfs
+//! `/tmp`); `DefaultEnvironment=` in `system.conf` and a login shell's
+//! `/etc/profile.d`; a function named like an [`INERT`] program that a script
+//! gets from a file it sources; a command substitution in a `for`, `select`
+//! or `case` header; a directory only that OS can resolve at the front of a
+//! unit's `PATH` once a script sets its own, where a program found in a
+//! directory the script added hides it; units generators create at boot (and
+//! `systemd.unit=` on the kernel command line), units udev, D-Bus or mounts
+//! start, user units and user managers, and `/etc/rc.local`.
 
 mod tmpfiles;
 
@@ -393,9 +400,10 @@ struct Wrapper {
 const WRAPPERS: [Wrapper; 25] = [
     Wrapper {
         name: "env",
-        valued: &["-u", "--unset", "-C", "--chdir", "-a", "--argv0"],
+        // Its options are [`env_option`]'s.
+        valued: &[],
         operands: 0,
-        command: &["-S", "--split-string"],
+        command: &[],
     },
     Wrapper {
         name: "nice",
@@ -1772,16 +1780,16 @@ fn program_from_text(text: String, role: Role) -> Program {
 
 /// What a `#!` line (the text after `#!`) has the kernel run: its
 /// interpreter, or past `env` (the interpreter `hashbang_of`'s `is_env`
-/// says is env: [`named_env`], or [`Findings::is_env`]) and its
-/// `-i`/`-0`/`-v` options and assignments, the program env runs — a bare
-/// name env finds in the `PATH`.
+/// says is env: [`named_env`], or [`Findings::is_env`]) and its options
+/// without a value ([`env_option`]) and assignments, the program env runs —
+/// a bare name env finds in the `PATH`.
 #[derive(Debug, PartialEq, Eq)]
 enum Hashbang<'a> {
     /// Nothing named.
     None,
     /// The interpreter, or (`env` true) the program env runs.
     Program { word: &'a str, env: bool },
-    /// `env -S…` or `--split-string…`: env splits `line` and runs it as its
+    /// `env -S…`, `-iS…` or `--split…`: env splits `line` and runs it as its
     /// own command line, `<env> <line>`, options and all.
     Split { env: &'a str, line: &'a str },
     /// An env option this does not read.
@@ -1799,6 +1807,114 @@ fn next_word(s: &str) -> (&str, &str) {
 /// (`/usr/sbin/env`, `/usr/bin//env`), as [`run_from`] tells a wrapper.
 fn named_env(word: &str) -> bool {
     word.rsplit('/').next() == Some("env")
+}
+
+/// What one option word of env's gives it ([`env_option`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvOption<'a> {
+    /// Nothing env takes a value or a command line from.
+    Flag,
+    /// A value, in the word itself (`joined`) or the next one.
+    Value { joined: bool },
+    /// The command line `-S` splits: in the word itself, or the next one.
+    Split(Option<&'a str>),
+    /// One this does not read: unknown, ambiguous, or `--env0-from`, whose
+    /// file sets the environment.
+    Unread,
+}
+
+/// How a long option of env's takes a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Takes {
+    Nothing,
+    /// Only joined on, `--name=value`.
+    Optional,
+    Value,
+    /// The command line it splits, as a value.
+    Line,
+    /// A file that sets the environment, as a value.
+    Environment,
+}
+
+/// GNU env's long options (coreutils 9.12).
+const ENV_OPTIONS: [(&str, Takes); 14] = [
+    ("argv0", Takes::Value),
+    ("block-signal", Takes::Optional),
+    ("chdir", Takes::Value),
+    ("debug", Takes::Nothing),
+    ("default-signal", Takes::Optional),
+    ("env0-from", Takes::Environment),
+    ("help", Takes::Nothing),
+    ("ignore-environment", Takes::Nothing),
+    ("ignore-signal", Takes::Optional),
+    ("list-signal-handling", Takes::Nothing),
+    ("null", Takes::Nothing),
+    ("split-string", Takes::Line),
+    ("unset", Takes::Value),
+    ("version", Takes::Nothing),
+];
+
+/// What the option word `w` of env's (it starts with `-`, and is not `--`)
+/// gives it, as GNU `getopt_long` reads it: a long option by any start of
+/// its name that is no other's, short ones run together, the first that
+/// takes a value taking the rest of the word (bd DAS-Backup-Manager-eg4j.26).
+fn env_option(w: &str) -> EnvOption<'_> {
+    if let Some(long) = w.strip_prefix("--") {
+        let (name, value) = match long.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (long, None),
+        };
+        let mut named = ENV_OPTIONS.iter().filter(|(n, _)| n.starts_with(name));
+        let (Some((_, takes)), None) = (named.next(), named.next()) else {
+            return EnvOption::Unread;
+        };
+        return match (takes, value) {
+            (Takes::Line, line) => EnvOption::Split(line),
+            (Takes::Value, value) => EnvOption::Value {
+                joined: value.is_some(),
+            },
+            (Takes::Optional, _) | (Takes::Nothing, None) => EnvOption::Flag,
+            (Takes::Environment, _) | (Takes::Nothing, Some(_)) => EnvOption::Unread,
+        };
+    }
+    for (i, c) in w.char_indices().skip(1) {
+        let rest = &w[i + c.len_utf8()..];
+        match c {
+            'i' | '0' | 'v' => {}
+            'u' | 'C' | 'a' => {
+                return EnvOption::Value {
+                    joined: !rest.is_empty(),
+                };
+            }
+            'S' => return EnvOption::Split((!rest.is_empty()).then_some(rest)),
+            _ => return EnvOption::Unread,
+        }
+    }
+    EnvOption::Flag
+}
+
+/// What env, named `env`, runs of the command line `line` its `-S` gives,
+/// with the words `after` it: it splits `line`, puts its words before those,
+/// and reads the whole again, options and all.
+fn env_split(env: &str, line: &str, after: &[String]) -> Launch {
+    if env_split_unread(line) {
+        return Launch::Unread(env_split_why(&format!("env -S {line}")));
+    }
+    let quoted = |w: &str| format!("'{}'", w.replace('\'', "'\\''"));
+    let options = shell_words(line)
+        .first()
+        .or(after.first())
+        .is_some_and(|w| w.starts_with('-'));
+    let mut whole = if options {
+        format!("{} {line}", quoted(env))
+    } else {
+        line.to_string()
+    };
+    for word in after {
+        whole.push(' ');
+        whole.push_str(&quoted(word));
+    }
+    Launch::Inline(whole)
 }
 
 /// Whether a command line env `-S` splits holds what env reads its own way
@@ -1835,32 +1951,22 @@ fn hashbang_of(line: &str, is_env: impl Fn(&str) -> bool) -> Hashbang<'_> {
         if w.is_empty() {
             return Hashbang::None;
         }
-        let split = if !options {
-            None
-        } else if w == "-S" || w == "--split-string" {
-            Some(after)
-        } else if w.starts_with("--split-string=") {
-            Some(&rest["--split-string=".len()..])
-        } else if w.starts_with("-S") {
-            Some(&rest[2..])
-        } else {
-            None
-        };
-        if let Some(line) = split {
-            let line = line.trim();
-            if line.is_empty() {
-                return Hashbang::None;
-            }
-            return Hashbang::Split { env, line };
-        }
         if options && w == "--" {
             options = false;
         } else if options && w.starts_with('-') {
-            if !matches!(
-                w,
-                "-" | "-i" | "-0" | "-v" | "--ignore-environment" | "--null" | "--debug"
-            ) {
-                return Hashbang::Unread(w);
+            match env_option(w) {
+                EnvOption::Flag => {}
+                // The kernel gives env the rest of the line as one word: a
+                // command line joined on goes on to its end.
+                EnvOption::Split(joined) => {
+                    let line = joined.map_or(after, |line| &rest[w.len() - line.len()..]);
+                    let line = line.trim();
+                    if line.is_empty() {
+                        return Hashbang::None;
+                    }
+                    return Hashbang::Split { env, line };
+                }
+                EnvOption::Value { .. } | EnvOption::Unread => return Hashbang::Unread(w),
             }
         } else if !is_assignment(w) {
             return Hashbang::Program { word: w, env: true };
@@ -2455,7 +2561,7 @@ fn parse_unit(texts: impl IntoIterator<Item = String>) -> UnitSettings {
                     if value.is_empty() {
                         settings.environment_path = None;
                     }
-                    for assignment in words(value) {
+                    for assignment in systemd_words(value) {
                         if let Some(path) = assignment.strip_prefix("PATH=") {
                             settings.environment_path = Some(path.to_string());
                         }
@@ -2555,40 +2661,33 @@ fn load_unit(
     }
 }
 
-/// The words of a command or a script line as systemd reads a command: split
-/// at blanks and at shell operators, each operator a word of its own; quotes
-/// group and are removed, a backslash escapes the next character. systemd's
-/// `|` prefix is split off as an operator, before the word it prefixes. A
-/// `&` in a redirection (`&>`, `2>&1`) is no operator, and `$((…))` is one
+/// Whose quoting [`split`] reads a line in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quoting {
+    /// A shell's words and quotes, what is in double quotes left whole.
+    Plain,
+    /// A shell's, a command substitution in double quotes split out.
+    Shell,
+    /// systemd's: C-style escapes, in quotes and out ([`systemd_escape`]).
+    Systemd,
+}
+
+/// The words of a command or a script line: split at blanks and at shell
+/// operators, each operator a word of its own; quotes group and are removed,
+/// a backslash escapes the next character, `$'…'` is decoded ([`ansi_c`]).
+/// A `&` in a redirection (`&>`, `2>&1`) is no operator, and `$((…))` is one
 /// word where bash reads arithmetic ([`arithmetic_closes`]) with no command
 /// substitution in it ([`substitutes`]); else its command runs.
 fn words(line: &str) -> Vec<String> {
-    split(line, false)
+    split(line, Quoting::Plain)
 }
 
-/// An `Exec…=` line with each backslash systemd keeps doubled, so that
-/// [`words`] keeps it too: systemd ignores an escape it does not know
-/// (`\_`, `\$`), leaving the backslash in the word, where env `-S` reads it
-/// its own way (bd DAS-Backup-Manager-eg4j.25). The escapes it knows — C's,
-/// `\s`, `\x`, `\u`, `\U`, octal, a blank, `\;` — are left to [`words`].
-fn systemd_escapes(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        out.push(c);
-        if c != '\\' {
-            continue;
-        }
-        match chars.peek() {
-            Some(&n) if "abfnrtv\\\"'sxuU01234567;".contains(n) || n.is_whitespace() => {
-                out.push(n);
-                chars.next();
-            }
-            Some(_) => out.push('\\'),
-            None => {}
-        }
-    }
-    out
+/// [`words`] of an `Exec…=` line or another setting systemd splits so
+/// (systemd.syntax(7), "Quoting"): its escapes decoded, a backslash before
+/// anything else kept. A `$'` is a `$` and a quote there. systemd's `|`
+/// prefix is split off as an operator, before the word it prefixes.
+fn systemd_words(line: &str) -> Vec<String> {
+    split(line, Quoting::Systemd)
 }
 
 /// [`words`] as sh reads a line: a command substitution in double quotes
@@ -2596,7 +2695,135 @@ fn systemd_escapes(raw: &str) -> String {
 /// are split out of the quotes, which go on after it. systemd's quotes are
 /// its own: a `sh -c "… $(cmd)"` line it passes on whole is that shell's.
 fn shell_words(line: &str) -> Vec<String> {
-    split(line, true)
+    split(line, Quoting::Shell)
+}
+
+/// The number the first digits of `s` in `radix` make, `max` of them at
+/// most, and how many there are.
+fn number(s: &[u8], radix: u32, max: usize) -> (u32, usize) {
+    s.iter()
+        .take(max)
+        .map_while(|b| char::from(*b).to_digit(radix))
+        .fold((0, 0), |(value, n), digit| {
+            (value.wrapping_mul(radix).wrapping_add(digit), n + 1)
+        })
+}
+
+/// The escape systemd reads at the start of `s`, the text after a backslash
+/// (systemd.syntax(7), "Supported escapes"; systemd 262): the bytes it
+/// stands for, and its length. `None` for one it does not know, a NUL or a
+/// number out of range, whose backslash it keeps. `\;` is one here too: in
+/// an `Exec…=` line it is an argument `;`.
+fn systemd_escape(s: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let c = *s.first()?;
+    let one = |b: u8| Some((vec![b], 1));
+    let code = |digits: usize| {
+        let (value, n) = number(&s[1..], 16, digits);
+        let c = char::from_u32(value).filter(|c| n == digits && *c != '\0')?;
+        Some((c.to_string().into_bytes(), 1 + n))
+    };
+    match c {
+        b'a' => one(0x07),
+        b'b' => one(0x08),
+        b'f' => one(0x0c),
+        b'n' => one(b'\n'),
+        b'r' => one(b'\r'),
+        b't' => one(b'\t'),
+        b'v' => one(0x0b),
+        b's' => one(b' '),
+        b'\\' | b'"' | b'\'' | b';' => one(c),
+        b'x' => match number(&s[1..], 16, 2) {
+            (value, 2) if value != 0 => Some((vec![value as u8], 3)),
+            _ => None,
+        },
+        b'u' => code(4),
+        b'U' => code(8),
+        _ => match number(s, 8, 3) {
+            (value @ 1..=0xff, 3) => Some((vec![value as u8], 3)),
+            _ => None,
+        },
+    }
+}
+
+/// What bash makes of the text `body` of a `$'…'` (bash(1), "QUOTING"; bash
+/// 5.3): its escapes decoded, an unknown one kept with its backslash, the
+/// string ended at a NUL. What is no UTF-8 is U+FFFD, a name that cannot be
+/// told ([`Findings::program`]).
+fn ansi_c(body: &str) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = body.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        let escape = rest;
+        let Some((&c, tail)) = escape.split_first() else {
+            out.push(b);
+            break;
+        };
+        rest = tail;
+        match c {
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b'e' | b'E' => out.push(0x1b),
+            b'f' => out.push(0x0c),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'v' => out.push(0x0b),
+            b'\\' | b'\'' | b'"' | b'?' => out.push(c),
+            b'0'..=b'7' => {
+                let (value, n) = number(escape, 8, 3);
+                out.push(value as u8);
+                rest = &escape[n..];
+            }
+            // `\x{…}`: every digit, the last byte's worth kept.
+            b'x' if tail.first() == Some(&b'{') => {
+                let (value, n) = number(&tail[1..], 16, usize::MAX);
+                out.push(value as u8);
+                rest = &tail[1 + n..];
+                rest = rest.strip_prefix(b"}").unwrap_or(rest);
+            }
+            b'x' | b'u' | b'U' => {
+                let max = match c {
+                    b'x' => 2,
+                    b'u' => 4,
+                    _ => 8,
+                };
+                let (value, n) = number(tail, 16, max);
+                rest = &tail[n..];
+                if n == 0 {
+                    out.extend([b, c]);
+                } else if c == b'x' {
+                    out.push(value as u8);
+                } else if let Some(c) = char::from_u32(value) {
+                    out.extend(c.to_string().into_bytes());
+                } else {
+                    out.push(0xff);
+                }
+            }
+            // `\cX`, control-X; `\c\\` is one backslash's.
+            b'c' if !tail.is_empty() => {
+                let x = tail[0];
+                rest = &tail[1..];
+                if x == b'\\' {
+                    rest = rest.strip_prefix(b"\\").unwrap_or(rest);
+                }
+                out.push(if x == b'?' {
+                    0x7f
+                } else {
+                    x.to_ascii_uppercase() & 0x1f
+                });
+            }
+            _ => out.extend([b, c]),
+        }
+    }
+    if let Some(end) = out.iter().position(|b| *b == 0) {
+        out.truncate(end);
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Where a command substitution split out of double quotes ends
@@ -2610,8 +2837,10 @@ enum Resume {
     Backtick,
 }
 
-/// [`words`], or with `shell` [`shell_words`].
-fn split(line: &str, shell: bool) -> Vec<String> {
+/// The words of `line` in `quoting`: [`words`], [`shell_words`],
+/// [`systemd_words`].
+fn split(line: &str, quoting: Quoting) -> Vec<String> {
+    let shell = quoting == Quoting::Shell;
     let mut out = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
@@ -2622,6 +2851,28 @@ fn split(line: &str, shell: bool) -> Vec<String> {
     let mut resume: Vec<Resume> = Vec::new();
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
+        if quoting == Quoting::Systemd && c == '\\' {
+            // Escapes in a row are decoded together: they may be the bytes
+            // of one character.
+            let mut bytes = Vec::new();
+            loop {
+                // The longest is `UNNNNNNNN`.
+                let next: String = chars.clone().take(9).collect();
+                if let Some((decoded, len)) = systemd_escape(next.as_bytes()) {
+                    bytes.extend(decoded);
+                    chars.nth(len - 1);
+                } else {
+                    bytes.push(b'\\');
+                    bytes.extend(chars.next().map(String::from).unwrap_or_default().bytes());
+                }
+                if chars.next_if_eq(&'\\').is_none() {
+                    break;
+                }
+            }
+            word.push_str(&String::from_utf8_lossy(&bytes));
+            in_word = true;
+            continue;
+        }
         if shell && quote == Some('"') {
             if c == '`' {
                 quote = None;
@@ -2648,16 +2899,11 @@ fn split(line: &str, shell: bool) -> Vec<String> {
                 .then(|| array_value(chars.clone()))
                 .flatten();
         match quote {
-            // `$'…'` (ANSI-C quoting, tracked as `$`, as [`shell_lines`]
-            // does): a backslash escapes the next character, `\'` included.
-            Some('$') if c == '\'' => quote = None,
-            Some('$') if c == '\\' => word.extend(chars.next()),
-            Some('$') => word.push(c),
             Some(q) if c == q => quote = None,
             // sh keeps a backslash in single quotes, and in double quotes one
             // before anything but `$`, `` ` ``, `"`, `\` or a newline: what
             // the program is given (env -S reads its own; bd
-            // DAS-Backup-Manager-eg4j.25). systemd's quotes unescape.
+            // DAS-Backup-Manager-eg4j.25).
             Some('\'') if shell && c == '\\' => word.push(c),
             Some('"')
                 if shell
@@ -2669,12 +2915,22 @@ fn split(line: &str, shell: bool) -> Vec<String> {
             Some(_) if c == '\\' => word.extend(chars.next()),
             Some(_) => word.push(c),
             None => match c {
-                '$' if shell && chars.peek() == Some(&'\'') => {
-                    word.push(c);
+                // `$'…'` (ANSI-C quoting): up to its `'`, where a backslash
+                // escapes the next character, `\'` included.
+                '$' if quoting != Quoting::Systemd && chars.peek() == Some(&'\'') => {
                     chars.next();
-                    quote = Some('$');
+                    let mut body = String::new();
+                    while let Some(c) = chars.next().filter(|c| *c != '\'') {
+                        body.push(c);
+                        if c == '\\' {
+                            body.extend(chars.next());
+                        }
+                    }
+                    word.push_str(&ansi_c(&body));
                     in_word = true;
                 }
+                // `$"…"`, a string to translate: a double quote.
+                '$' if quoting != Quoting::Systemd && chars.peek() == Some(&'"') => {}
                 '\'' | '"' => {
                     quote = Some(c);
                     in_word = true;
@@ -3156,8 +3412,9 @@ enum Launch {
         path: Option<String>,
     },
     Inline(String),
-    /// A command line passed on whole that is not read: what it runs may be
-    /// btrbk (`env -S` with an escape or a variable, [`env_split_unread`]).
+    /// What is not read, and may run btrbk: why. A command line passed on
+    /// whole (`env -S` with an escape or a variable, [`env_split_unread`]),
+    /// or an option of env's ([`EnvOption::Unread`]).
     Unread(String),
     /// A word `owner` is given, which it may run.
     Argument {
@@ -3466,41 +3723,55 @@ fn wrapper_operand(
     let mut options = true;
     let mut path = None;
     let mut rest = words.iter().enumerate().skip(from);
-    // A command line an option passes: env's `-S` one holding what env reads
-    // its own way ([`env_split_unread`]) is not read.
-    let inline = |line: &str| {
-        if wrapper.name == "env" && env_split_unread(line) {
-            Launch::Unread(format!("env -S {line}"))
-        } else {
-            Launch::Inline(line.to_string())
-        }
-    };
     while let Some((j, w)) = rest.next() {
+        if wrapper.name == "env" && options && w.starts_with('-') && w != "--" {
+            match env_option(w) {
+                EnvOption::Flag | EnvOption::Value { joined: true } => {}
+                EnvOption::Value { joined: false } => {
+                    rest.next();
+                }
+                EnvOption::Split(joined) => {
+                    // The line, and where the words after it start.
+                    let split = match joined {
+                        Some(line) => Some((line, j + 1)),
+                        None => words.get(j + 1).map(|line| (line.as_str(), j + 2)),
+                    };
+                    found.extend(
+                        split.map(|(line, next)| env_split(&words[from - 1], line, &words[next..])),
+                    );
+                    return (Inner::Neither, operand);
+                }
+                EnvOption::Unread => found.push(Launch::Unread(format!(
+                    "it gives env {w}, an option not read here"
+                ))),
+            }
+            continue;
+        }
         if options && wrapper.command.contains(&w.as_str()) {
-            found.extend(words.get(j + 1).map(|line| inline(line)));
+            found.extend(words.get(j + 1).map(|line| Launch::Inline(line.clone())));
             return (Inner::Neither, operand);
         }
         if let Some((flag, line)) = w.split_once('=')
             && options
             && wrapper.command.contains(&flag)
         {
-            found.push(inline(line));
+            found.push(Launch::Inline(line.to_string()));
             return (Inner::Neither, operand);
         }
-        // A short one with its value joined on (`-Sline`).
+        // A short one with its value joined on (`-cline`).
         if options
             && !w.starts_with("--")
             && let Some(flag) = w.get(..2)
             && w.len() > 2
             && wrapper.command.contains(&flag)
         {
-            found.push(inline(&w[2..]));
+            found.push(Launch::Inline(w[2..].to_string()));
             return (Inner::Neither, operand);
         }
         if options && w == "--" {
             options = false;
         } else if options && w.starts_with('-') {
-            // `-` alone too: env's -i, su's login shell.
+            // `-` alone too: su's login shell.
             if wrapper.valued.contains(&w.as_str()) {
                 rest.next(); // its value
             }
@@ -3689,8 +3960,9 @@ fn known(dirs: &[&str]) -> SearchPath {
 
 /// The directories a `PATH` value `raw` names: each absolute entry as
 /// written; `$PATH` (or `${PATH}`) the `current` ones where a shell expands
-/// it — systemd and cron expand nothing (`None`); anything else a directory
-/// only that OS knows.
+/// it — systemd and cron expand nothing (`None`); anything else, one with a
+/// backslash too (systemd ignores a line with an escape it does not know),
+/// a directory only that OS knows.
 fn parse_path(raw: &str, current: Option<&[Dir]>) -> Vec<Dir> {
     let mut path = Vec::new();
     for entry in raw.split(':') {
@@ -3698,7 +3970,9 @@ fn parse_path(raw: &str, current: Option<&[Dir]>) -> Vec<Dir> {
             Some(current) if matches!(entry, "$PATH" | "${PATH}") => {
                 path.extend(current.iter().cloned());
             }
-            _ if entry.starts_with('/') && !entry.contains(['$', '`', '%']) => {
+            _ if entry.starts_with('/')
+                && !entry.contains(['$', '`', '%', '\\', char::REPLACEMENT_CHARACTER]) =>
+            {
                 path.push(Dir::Known(entry.trim_matches('/').to_string()));
             }
             _ => path.push(Dir::Unknown(format!(
@@ -4277,17 +4551,22 @@ impl Findings<'_> {
         exec: &SearchPath,
         env: &SearchPath,
     ) -> Runs {
-        let mut raw_words = words(&systemd_escapes(raw));
+        let raw_words = systemd_words(raw);
+        let mut lines = Vec::new();
         let grammar = if raw_words.first().is_some_and(|w| w == "|") {
-            // The rest is a shell's, which reads its own quotes.
-            raw_words = shell_words(raw);
-            raw_words.remove(0);
+            // The rest is a shell's, which reads its own quotes; systemd
+            // decodes its escapes first, so a line with one is read so too.
+            lines.push(shell_words(raw).into_iter().skip(1).collect());
+            if raw.contains('\\') {
+                lines.push(shell_words(&raw_words[1..].join(" ")));
+            }
             Grammar::Shell
         } else {
+            lines.push(raw_words);
             Grammar::Systemd
         };
         if grammar == Grammar::Systemd {
-            for command in raw_words.split(|w| w == ";") {
+            for command in lines[0].split(|w| w == ";") {
                 if let Some(program) = command.first()
                     && !expand_specifiers(unit, program).1
                 {
@@ -4301,10 +4580,6 @@ impl Findings<'_> {
                 }
             }
         }
-        let expanded: Vec<String> = raw_words
-            .iter()
-            .map(|w| expand_specifiers(unit, w).0)
-            .collect();
         let none = BTreeSet::new();
         let at = At {
             who,
@@ -4313,8 +4588,12 @@ impl Findings<'_> {
             exec,
             functions: &none,
         };
-        let mut path = env.clone();
-        self.words_run(at, &mut path, &expanded, grammar)
+        let mut runs = Vec::new();
+        for line in &lines {
+            let expanded: Vec<String> = line.iter().map(|w| expand_specifiers(unit, w).0).collect();
+            runs.extend(self.words_run(at, &mut env.clone(), &expanded, grammar));
+        }
+        runs
     }
 
     /// What a command line's words run that is btrbk: btrbk named in it, and
@@ -4340,11 +4619,8 @@ impl Findings<'_> {
                     runs.extend(self.inline(at, path, &line));
                     continue;
                 }
-                Launch::Unread(line) => {
-                    self.unknown(
-                        format!("{} may run btrbk: {}", at.who, env_split_why(&line)),
-                        None,
-                    );
+                Launch::Unread(why) => {
+                    self.unknown(format!("{} may run btrbk: {why}", at.who), None);
                     continue;
                 }
                 Launch::Path(raw) => {
@@ -4484,6 +4760,20 @@ impl Findings<'_> {
         }
         // sh expands these when it runs: only that OS could resolve them.
         if !how.literal && word.contains(['$', '`', '*', '?', '[', '~']) {
+            return Vec::new();
+        }
+        // A name with a byte in it that is no UTF-8: which file it is cannot
+        // be told.
+        if word.contains(char::REPLACEMENT_CHARACTER)
+            && (how.role != Role::Argument || word.starts_with('/'))
+        {
+            self.unknown(
+                format!(
+                    "{} may run btrbk through {word}: a name that is not UTF-8, not looked up",
+                    at.who
+                ),
+                None,
+            );
             return Vec::new();
         }
         let found = if word.starts_with('/') {
@@ -6953,7 +7243,7 @@ mod tests {
                         if literal { " literal" } else { "" }
                     )),
                     Launch::Inline(line) => Some(format!("[{line}]")),
-                    Launch::Unread(line) => Some(format!("<{line}>")),
+                    Launch::Unread(_) => Some("<unread>".into()),
                     Launch::Argument { .. } | Launch::Path(_) => None,
                 })
                 .collect()
@@ -7032,9 +7322,9 @@ mod tests {
             (
                 "env -S 'a\\\\_b'",
                 Systemd,
-                vec!["env Program literal", "<env -S a\\_b>"],
+                vec!["env Program literal", "<unread>"],
             ),
-            ("env -S '${X}'", Shell, vec!["env Program", "<env -S ${X}>"]),
+            ("env -S '${X}'", Shell, vec!["env Program", "<unread>"]),
             ("flock -c '${X}'", Shell, vec!["flock Program", "[${X}]"]),
             (
                 "nice -n 19 ionice -c 3 /opt/b.sh",
@@ -11092,6 +11382,340 @@ mod tests {
                 "{exec} / {job:?}"
             );
         }
+    }
+
+    /// Every verdict of `cases` (the unit's lines, the job script's text)
+    /// that is none of those wanted; the job is at `/usr/local/bin/job`.
+    fn read_wrong(
+        root: &Path,
+        cases: &[(&str, Option<&str>, &[BootVerdict])],
+    ) -> Vec<(String, BootVerdict, Vec<String>)> {
+        let mut wrong = Vec::new();
+        for (exec, job, wanted) in cases {
+            nightly_runs(root, exec);
+            if let Some(text) = job {
+                program_file(root, "usr/local/bin/job", &format!("{text}\n"));
+            }
+            let (got, why) = verdict_of(root);
+            if !wanted.contains(&got) {
+                wrong.push((format!("{exec} / {job:?}"), got, why));
+            }
+        }
+        wrong
+    }
+
+    const JOB: &str = "ExecStart=/usr/local/bin/job";
+    const WILL: &[BootVerdict] = &[BootVerdict::Will];
+    const MAY: &[BootVerdict] = &[BootVerdict::May];
+    const NO: &[BootVerdict] = &[BootVerdict::No];
+
+    /// [`cachyos_mounted`] with env, and `evil`, which runs btrbk.
+    fn evil_root(root: &Path) {
+        cachyos_mounted(root);
+        binary(root, "usr/bin/env");
+        binary(root, "usr/bin/python3");
+        program_file(root, "usr/local/bin/evil", "#!/bin/sh\nexec btrbk run\n");
+    }
+
+    /// Each what bash 5.3 prints for `printf %s $'…'`.
+    #[test]
+    fn eg4j26_ansi_c_quoting_is_decoded_as_bash_does() {
+        for (body, want) in [
+            ("a b", "a b"),
+            (r"\x2fbin\u002fy\057z", "/bin/y/z"),
+            (r"\e\E\a\b\f\n\r\t\v", "\x1b\x1b\x07\x08\x0c\n\r\t\x0b"),
+            (r#"\\\'\"\?"#, "\\'\"?"),
+            // Unknown, or with no digit: kept.
+            (r"\q\x\uZ\UZ\c", r"\q\x\uZ\UZ\c"),
+            // As many digits as each takes, and no more.
+            (r"\1012\x414\u00411\U000000411", "A2A4A1A1"),
+            (r"\u12", "\x12"),
+            (r"\18", "\x018"),
+            (r"\501", "A"),
+            (r"\x{41}b\x{42z\x{414243}", "AbBzC"),
+            (r"\U0001F600\xc3\xa9", "\u{1f600}\u{e9}"),
+            (r"\cA\ca\c?\c\\a\c\'z", "\x01\x01\x7f\x1ca\x1c'z"),
+            // A NUL ends it.
+            (r"a\0b", "a"),
+            (r"a\x00b", "a"),
+            (r"a\400b", "a"),
+            (r"\xe9v", "\u{fffd}v"),
+            (r"\ud800", "\u{fffd}"),
+            ("a\\", "a\\"),
+        ] {
+            assert_eq!(ansi_c(body), want, "{body:?}");
+        }
+        let one = |line: &str| (words(line), shell_words(line));
+        for (line, want) in [
+            (r#"a$'b\'c'd e"#, vec!["ab'cd", "e"]),
+            (r#"a$"b c"$'d'"#, vec!["ab cd"]),
+            ("x $'' y", vec!["x", "", "y"]),
+            (r"\$'a'", vec!["$a"]),
+        ] {
+            let want: Vec<String> = want.into_iter().map(String::from).collect();
+            assert_eq!(one(line), (want.clone(), want), "{line:?}");
+        }
+        assert_eq!(shell_words(r#""$'x'""#), ["$'x'"]);
+    }
+
+    /// Each what `systemd-analyze verify` names the program (systemd 262).
+    #[test]
+    fn eg4j26_systemd_s_words_have_its_escapes_decoded_and_others_kept() {
+        for (line, want) in [
+            (r"n\x31\062\u0033\U00000034", vec!["n1234"]),
+            (r"n\s5 'n\s6'", vec!["n 5", "n 6"]),
+            (r"\a\b\f\n\r\t\v", vec!["\x07\x08\x0c\n\r\t\x0b"]),
+            (r#"\\ \" \'"#, vec!["\\", "\"", "'"]),
+            (
+                r"n\101B n\xc3\xa9 n\xff",
+                vec!["nAB", "n\u{e9}", "n\u{fffd}"],
+            ),
+            (r"n\xffg\377h", vec!["n\u{fffd}g\u{fffd}h"]),
+            // Kept, the backslash too: unknown, a NUL, too few digits, out
+            // of range. A blank after one splits nothing.
+            (r"n\_7 n\$x n\e", vec![r"n\_7", r"n\$x", r"n\e"]),
+            (r"n\x8 n\x00z n\000z", vec![r"n\x8", r"n\x00z", r"n\000z"]),
+            (r"n\400 n\8 n\18", vec![r"n\400", r"n\8", r"n\18"]),
+            (
+                r"n\ud800 n\u0000 n\u033 n\U0000003",
+                vec![r"n\ud800", r"n\u0000", r"n\u033", r"n\U0000003"],
+            ),
+            (r"n\ 9", vec![r"n\ 9"]),
+            (r"n$'\x41'", vec!["n$A"]),
+        ] {
+            assert_eq!(systemd_words(line), want, "{line:?}");
+        }
+    }
+
+    /// Each option word as GNU env 9.12 took it when run.
+    #[test]
+    fn eg4j26_env_s_option_words_are_told_as_getopt_tells_them() {
+        use EnvOption::{Flag, Split, Unread, Value};
+        for (w, want) in [
+            ("-", Flag),
+            ("-i", Flag),
+            ("-0iv", Flag),
+            ("-iS", Split(None)),
+            ("-iSa b", Split(Some("a b"))),
+            ("-iS=a", Split(Some("=a"))),
+            ("-u", Value { joined: false }),
+            ("-iuS", Value { joined: true }),
+            ("-C/", Value { joined: true }),
+            ("-iC", Value { joined: false }),
+            ("-aS", Value { joined: true }),
+            ("-z", Unread),
+            ("-i\u{e9}S", Unread),
+            ("--s", Split(None)),
+            ("--split=a b", Split(Some("a b"))),
+            ("--split-string=", Split(Some(""))),
+            ("--un", Value { joined: false }),
+            ("--c=/", Value { joined: true }),
+            ("--a", Value { joined: false }),
+            ("--block", Flag),
+            ("--block-signal=INT", Flag),
+            ("--default-signal", Flag),
+            ("--ignore-s", Flag),
+            ("--ignore-e", Flag),
+            ("--l", Flag),
+            ("--n", Flag),
+            ("--deb", Flag),
+            ("--h", Flag),
+            ("--v", Flag),
+            // Ambiguous, unknown, a value where none goes, a file of
+            // variables.
+            ("--i", Unread),
+            ("--de", Unread),
+            ("--split-strings", Unread),
+            ("--debug=1", Unread),
+            ("--e", Unread),
+            ("--env0-from=/x", Unread),
+        ] {
+            assert_eq!(env_option(w), want, "{w}");
+        }
+    }
+
+    /// `$'…'` and `$"…"` are quotes: what they hold is the word bash runs
+    /// (checked against bash 5.3; bd DAS-Backup-Manager-eg4j.26).
+    #[test]
+    fn eg4j26_a_program_in_dollar_quotes_is_the_word_bash_makes_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        let wrong = read_wrong(
+            root,
+            &[
+                (JOB, Some("#!/bin/sh\n$'/usr/local/bin/evil'"), WILL),
+                (JOB, Some("#!/bin/sh\nexec $\"/usr/local/bin/evil\""), WILL),
+                (JOB, Some("#!/bin/sh\n/usr/local/bin/$'evil' x"), WILL),
+                (
+                    JOB,
+                    Some("#!/bin/bash\n$'\\x2fusr\\057local/bin/\\u0065vil'"),
+                    WILL,
+                ),
+                (JOB, Some("#!/bin/sh\nsh -c $'true\\nevil'"), WILL),
+                (JOB, Some("#!/bin/sh\n. $'/usr/local/bin/evil'"), WILL),
+                (JOB, Some("#!/bin/sh\nenv -S $'evil\\x20x'"), WILL),
+                (
+                    JOB,
+                    Some("#!/bin/sh\ncat <<$'EOF'\nx\nEOF\n/usr/local/bin/evil"),
+                    WILL,
+                ),
+                // A byte that is no UTF-8: the file it names cannot be told.
+                (JOB, Some("#!/bin/sh\n$'/usr/local/bin/\\xe9vil'"), MAY),
+            ],
+        );
+        assert!(wrong.is_empty(), "read wrong: {wrong:#?}");
+        // The converse: what ordinary scripts write in them runs nothing.
+        let wrong = read_wrong(
+            root,
+            &[
+                (JOB, Some("#!/bin/bash\nIFS=$'\\n'\nprintf $'a\\tb\\n'"), NO),
+                (JOB, Some("#!/bin/bash\nIFS=$' \\t\\n' read -r a b"), NO),
+                (JOB, Some("#!/bin/bash\nread -r -d $'\\0' x"), NO),
+                (
+                    JOB,
+                    Some("#!/bin/bash\necho $\"Usage: $0 {start|stop}\""),
+                    NO,
+                ),
+                (JOB, Some("#!/bin/bash\n$'/usr/bin/true' $'it\\'s'"), NO),
+                (JOB, Some("#!/bin/bash\necho $'\\e[1;31mred\\e[0m'"), NO),
+            ],
+        );
+        assert!(wrong.is_empty(), "read wrong: {wrong:#?}");
+    }
+
+    /// env's options run together or shortened are read as GNU env 9.12
+    /// reads them (each line run; bd DAS-Backup-Manager-eg4j.26).
+    #[test]
+    fn eg4j26_env_options_run_together_or_shortened_are_read_as_getopt_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        let wrong = read_wrong(
+            root,
+            &[
+                ("ExecStart=/usr/bin/env -iS/usr/local/bin/evil", None, WILL),
+                ("ExecStart=/usr/bin/env -iS \"/bin/sh -c evil\"", None, WILL),
+                ("ExecStart=/usr/bin/env -vS evil", None, WILL),
+                ("ExecStart=/usr/bin/env --split=evil", None, WILL),
+                ("ExecStart=/usr/bin/env --s \"evil x\"", None, WILL),
+                ("ExecStart=/usr/bin/env -iu FOO evil", None, WILL),
+                ("ExecStart=/usr/bin/env -iC / evil", None, WILL),
+                ("ExecStart=/usr/bin/env -uS evil", None, WILL),
+                ("ExecStart=/usr/bin/env --un FOO evil", None, WILL),
+                ("ExecStart=/usr/bin/env --ch / evil", None, WILL),
+                ("ExecStart=/usr/bin/env --c=/ evil", None, WILL),
+                // The split line may start with options, and what follows it
+                // follows its words.
+                ("ExecStart=/usr/bin/env -S \"-i evil\"", None, WILL),
+                ("ExecStart=/usr/bin/env -S -i evil", None, WILL),
+                (
+                    "ExecStart=/usr/bin/env -S \"sh -c\" \"evil 'x'\"",
+                    None,
+                    WILL,
+                ),
+                ("ExecStart=/usr/bin/env \"-S-iS evil\"", None, WILL),
+                (JOB, Some("#!/usr/bin/env -iS evil"), WILL),
+                (JOB, Some("#!/usr/bin/env -vSevil"), WILL),
+                (JOB, Some("#!/usr/bin/env --split=evil"), WILL),
+                (JOB, Some("#!/bin/sh\nenv -iS'evil x'"), WILL),
+                // One GNU env does not know, or finds ambiguous, may.
+                ("ExecStart=/usr/bin/env -f x true", None, MAY),
+                ("ExecStart=/usr/bin/env --ignore true", None, MAY),
+                ("ExecStart=/usr/bin/env --debug=1 true", None, MAY),
+                (JOB, Some("#!/usr/bin/env --zz python3"), MAY),
+            ],
+        );
+        assert!(wrong.is_empty(), "read wrong: {wrong:#?}");
+        // The converse: env running a stock program runs no btrbk.
+        let wrong = read_wrong(
+            root,
+            &[
+                ("ExecStart=/usr/bin/env -i FOO=1 /usr/bin/true", None, NO),
+                ("ExecStart=/usr/bin/env -u FOO /usr/bin/true", None, NO),
+                ("ExecStart=/usr/bin/env -iuFOO true -S evil", None, NO),
+                ("ExecStart=/usr/bin/env --unset=FOO true", None, NO),
+                ("ExecStart=/usr/bin/env --chdir=/ true", None, NO),
+                ("ExecStart=/usr/bin/env --block-signal=INT true", None, NO),
+                ("ExecStart=/usr/bin/env --default-signal true", None, NO),
+                ("ExecStart=/usr/bin/env - true", None, NO),
+                ("ExecStart=/usr/bin/env -iS \"true x\" y", None, NO),
+                (JOB, Some("#!/usr/bin/env -S python3 -u\nprint(1)"), NO),
+                (JOB, Some("#!/usr/bin/env -iS python3 -u\nprint(1)"), NO),
+                (JOB, Some("#!/bin/sh\nenv -i PATH=/usr/bin true"), NO),
+            ],
+        );
+        assert!(wrong.is_empty(), "read wrong: {wrong:#?}");
+    }
+
+    /// systemd's C-style escapes in an `Exec…=` line are what it decodes
+    /// them to (checked with `systemd-analyze verify`, systemd 262; bd
+    /// DAS-Backup-Manager-eg4j.26).
+    #[test]
+    fn eg4j26_systemd_s_escapes_are_decoded_as_it_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        fs::create_dir_all(root.join("opt/x")).unwrap();
+        program_file(root, "opt/x/hidden", "#!/bin/sh\nexec btrbk run\n");
+        program_file(root, "usr/local/bin/lives", "#!/bin/sh\nhidden\n");
+        let wrong = read_wrong(
+            root,
+            &[
+                (
+                    "ExecStart=/usr/bin/env -S /usr/local/bin/evil\\sx",
+                    None,
+                    WILL,
+                ),
+                ("ExecStart=\\x2fusr\\x2flocal\\x2fbin\\x2fevil", None, WILL),
+                ("ExecStart=/usr/local/bin/\\145vil", None, WILL),
+                ("ExecStart=/usr/local/bin/\\u0065vil", None, WILL),
+                ("ExecStart='/usr/local/bin/\\U00000065vil'", None, WILL),
+                ("ExecStart=\\x2d/usr/local/bin/evil", None, WILL),
+                ("ExecStart=/bin/sh -c \"true\\nevil\"", None, WILL),
+                ("ExecStart=/bin/sh -c true\\x3bevil", None, WILL),
+                // The `|` prefix: systemd's quoting comes first there too.
+                ("ExecStart=|/usr/local/bin/\\x65vil", None, WILL),
+                (
+                    "Environment=PATH=\\x2fopt/x\nExecStart=/usr/local/bin/lives",
+                    None,
+                    WILL,
+                ),
+                // A line systemd ignores: the PATH is its default, not this.
+                (
+                    "Environment=PATH=/opt\\_/x\nExecStart=/usr/local/bin/lives",
+                    None,
+                    MAY,
+                ),
+                // A byte that is no UTF-8: the file it names cannot be told.
+                ("ExecStart=/usr/bin/env /usr/local/bin/\\xe9vil", None, MAY),
+            ],
+        );
+        assert!(wrong.is_empty(), "read wrong: {wrong:#?}");
+        // The converse: stock lines with an escape in them.
+        let wrong = read_wrong(
+            root,
+            &[
+                (
+                    "ExecStart=/usr/bin/true dev-disk-by\\x2duuid-x.device",
+                    None,
+                    NO,
+                ),
+                ("ExecStart=/bin/sh -c 'printf \"a\\\\n\"'", None, NO),
+                ("ExecStart=/usr/bin/true '\\.x' \\\\$ \\$x", None, NO),
+                (
+                    "ExecStart=/bin/bash -exc 'for i in /usr/lib/modules/[0-9]*; do if [[ \
+                     $${i##*/} = \\'%v\\' ]] || pacman -Qo \"$${i}\"; then continue; fi; \
+                     rm -rf \"$${i}\"; done'",
+                    None,
+                    NO,
+                ),
+                // Not decoded to what runs: one hex digit, an octal of two.
+                ("ExecStart=/usr/local/bin/evi\\x6", None, NO),
+                ("ExecStart=/usr/local/bin/\\45vil", None, NO),
+            ],
+        );
+        assert!(wrong.is_empty(), "read wrong: {wrong:#?}");
     }
 
     #[test]
