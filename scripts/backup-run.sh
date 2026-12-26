@@ -1,7 +1,7 @@
 #!/bin/bash
 # backup-run.sh - Run btrbk backup to DAS drives (config-driven)
 # Version: 4.28.2
-# Date: 2026-11-27
+# Date: 2026-12-26
 #
 # Features:
 #   - The recovery-OS check's one-line reason names what each WARNING row is
