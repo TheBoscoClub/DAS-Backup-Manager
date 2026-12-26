@@ -3359,7 +3359,12 @@ mod tests {
         let sentinel = b"#!/bin/bash\n# edited after the binary was built\n";
         std::fs::write(&script, sentinel).unwrap();
         let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-        filetime::set_file_mtime(&script, filetime::FileTime::from_system_time(future)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&script)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
 
         install_into(dir.path());
 
@@ -3382,7 +3387,12 @@ mod tests {
             .expect("install should have produced at least one script");
         std::fs::write(&script, b"stale contents\n").unwrap();
         let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
-        filetime::set_file_mtime(&script, filetime::FileTime::from_system_time(past)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&script)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
 
         install_into(dir.path());
 
@@ -3496,7 +3506,12 @@ mod tests {
         let stale = b"# a previous generation that must not survive\n";
         std::fs::write(&btrbk, stale).unwrap();
         let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-        filetime::set_file_mtime(&btrbk, filetime::FileTime::from_system_time(future)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&btrbk)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
 
         install_into(dir.path());
 
@@ -4292,7 +4307,12 @@ auth = "starttls""#,
             .modified()
             .unwrap();
         std::fs::write(&script, b"same age as the binary\n").unwrap();
-        filetime::set_file_mtime(&script, filetime::FileTime::from_system_time(exe_mtime)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&script)
+            .unwrap()
+            .set_modified(exe_mtime)
+            .unwrap();
         assert_eq!(
             std::fs::metadata(&script).unwrap().modified().unwrap(),
             exe_mtime,

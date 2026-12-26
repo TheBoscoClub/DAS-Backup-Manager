@@ -11269,9 +11269,13 @@ mod tests {
 
     /// Whether reading a link in `dir` moves its access time.
     fn readlink_moves_atime(dir: &Path) -> bool {
-        let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
         std::os::unix::fs::symlink("x", dir.join("probe")).unwrap();
-        filetime::set_symlink_file_times(dir.join("probe"), old, old).unwrap();
+        fs::set_times_nofollow(
+            dir.join("probe"),
+            fs::FileTimes::new().set_accessed(old).set_modified(old),
+        )
+        .unwrap();
         fs::read_link(dir.join("probe")).unwrap();
         let moved = link_atime(dir, "probe") != old;
         fs::remove_file(dir.join("probe")).unwrap();
@@ -11279,8 +11283,11 @@ mod tests {
     }
 
     /// `rel`'s own access time, never following it.
-    fn link_atime(root: &Path, rel: &str) -> filetime::FileTime {
-        filetime::FileTime::from_last_access_time(&fs::symlink_metadata(root.join(rel)).unwrap())
+    fn link_atime(root: &Path, rel: &str) -> std::time::SystemTime {
+        fs::symlink_metadata(root.join(rel))
+            .unwrap()
+            .accessed()
+            .unwrap()
     }
 
     #[test]
@@ -11292,9 +11299,13 @@ mod tests {
             return;
         };
         let root = dir.path();
-        let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
         link(root, "l", "/usr/lib/x");
-        filetime::set_symlink_file_times(root.join("l"), old, old).unwrap();
+        fs::set_times_nofollow(
+            root.join("l"),
+            fs::FileTimes::new().set_accessed(old).set_modified(old),
+        )
+        .unwrap();
         assert_eq!(
             link_target(root, "l", mount_flags).ok().as_deref(),
             Some("/usr/lib/x")
@@ -11309,14 +11320,18 @@ mod tests {
             return;
         };
         let root = dir.path();
-        let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
         link(
             root,
             "etc/systemd/system/default.target",
             "/usr/lib/systemd/system/x.target",
         );
         let rel = "etc/systemd/system/default.target";
-        filetime::set_symlink_file_times(root.join(rel), old, old).unwrap();
+        fs::set_times_nofollow(
+            root.join(rel),
+            fs::FileTimes::new().set_accessed(old).set_modified(old),
+        )
+        .unwrap();
         assert!(matches!(
             link_target(root, rel, mount_flags),
             Err(LinkErr::Refused(_))

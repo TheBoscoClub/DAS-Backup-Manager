@@ -2876,16 +2876,16 @@ mod tests {
     /// A directory on a filesystem where a plain read DOES move the atime —
     /// only there can a test show that a read did not. /tmp is often noatime;
     /// /dev/shm usually is not. `None` when there is none.
-    fn atime_dir(old: filetime::FileTime) -> Option<tempfile::TempDir> {
+    fn atime_dir(old: std::time::SystemTime) -> Option<tempfile::TempDir> {
         ["/dev/shm", &std::env::temp_dir().to_string_lossy()]
             .iter()
             .filter_map(|base| tempfile::tempdir_in(base).ok())
             .find(|d| {
                 let probe = d.path().join("probe");
                 fs::write(&probe, "x").unwrap();
-                filetime::set_file_atime(&probe, old).unwrap();
+                fs::set_times(&probe, fs::FileTimes::new().set_accessed(old)).unwrap();
                 fs::read(&probe).unwrap();
-                filetime::FileTime::from_last_access_time(&fs::metadata(&probe).unwrap()) != old
+                fs::metadata(&probe).unwrap().accessed().unwrap() != old
             })
     }
 
@@ -2934,7 +2934,7 @@ mod tests {
         // A read that bumps atime is a write to the recovery OS (it moved the
         // subvolume's generation on a real drive). Old atimes below mtime make
         // relatime update on the first read, so this fails without O_NOATIME.
-        let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
         let Some(dir) = atime_dir(old) else {
             testutil::skip("no writable filesystem here updates atime on read");
             return;
@@ -3052,7 +3052,7 @@ mod tests {
         .collect();
         paths.push(outside.clone());
         for p in &paths {
-            filetime::set_file_atime(p, old).unwrap();
+            fs::set_times(p, fs::FileTimes::new().set_accessed(old)).unwrap();
         }
         // Following a symlink updates the link's own atime; no open flag stops
         // that, so no link may be followed at all: not etc/os-release, not an
@@ -3075,7 +3075,11 @@ mod tests {
         .collect();
         links.push(outside_link);
         for link in &links {
-            filetime::set_symlink_file_times(link, old, old).unwrap();
+            fs::set_times_nofollow(
+                link,
+                fs::FileTimes::new().set_accessed(old).set_modified(old),
+            )
+            .unwrap();
         }
         let os = inspect(&root);
         // The real probe, on a mount that records access times: no link is
@@ -3131,8 +3135,8 @@ mod tests {
         // Every change at once, with what a reader needs to tell a read by
         // inspect from one by anything else on that filesystem (bd 1yg: one
         // unexplained failure in 22 runs; 600 runs since did not reproduce it).
-        let now = filetime::FileTime::now();
-        let atime = |m: fs::Metadata| filetime::FileTime::from_last_access_time(&m);
+        let now = std::time::SystemTime::now();
+        let atime = |m: fs::Metadata| m.accessed().unwrap();
         let mut changed: Vec<String> = Vec::new();
         for p in &paths {
             let after = atime(fs::metadata(p).unwrap());

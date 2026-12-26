@@ -4685,7 +4685,7 @@ run_state_pass() {
         log_info "State subvolume sent: $((SECONDS - start))s, $size"
     else
         rc=$?
-        why=$(printf '%s\n' "$out" | grep -m1 -iE 'error|fail' || true)
+        why=$(grep -m1 -iE 'error|fail' <<<"$out" || true)
         [[ -n "$why" ]] || why=$(printf '%s\n' "$out" | tail -n1)
         record_op "state" "WARN" "state send failed: ${why:-btrbk exit $rc}"
         log_warn "State subvolume send failed: ${why:-no output} -- the targets' index copy is a night old"

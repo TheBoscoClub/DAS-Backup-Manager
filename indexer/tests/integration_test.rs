@@ -25,7 +25,12 @@ fn copy_with_mtime(src: &std::path::Path, dst: &std::path::Path) {
     fs::create_dir_all(dst.parent().unwrap()).unwrap();
     fs::copy(src, dst).unwrap();
     let meta = fs::metadata(src).unwrap();
-    filetime::set_file_mtime(dst, filetime::FileTime::from_last_modification_time(&meta)).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(dst)
+        .unwrap()
+        .set_modified(meta.modified().unwrap())
+        .unwrap();
 }
 
 // ---------------------------------------------------------------------------

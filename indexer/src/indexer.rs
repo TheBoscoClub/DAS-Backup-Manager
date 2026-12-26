@@ -392,13 +392,14 @@ mod tests {
         write_file(&snap1.join("a.txt"), b"same");
         fs::create_dir_all(&snap2).unwrap();
         fs::copy(snap1.join("a.txt"), snap2.join("a.txt")).unwrap();
-        // Preserve mtime by using filetime crate
+        // Preserve mtime
         let meta = fs::metadata(snap1.join("a.txt")).unwrap();
-        filetime::set_file_mtime(
-            snap2.join("a.txt"),
-            filetime::FileTime::from_last_modification_time(&meta),
-        )
-        .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(snap2.join("a.txt"))
+            .unwrap()
+            .set_modified(meta.modified().unwrap())
+            .unwrap();
 
         let db = Database::open(":memory:").unwrap();
         let ds1 = DiscoveredSnapshot {
@@ -429,11 +430,12 @@ mod tests {
         write_file(&snap2.join("b.txt"), b"new");
         // Preserve mtime on a.txt
         let meta = fs::metadata(snap1.join("a.txt")).unwrap();
-        filetime::set_file_mtime(
-            snap2.join("a.txt"),
-            filetime::FileTime::from_last_modification_time(&meta),
-        )
-        .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(snap2.join("a.txt"))
+            .unwrap()
+            .set_modified(meta.modified().unwrap())
+            .unwrap();
 
         let db = Database::open(":memory:").unwrap();
         let ds1 = DiscoveredSnapshot {
