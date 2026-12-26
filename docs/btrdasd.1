@@ -2899,7 +2899,12 @@ loop over a glob), in an option's value
 or by a variable after a literal prefix
 .RB ( /root/bin/$JOB ,
 .BR \(dq$HOME/bin/x\(dq ),
-even where that prefix is under a mount point.
+even where that prefix is under a mount point. A file that has such a word for
+its very name (a
+.BR $ ,
+a glob character or a
+.B ~
+in it) makes the word unknown, but not where that file is under a mount point.
 .IP \- 2
 A bare name given to a program that looks it up itself:
 .BR "chronic snap\-run" ,
@@ -2907,7 +2912,14 @@ A bare name given to a program that looks it up itself:
 .BR "eval snap\-run" ,
 .BR "screen \-dmS b snap\-run" .
 .IP \- 2
-The command of a wrapper this does not know; a binary, or a file run by a
+The command of a wrapper this does not know; a bare name after an option of a
+known wrapper that takes the next word as its value and that this does not
+know (one a newer release adds);
+a bare name after systemd's
+.B |
+prefix inside quotes
+.RB ( "ExecStart=\(dq|snap\-run\(dq" );
+a binary, or a file run by a
 program this does not know as one; btrbk under another name as a renamed
 binary (a link to it is followed where links are read).
 .IP \- 2
