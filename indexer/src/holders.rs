@@ -2622,4 +2622,68 @@ xx 30 0:52 / /mnt rw - btrfs /dev/sdx1 rw\n\
             assert_eq!(e, format!("refused: never a signal to pid {pid}"));
         }
     }
+
+    /// The refusal after SIGKILL shows each survivor's row again, marked.
+    #[test]
+    fn a_holder_that_survives_sigkill_is_listed_as_still_holding() {
+        let p = FakeProc::new();
+        reader(&p, 300);
+        let f = Fake {
+            proc: &p,
+            dies_on: vec![],
+            sent: RefCell::new(Vec::new()),
+        };
+        let site = p.site();
+        let r = clear_holders(&env(&site, &f, &|_| {}), &das_mount()).unwrap_err();
+        let still: Vec<&String> = r
+            .lines
+            .iter()
+            .filter(|l| l.ends_with("  -> still holding"))
+            .collect();
+        assert_eq!(still.len(), 1, "{:?}", r.lines);
+        assert!(still[0].starts_with("holder   pid 300  "), "{still:?}");
+    }
+
+    /// A field over the bound is cut to exactly the bound, ellipsis included.
+    #[test]
+    fn a_long_field_is_cut_to_the_bound_and_one_at_the_bound_is_whole() {
+        let whole = "x".repeat(DISPLAY_CMDLINE_MAX);
+        assert_eq!(field(&whole), whole);
+        assert_eq!(
+            field(&"x".repeat(500)),
+            format!("{}\u{2026}", "x".repeat(DISPLAY_CMDLINE_MAX - 1))
+        );
+    }
+
+    /// A row names the user by what is known: name and uid, the uid alone,
+    /// or unknown.
+    #[test]
+    fn a_holder_row_names_the_user_as_far_as_it_is_known() {
+        let row_for = |user: Option<&str>, uid: Option<u32>| {
+            let h = Holder {
+                pid: 7,
+                start_time: 1,
+                uid,
+                user: user.map(str::to_string),
+                unit: None,
+                cmdline: "cat".into(),
+                mode: Mode::Reader,
+                kernel_thread: false,
+                uses: Vec::new(),
+            };
+            holder_rows(&[(&h, "d".to_string())]).remove(0)
+        };
+        for (user, uid, said) in [
+            (
+                Some("u"),
+                Some(1000),
+                "  user u (uid 1000), unit none  -> d",
+            ),
+            (None, Some(1000), "  user uid 1000, unit none  -> d"),
+            (None, None, "  user uid unknown, unit none  -> d"),
+        ] {
+            let row = row_for(user, uid);
+            assert!(row.ends_with(said), "{row}");
+        }
+    }
 }

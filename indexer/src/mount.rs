@@ -10819,4 +10819,80 @@ mod tests {
         assert!(crate::backup::Release::clear_notes(&guard).is_empty());
         assert_eq!(guard.count(), 1);
     }
+
+    /// The two successful clearings say what was done: an idle mount is not
+    /// reported as a dry run, nor as having stopped anything.
+    #[test]
+    fn clear_drive_idle_mount_says_it_was_held_by_nothing() {
+        let host = cd_host(esp_mounted_by_udisks(None));
+        let runner = cd_runner(&[]);
+
+        let got = clear_drive_on(&host, &runner, &recovery_target());
+
+        assert_eq!(
+            got,
+            ClearDrive::Cleared(
+                "another program's mount of /dev/sdx, held by nothing, was unmounted".into()
+            )
+        );
+    }
+
+    /// The target's filesystem UUID reaches the check: btrfs has it mounted
+    /// out of sight, so the drive is not reported clear.
+    #[test]
+    fn clear_drive_filesystem_mounted_out_of_sight_is_refused() {
+        let mut host = cd_host(esp_mounted_by_udisks(None));
+        host.mountinfo.truncate(1);
+        host.in_sysfs = vec!["u-r".into()];
+        let runner = cd_runner(&[]);
+        let mut t = recovery_target();
+        t.mount_uuid = Some("u-r".into());
+
+        let got = clear_drive_on(&host, &runner, &t);
+
+        assert!(
+            matches!(&got, ClearDrive::Refused(w) if w.contains("another mount namespace")),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn host_block_dev_refuses_what_is_not_a_block_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plain");
+        std::fs::write(&file, "").unwrap();
+        let file = file.to_str().unwrap();
+
+        assert_eq!(
+            host_block_dev(file),
+            Err(format!("{file} is not a block device"))
+        );
+        let gone = dir.path().join("absent");
+        assert!(host_block_dev(gone.to_str().unwrap()).is_err());
+    }
+
+    /// A filesystem UUID no command can carry (a NUL byte): the members
+    /// cannot be asked, so nothing is run and the answer is an error, never
+    /// "nothing mounted" or "cleared".
+    #[test]
+    fn clear_filesystem_elsewhere_that_cannot_ask_for_members_is_an_error() {
+        let got = clear_filesystem_elsewhere(
+            "single",
+            "no\0such",
+            "/nonexistent-mount",
+            &MaintenanceHeld::delegated_for_test(),
+            &Recorder::default(),
+        );
+
+        let why = got.unwrap_err();
+        assert!(why.contains("could not be run"), "{why}");
+    }
+
+    #[test]
+    fn a_drive_listing_with_no_paired_device_number_says_none() {
+        assert_eq!(
+            drive_esp_dev(&std::collections::BTreeSet::new(), ESP_PU),
+            Err("the drive's listing pairs no device number with it".to_string())
+        );
+    }
 }

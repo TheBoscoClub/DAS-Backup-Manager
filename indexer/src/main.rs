@@ -7495,4 +7495,45 @@ t_resumed:0|duration:120|canceled:0|finished:1\n"
         assert!(out.is_empty(), "{out:?}");
         assert_eq!(String::from_utf8(err).unwrap(), "Error: no\n");
     }
+
+    #[test]
+    fn a_scrub_row_reason_says_status_outcome_errors_and_detail() {
+        let mut v = ScrubTargetView {
+            label: "t".into(),
+            fsuuid: None,
+            resolve_error: None,
+            source: "never",
+            outcome: None,
+            ok: None,
+            last_success_epoch: None,
+            finished_epoch: None,
+            duration_secs: None,
+            bytes_scrubbed: None,
+            figures_unknown: false,
+            counters_summary: None,
+            detail: None,
+        };
+        let word = v.status_word();
+        assert_eq!(
+            scrub_status_reason(&v),
+            format!("{word} (outcome <none>, errors -)")
+        );
+        v.outcome = Some("finished".into());
+        v.counters_summary = Some("csum=2".into());
+        v.detail = Some("why".into());
+        let word = v.status_word();
+        assert_eq!(
+            scrub_status_reason(&v),
+            format!("{word} (outcome finished, errors csum=2; why)")
+        );
+    }
+
+    /// The command's exit status is the outcome's: a configuration that cannot
+    /// be read is 2, before any lock or mount is looked at.
+    #[test]
+    fn cmd_clear_drive_with_an_unreadable_configuration_exits_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = cmd_clear_drive("pair", &dir.path().join("absent.toml"), true);
+        assert_eq!(code, 2);
+    }
 }
