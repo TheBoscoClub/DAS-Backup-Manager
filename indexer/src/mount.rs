@@ -1635,6 +1635,37 @@ fn would_clear(
     Ok(would)
 }
 
+/// Why `top`, the topmost mount at the scanned mount `m`'s path in the table
+/// `now`, is not unmounted (bd DAS-Backup-Manager-eg4j.22).
+fn not_the_scanned_mount(
+    now: &[crate::holders::MountEntry],
+    m: &crate::holders::MountEntry,
+    top: &crate::holders::MountEntry,
+) -> String {
+    let at = &m.mount_point;
+    if top.id == m.id {
+        format!(
+            "{at} is no longer the mount that was scanned (mount id {} was given to another, \
+             {} {}, device {}, root {}) — not unmounted",
+            m.id, top.fstype, top.source, top.dev, top.root
+        )
+    } else if now
+        .iter()
+        .any(|n| n.mount_point == *at && n.is_same_mount(m))
+    {
+        format!(
+            "{at}: {} {} (mount id {}) was mounted over it after the scan, on top of the \
+             scanned mount (mount id {}) — not unmounted",
+            top.fstype, top.source, top.id, m.id
+        )
+    } else {
+        format!(
+            "{at} is no longer the mount that was scanned (mount id {} became {}) — not unmounted",
+            m.id, top.id
+        )
+    }
+}
+
 /// Unmount each of `ours` (already deepest first): up to [`UMOUNT_ATTEMPTS`]
 /// tries, the holders looked for again between them (what that stops is
 /// added to `sent`). `Err` names the mount that would not come down.
@@ -1664,21 +1695,16 @@ fn unmount_each(
             // at that path (a path can be unmounted and mounted over by
             // something else between the scan and now), and the TOPMOST one
             // there — the last in the table — since `umount <path>` takes
-            // the top one down (review N1).
+            // the top one down (review N1). Never by id alone either: the
+            // kernel gives ids out again (bd DAS-Backup-Manager-eg4j.22).
             let now = crate::holders::parse_mountinfo(&(site.mountinfo)()?);
             match now.iter().rfind(|n| n.mount_point == m.mount_point) {
                 None => {
                     down = true;
                     break;
                 }
-                Some(n) if n.id != m.id => {
-                    return Err(format!(
-                        "{} is no longer the mount that was scanned (mount id {} became {}) \
-                         — not unmounted",
-                        m.mount_point, m.id, n.id
-                    ));
-                }
-                Some(_) => {}
+                Some(n) if n.is_same_mount(m) => {}
+                Some(n) => return Err(not_the_scanned_mount(&now, m, n)),
             }
             why = match runner.status(
                 Command::new("umount")
@@ -3415,6 +3441,11 @@ pub fn read_recovery_esp<T>(
 /// setting (bd DAS-Backup-Manager-eg4j.19).
 pub const ESP_HELD: &str = "held by another program";
 
+/// The same when the ESP is mounted by another program and the device of its
+/// partition could not be read, so nothing was cleared: a WARN row too, but
+/// not "held", which nobody looked at (bd DAS-Backup-Manager-eg4j.22).
+pub const ESP_DEVICE_UNKNOWN: &str = "mounted by another program, its device unknown";
+
 /// A reading of a recovery drive's ESP ([`read_recovery_esp`]): what `read`
 /// said, or why it was not asked, and — when the ESP could not be taken down
 /// after it — why it is still mounted. A failed unmount never takes the
@@ -3489,8 +3520,13 @@ fn mount_read_unmount<T>(
     // `by-partuuid` must be that device, before anything is cleared and
     // again before the mount (`where_` names where it was found mounted).
     let is_drive_s = |where_: &str| -> Result<(), String> {
-        let dev =
-            (clear.block_dev)(part_s).map_err(|e| format!("{spec}{where_}: {e} — not read"))?;
+        let dev = (clear.block_dev)(part_s).map_err(|e| {
+            if where_.is_empty() {
+                format!("{spec}: {e} — not read")
+            } else {
+                format!("{spec}{where_}: {e} — not read ({ESP_DEVICE_UNKNOWN})")
+            }
+        })?;
         if majmin(&dev) == Some(drive_dev) {
             Ok(())
         } else {
@@ -3537,14 +3573,31 @@ fn mount_read_unmount<T>(
                 .map_err(|why| held(&why))?
                 {
                     // findmnt saw the PARTUUID mounted there, yet no mount of
-                    // the drive's partition is: it is another partition's,
-                    // and the ESP is never mounted beside it (review B1).
+                    // the drive's partition is: another partition's, and the
+                    // ESP is never mounted beside it (review B1), or one
+                    // that changed between the two looks. Not read either
+                    // way; the table says which (bd eg4j.22).
                     None => {
-                        return Err(format!(
-                            "{spec} is mounted at {there}, but no mount of this drive's partition \
-                             ({}:{}) is — another partition carries the same PARTUUID; not read",
-                            drive_dev.0, drive_dev.1
-                        ));
+                        let now = crate::holders::parse_mountinfo(
+                            &(clear.mountinfo)().map_err(|e| format!("{spec}: {e} — not read"))?,
+                        );
+                        let other = now
+                            .iter()
+                            .rfind(|n| n.mount_point == there)
+                            .filter(|n| majmin(&n.dev) != Some(drive_dev));
+                        return Err(match other {
+                            Some(n) => format!(
+                                "{spec} is mounted at {there}, but that mount is device {}, not \
+                                 this drive's partition ({}:{}) — another partition carries the \
+                                 same PARTUUID; not read",
+                                n.dev, drive_dev.0, drive_dev.1
+                            ),
+                            None => format!(
+                                "{spec} was mounted at {there}, but that mount changed while it \
+                                 was being looked at (another program unmounted or remounted \
+                                 it) — not read; the next reading looks again"
+                            ),
+                        });
                     }
                     // A dry run (review N2): what a real reading would do
                     // is said, nothing is taken down, and the ESP is never
@@ -5674,10 +5727,36 @@ mod tests {
         let err = clear_parts(&host, &runner, None, &Recorder::default()).unwrap_err();
 
         assert!(
-            err.contains("no longer the mount that was scanned"),
+            err.contains("tmpfs tmpfs (mount id 99) was mounted over it")
+                && err.contains("mount id 50"),
             "{err}"
         );
         assert!(umounts(&runner).is_empty(), "{:?}", runner.calls());
+    }
+
+    /// The kernel gave the scanned mount's id to another mount at the same
+    /// path (bd DAS-Backup-Manager-eg4j.22): the id alone would pass it, its
+    /// device, directory and filesystem do not. Refused, never unmounted.
+    #[test]
+    fn clear_partitions_reused_mount_id_before_unmount_refuses() {
+        for now in [
+            format!("50 22 0:99 / {ESP_AT} rw - tmpfs tmpfs rw"),
+            format!("50 22 8:33 / {ESP_AT} rw - vfat /dev/sdy1 rw"),
+            format!("50 22 8:17 /sub {ESP_AT} rw - vfat /dev/sdx1 rw"),
+        ] {
+            let mut host = esp_mounted_by_udisks(None);
+            host.mountinfo_later = Some(vec![
+                "22 1 0:21 / / rw - btrfs /dev/root0 rw".into(),
+                now.clone(),
+            ]);
+            let runner = ScriptedRunner::succeeding();
+
+            let got = clear_parts(&host, &runner, None, &Recorder::default());
+
+            assert!(umounts(&runner).is_empty(), "{now}: {:?}", runner.calls());
+            let err = got.unwrap_err();
+            assert!(err.contains("mount id 50 was given to another"), "{err}");
+        }
     }
 
     /// The path went away on its own before the unmount: nothing to unmount.
@@ -9952,6 +10031,10 @@ mod tests {
             "{why}"
         );
         assert!(!why.contains(ESP_HELD), "{why}");
+        assert!(
+            why.contains("mounted by another program, its device unknown"),
+            "{why}"
+        );
         assert!(argvs(&runner, "mount").is_empty() && argvs(&runner, "umount").is_empty());
         assert!(!ran);
     }
@@ -10088,8 +10171,43 @@ mod tests {
         let (r, ran) = read_esp_on(&host, &runner, scratch.path(), &esp_drive_ids());
         let why = r.read.unwrap_err();
         assert!(why.contains("/boot") && why.contains("not read"), "{why}");
+        assert!(
+            why.contains("259:5") && why.contains("another partition carries the same PARTUUID"),
+            "{why}"
+        );
         assert!(!ran);
         assert!(argvs(&runner, "umount").is_empty() && argvs(&runner, "mount").is_empty());
+    }
+
+    /// The other program unmounted it between findmnt's answer and the mount
+    /// table's (bd DAS-Backup-Manager-eg4j.22): still not read, and the
+    /// reason is that, not a second partition with the PARTUUID.
+    #[test]
+    fn a_mount_elsewhere_gone_before_the_mount_table_is_read_is_named_as_that() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut host = esp_by_partuuid_host("8:17");
+        host.mountinfo = vec!["22 1 0:21 / / rw - btrfs /dev/root0 rw".into()];
+        let runner = ScriptedRunner::with_rules(&[
+            (
+                "-S",
+                Reply::Exit {
+                    code: 0,
+                    stdout: leak(format!("{ESP_AT}\n")),
+                    stderr: "",
+                },
+            ),
+            ("-q", Reply::exit(32)),
+            verified(),
+        ]);
+        let (r, ran) = read_esp_on(&host, &runner, scratch.path(), &esp_drive_ids());
+        let why = r.read.unwrap_err();
+        assert!(!ran);
+        assert!(argvs(&runner, "umount").is_empty() && argvs(&runner, "mount").is_empty());
+        assert!(!why.contains("another partition"), "{why}");
+        assert!(
+            why.contains(ESP_AT) && why.contains("changed while") && why.contains("not read"),
+            "{why}"
+        );
     }
 
     /// The mount made is shown, after it, to be another device than the
