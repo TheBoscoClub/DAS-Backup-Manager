@@ -53,6 +53,10 @@ pub const WATCHED_PACKAGES: [&str; 4] = [
 ];
 
 const UPGRADE_MARKER: &str = "starting full system upgrade";
+/// What the unattended session's upgrade step (`scripts/recovery-os-vm.sh`)
+/// adds to that OS's pacman log when `pacman -Syu` ended well with nothing to
+/// upgrade, which pacman itself logs like an attempt that failed.
+const NOTHING_TO_UPGRADE: &str = "[DAS] full system upgrade: nothing to do";
 const OS_RELEASE: &str = "etc/os-release";
 /// Where `os-release(5)` says to look when `etc/os-release` is absent; on
 /// Arch-family systems `etc/os-release` is a symlink to it, which is not
@@ -82,7 +86,8 @@ pub struct RecoveryOs {
     pub os_name: Option<String>,
     /// `YYYY-MM-DD` of the last full system upgrade that was APPLIED: a
     /// `starting full system upgrade` line in pacman's log followed by
-    /// `[ALPM] transaction completed` before the next invocation starts.
+    /// `[ALPM] transaction completed` before the next invocation starts, or by
+    /// the unattended session's own line that there was nothing to upgrade.
     pub last_full_upgrade_applied: Option<String>,
     /// `YYYY-MM-DD` of the last `starting full system upgrade` line, applied
     /// or not. pacman logs it before resolving, downloading or checking
@@ -688,7 +693,7 @@ fn line_date(line: &str) -> Option<String> {
 /// An attempt is a `starting full system upgrade` line; it was applied if
 /// `[ALPM] transaction completed` follows before the next invocation starts
 /// (pacman logs `Running '…'` at the start of every invocation) or the next
-/// `starting` line. A marker whose date does not parse is never taken, and
+/// `starting` line, or the session's own [`NOTHING_TO_UPGRADE`]. A marker whose date does not parse is never taken, and
 /// closes the window so a later completion is not credited to an earlier one.
 fn parse_upgrades(log: &str) -> Upgrades {
     let mut u = Upgrades {
@@ -705,7 +710,8 @@ fn parse_upgrades(log: &str) -> Upgrades {
             }
         } else if line.contains("[PACMAN] Running ") || line.contains("[PACMAN] starting ") {
             open = None;
-        } else if line.contains("[ALPM] transaction completed")
+        } else if (line.contains("[ALPM] transaction completed")
+            || line.contains(NOTHING_TO_UPGRADE))
             && let Some(date) = open.take()
         {
             u.applied = Some(date);
@@ -3801,6 +3807,24 @@ mod tests {
             os.last_full_upgrade_attempted.as_deref(),
             Some("2026-03-14")
         );
+    }
+
+    #[test]
+    fn an_upgrade_the_session_found_nothing_to_do_in_counts_as_applied() {
+        let start = "[2026-03-14T09:30:15+0100] [PACMAN] starting full system upgrade\n\
+                     [2026-03-14T09:31:00+0100] [ALPM] transaction completed\n\
+                     [2026-10-01T08:00:02+0200] [PACMAN] starting full system upgrade\n";
+        let nothing = "[2026-10-01T08:00:09+0200] [DAS] full system upgrade: nothing to do\n";
+        let os = upgrades(&format!("{start}{nothing}"));
+        assert_eq!(os.last_full_upgrade_applied.as_deref(), Some("2026-10-01"));
+        assert!(os.last_attempt_completed);
+
+        // Not for an attempt another invocation closed.
+        let os = upgrades(&format!(
+            "{start}[2026-10-01T08:00:05+0200] [PACMAN] Running 'pacman -S vim'\n{nothing}"
+        ));
+        assert_eq!(os.last_full_upgrade_applied.as_deref(), Some("2026-03-14"));
+        assert!(!os.last_attempt_completed);
     }
 
     #[test]
