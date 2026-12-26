@@ -115,6 +115,13 @@ enum Deletion {
     Purge,
 }
 
+impl Deletion {
+    /// Only `purge` deletes the source copy; `forget` leaves it and says so.
+    fn deletes_on_source(self) -> bool {
+        self == Self::Purge
+    }
+}
+
 /// Shared driver for `forget` and `purge`: lock, mount, select, delete, report.
 ///
 /// Both commands differ in how they select snapshots, so selection is the
@@ -183,7 +190,7 @@ where
                 verified: &checked_roots(&cfg),
                 is_mountpoint: &buttered_dasd::health::is_mountpoint,
                 runner: &buttered_dasd::fsutil::SystemRunner,
-                delete_on_source: kind == Deletion::Purge,
+                delete_on_source: kind.deletes_on_source(),
                 dry_run,
             },
             &plan,
@@ -6893,6 +6900,12 @@ t_resumed:0|duration:120|canceled:0|finished:1\n"
         let dry: DeletionMounter = mount::ensure_targets_mounted_dry_run;
         assert_eq!(deletion_mounter(true) as usize, dry as usize);
         assert_eq!(deletion_mounter(false) as usize, real as usize);
+    }
+
+    #[test]
+    fn only_purge_deletes_the_source_copy() {
+        assert!(Deletion::Purge.deletes_on_source());
+        assert!(!Deletion::Forget.deletes_on_source());
     }
 
     #[test]

@@ -1330,10 +1330,16 @@ volume /.btrfs-hdd
         let copy = rig.path("b/nvme").join(NEW);
         std::fs::remove_dir(&copy).unwrap();
         std::os::unix::fs::symlink(rig.path("b/nvme").join(OLD), &copy).unwrap();
-        let out = rig.run(&["a", "b", "c"], &Deleter::default(), true, false);
+        let runner = Deleter::default();
+        let out = rig.run(&["a", "b", "c"], &runner, true, false);
         assert!(!out.complete());
         assert!(rig.path("b/nvme").join(OLD).exists());
         assert!(rig.indexed());
+        assert!(matches!(result_at(&out, &copy), CopyResult::Skipped(_)));
+        assert!(
+            !runner.asked.borrow().contains(&copy),
+            "btrfs was run on it"
+        );
     }
 
     #[test]
@@ -1423,5 +1429,205 @@ volume /.btrfs-hdd
         let ids = rig.db.snapshots_under_root(&old).unwrap();
         rig.db.prune_snapshots(&ids).unwrap();
         assert!(rig.indexed(), "the copy on c is left and nothing says so");
+    }
+
+    // --- each guard on its own (bd DAS-Backup-Manager-eg4j.29) ---
+
+    fn result_at<'a>(out: &'a DeletionOutcome, path: &Path) -> &'a CopyResult {
+        let mut found = out.copies.iter().filter(|c| c.path == path);
+        let copy = found.next().unwrap_or_else(|| {
+            panic!("{} is not reported: {:?}", path.display(), out.copies);
+        });
+        assert!(found.next().is_none(), "{} twice", path.display());
+        &copy.result
+    }
+
+    #[test]
+    fn one_component_takes_a_plain_name_only() {
+        assert!(one_component(NEW));
+        for name in ["", ".", "..", "/", "/x", "a/b", "a/", "./a", "../a"] {
+            assert!(!one_component(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_whose_directory_leads_off_the_target_deletes_nothing() {
+        let rig = Rig::new();
+        // `<target>/../<snapshot>` exists, and is exactly what the row names.
+        std::fs::create_dir(rig.path(NEW)).unwrap();
+        let root = rig.path("a").display().to_string();
+        let path = format!("{root}/../{NEW}");
+        rig.db
+            .record_snapshot_target(rig.ids[1], &root, &path)
+            .unwrap();
+        let mut plan = rig.plan();
+        plan.candidates[0].source = "..".into();
+        plan.candidates[0].path = PathBuf::from(&path);
+        let runner = Deleter::default();
+        let verified = VerifiedRoots {
+            roots: ["a", "b", "c"]
+                .map(|t| rig.path(t).display().to_string())
+                .to_vec(),
+            ..Default::default()
+        };
+        let job = DeletionJob {
+            config: &rig.config,
+            database: &rig.db,
+            verified: &verified,
+            is_mountpoint: &|_| true,
+            runner: &runner,
+            delete_on_source: true,
+            dry_run: false,
+        };
+        let out = delete_copies(&job, &plan).unwrap();
+        assert!(runner.asked.borrow().is_empty(), "{:?}", runner.asked);
+        assert!(matches!(
+            result_at(&out, Path::new(&path)),
+            CopyResult::Skipped(_)
+        ));
+        // The three recorded paths; none was made up from the bad directory.
+        assert_eq!(out.copies.len(), 3, "{:?}", out.copies);
+        assert_eq!(out.left_behind(), 3);
+        assert!(rig.path(NEW).exists());
+    }
+
+    #[test]
+    fn a_linked_directory_is_not_followed_to_a_copy() {
+        let rig = Rig::new();
+        std::fs::rename(rig.path("b/nvme"), rig.path("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(rig.path("elsewhere"), rig.path("b/nvme")).unwrap();
+        let copy = rig.path("b/nvme").join(NEW);
+        let runner = Deleter::default();
+        let out = rig.run(&["a", "b", "c"], &runner, true, false);
+        assert!(matches!(result_at(&out, &copy), CopyResult::Skipped(_)));
+        assert!(!runner.asked.borrow().contains(&copy));
+        assert!(rig.path("elsewhere").join(NEW).exists());
+        assert!(rig.indexed());
+    }
+
+    #[test]
+    fn only_a_name_that_is_certainly_absent_is_already_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(look(dir.path(), NEW), CopyResult::AlreadyGone);
+        // Too long to look up: an error that is not "absent", for root too.
+        let unreadable = look(dir.path(), &"x".repeat(300));
+        assert!(
+            matches!(&unreadable, CopyResult::Skipped(why) if why.contains("cannot be read")),
+            "{unreadable:?}"
+        );
+    }
+
+    #[test]
+    fn each_copy_is_reported_under_its_own_target_with_that_targets_reason() {
+        let rig = Rig::new();
+        let root = |t: &str| rig.path(t).display().to_string();
+        let verified = VerifiedRoots {
+            roots: vec![root("a")],
+            refused: vec![
+                (root("b"), "b is another filesystem".into()),
+                (root("c"), "c is not a top level".into()),
+            ],
+            ..Default::default()
+        };
+        let plan = rig.plan();
+        let judge = |t: &str| {
+            let job = DeletionJob {
+                config: &rig.config,
+                database: &rig.db,
+                verified: &verified,
+                is_mountpoint: &|_| true,
+                runner: &Deleter::default(),
+                delete_on_source: true,
+                dry_run: true,
+            };
+            judge_target_path(
+                &job,
+                &plan.candidates[0],
+                &rig.path(t).join("nvme").join(NEW),
+            )
+        };
+        assert_eq!(judge("a"), ("target a".into(), CopyResult::WouldDelete));
+        for (t, why) in [
+            ("b", "b is another filesystem"),
+            ("c", "c is not a top level"),
+        ] {
+            assert_eq!(
+                judge(t),
+                (format!("target {t}"), CopyResult::Skipped(why.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn the_copies_of_two_sources_sending_to_one_directory_both_go() {
+        let mut rig = Rig::new();
+        // `again` is the same volume twice, `other` a second one.
+        for (label, volume) in [("again", "src"), ("other", "src2")] {
+            let mut source = rig.config.sources[0].clone();
+            source.label = label.into();
+            source.volume = rig.path(volume).display().to_string();
+            source.target_subdirs = vec!["nvme".into()];
+            rig.config.sources.push(source);
+        }
+        let second = rig.path("src2/.btrbk-snapshots").join(NEW);
+        std::fs::create_dir_all(&second).unwrap();
+        let first = rig.path("src/.btrbk-snapshots").join(NEW);
+        let out = rig.run(&["a", "b", "c"], &Deleter::default(), true, false);
+        assert_eq!(result_at(&out, &first), &CopyResult::Deleted);
+        assert_eq!(result_at(&out, &second), &CopyResult::Deleted);
+        assert!(!first.exists() && !second.exists());
+        assert!(out.complete(), "{:?}", out.copies);
+    }
+
+    #[test]
+    fn a_source_copy_that_cannot_be_judged_holds_up_a_purge_but_not_a_forget() {
+        for purge in [true, false] {
+            let rig = Rig::new();
+            let copy = rig.path("src/.btrbk-snapshots").join(NEW);
+            std::fs::remove_dir(&copy).unwrap();
+            std::fs::write(&copy, "").unwrap();
+            let out = rig.run(&["a", "b", "c"], &Deleter::default(), purge, false);
+            let result = result_at(&out, &copy);
+            if purge {
+                assert!(matches!(result, CopyResult::Skipped(_)), "{result:?}");
+            } else {
+                assert!(matches!(result, CopyResult::Kept(_)), "{result:?}");
+            }
+            assert_eq!(out.complete(), !purge);
+            assert_eq!(rig.indexed(), purge);
+        }
+    }
+
+    #[test]
+    fn a_retired_series_gets_no_next_backup_note() {
+        let mut rig = Rig::new();
+        let notes = |rig: &Rig| {
+            rig.run(&["a", "b", "c"], &Deleter::default(), true, true)
+                .resend
+        };
+        assert_eq!(notes(&rig).len(), 3);
+        rig.config.sources[0].subvolumes[0].retired = Some("2026-12-24".into());
+        assert_eq!(notes(&rig), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_report_says_what_to_do_only_when_there_is_something_to_do() {
+        const NOTES: &str = "\nNext backup:\n  home to a: ";
+        const AGAIN: &str = "fix the cause and run this again";
+        // mounted, purge, dry run -> notes shown, told to run it again
+        for (mounted, purge, dry_run, notes, again) in [
+            (&["a", "b", "c"][..], true, false, true, false),
+            (&["a", "b"][..], true, false, true, true),
+            (&["a", "b"][..], true, true, true, false),
+            (&["a", "b", "c"][..], false, false, false, false),
+        ] {
+            let rig = Rig::new();
+            let plan = rig.plan();
+            let out = rig.run(mounted, &Deleter::default(), purge, dry_run);
+            let text = format_deletion(&plan, &out, dry_run);
+            assert_eq!(text.contains(NOTES), notes, "{text}");
+            assert_eq!(text.contains("Next backup:"), notes, "{text}");
+            assert_eq!(text.contains(AGAIN), again, "{text}");
+        }
     }
 }
