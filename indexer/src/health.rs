@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Matches btrbk snapshot directory names: `<name>.<YYYYMMDDTHHMMSS>`
 static SNAP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(.+)\.\d{8}T\d{4,6}$").expect("valid snapshot regex"));
+    LazyLock::new(|| Regex::new(r"^(.+)\.\d{8}T\d{4,6}(?:_\d+)?$").expect("valid snapshot regex"));
 
 /// Overall health status of the backup system.
 #[derive(Debug, Clone, PartialEq)]
@@ -3352,5 +3352,16 @@ Overall:
         let d = serial_tree(Some("E:ID_SERIAL_SHORT=SERIAL01\n"));
         let (sys, udev) = (d.path().join("sys"), d.path().join("udev"));
         assert!(serial_of_partition_under(&sys, &udev, "/dev/sdz9").is_err());
+    }
+
+    /// A second snapshot in the same minute (`_1`) counts.
+    #[test]
+    fn read_snapshots_counts_a_second_snapshot_of_the_same_minute() {
+        let target = tempfile::tempdir().unwrap();
+        for name in ["root.20260221T0304", "root.20260221T0304_1", "root.other"] {
+            std::fs::create_dir_all(target.path().join("nvme").join(name)).unwrap();
+        }
+        let got = read_snapshots(target.path().to_str().unwrap());
+        assert_eq!(got, Some(SnapshotReading { count: 2 }));
     }
 }

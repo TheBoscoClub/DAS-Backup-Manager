@@ -4,8 +4,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-static SNAP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(.+)\.(\d{8}T\d{4,6})$").expect("valid snapshot regex"));
+static SNAP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(.+)\.(\d{8}T\d{4,6}(?:_\d+)?)$").expect("valid snapshot regex")
+});
 
 use crate::db::Database;
 use crate::scanner::scan_directory;
@@ -51,6 +52,7 @@ pub struct IndexResult {
 }
 
 /// Parse a btrbk snapshot directory name like `root.20260221T0304` into (name, timestamp).
+/// btrbk adds `_N` to a further snapshot taken in the same minute; it stays in the timestamp.
 /// Returns `None` if the dirname doesn't match the expected pattern.
 pub fn parse_snapshot_dirname(dirname: &str) -> Option<(String, String)> {
     SNAP_RE
@@ -339,6 +341,36 @@ mod tests {
         let (name, ts) = parse_snapshot_dirname("root-home.20260221T0304").unwrap();
         assert_eq!(name, "root-home");
         assert_eq!(ts, "20260221T0304");
+    }
+
+    /// A second snapshot in the same minute is `<name>.<stamp>_1`: a snapshot
+    /// of its own, newer than the one without a counter.
+    #[test]
+    fn a_second_snapshot_in_the_same_minute_is_discovered_after_the_first() {
+        let tmp = TempDir::new().unwrap();
+        make_snap_dirs(
+            &tmp,
+            &[
+                "nvme/root.20260221T0304_1",
+                "nvme/root.20260221T0304",
+                "nvme/root.20260221T0304_",
+                "nvme/root.20260221T0304_x",
+            ],
+        );
+        let db = Database::open(":memory:").unwrap();
+
+        let found = discover_snapshots(tmp.path(), &db).unwrap();
+
+        let got: Vec<_> = found
+            .new_snapshots
+            .iter()
+            .map(|s| (s.name.as_str(), s.ts.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [("root", "20260221T0304"), ("root", "20260221T0304_1")]
+        );
+        assert_eq!(found.total_on_disk, 2);
     }
 
     #[test]
