@@ -332,6 +332,9 @@ fn is_link(root: &Path, path: &str) -> bool {
 
 /// How many names a glob in a parent may stand for before this gives up.
 const MAX_NAMES: usize = 4096;
+/// `PATH_MAX`, its ending zero included: no path the kernel takes is longer,
+/// and each parent of one is looked at (bd DAS-Backup-Manager-eg4j.36).
+const MAX_PATH: usize = 4096;
 
 /// Whether `parent`, a directory path (a glob in any name), or a directory on
 /// its way is a link on the image's disk, or cannot be told: each name a glob
@@ -440,6 +443,12 @@ fn parse(text: &str) -> Result<(Vec<Line>, Vec<Outside>), String> {
         let Some(base) = letters.next() else {
             continue;
         };
+        if simple.len() >= MAX_PATH {
+            return Err(format!(
+                "a path of {} bytes, more than any path has",
+                simple.len()
+            ));
+        }
         // `-` leaves a field unset.
         let argument = fields.get(6).filter(|a| a.as_str() != "-").cloned();
         let Some(path) = under_run(&simple) else {
@@ -824,6 +833,16 @@ mod tests {
         assert!(!parent_is_link(root, "/d/*"));
         std::fs::write(root.join("d/more"), "").unwrap();
         assert!(parent_is_link(root, "/d/*"));
+    }
+
+    /// No path that long is anything (bd DAS-Backup-Manager-eg4j.36).
+    #[test]
+    fn a_path_longer_than_the_kernel_takes_declares_nothing() {
+        let path = |dir: &str, len: usize| format!("{dir}{}", "a".repeat(len - dir.len()));
+        for dir in ["/run/", "/etc/"] {
+            assert!(parse(&format!("d {} 0755\n", path(dir, 4095))).is_ok());
+            assert!(parse(&format!("d {} 0755\n", path(dir, 4096))).is_err());
+        }
     }
 
     #[test]

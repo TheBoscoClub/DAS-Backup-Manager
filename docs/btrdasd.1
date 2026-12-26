@@ -2371,7 +2371,9 @@ are resolved in the names it gives and in its commands \(em but a template's
 own instance, a connection's, is unknown \(em and a template left over is
 instantiated as systemd does; a name with any other specifier is unknown. A
 unit reached again sooner than before passes that on to what it starts; at
-most 4096 units are read and 262144 starts followed (more is unknown), and
+most 4096 units are read and 262144 starts followed, and 524288 steps taken
+over their commands (a word read, a directory searched for a program, a path
+another interpreter's script names); more is unknown, and
 each way a unit is started is reported.
 .PP
 A unit runs btrbk if a command it runs names it \(em a word that is
@@ -2696,7 +2698,7 @@ Paths under
 .I /sys
 and
 .I /proc/sys
-are exempt. It rests on the limit below for what is put in place at boot:
+are exempt; a path of 4096 bytes or more declares nothing. It rests on the limit below for what is put in place at boot:
 a path declared there is still unknown to a service, the initramfs or a
 .I /run/tmpfiles.d
 that writes it besides

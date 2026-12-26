@@ -234,6 +234,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A boot command that multiplies no longer keeps the recovery-OS reading busy for hours** (bd `DAS-Backup-Manager-eg4j.36`): one reading takes at most 524288 steps over all the commands it reads (a word, a directory searched, a path named), then says "may", with that as the reason; the heaviest ordinary OS the tests make takes 90. A `tmpfiles.d` path of 4096 bytes or more, longer than the kernel takes, declares nothing
+
 - **A `tmpfiles.d` line below a tree a `C` line copies no longer reads a false "no"** (bd `DAS-Backup-Manager-eg4j.35`): the copied tree may hold a link into `/run`, so nothing under `/run` is taken as declared unless the tree is on the drive and holds no link, as every stock one does
 
 - **The recorded enabled units name a unit enabled through an alias** (bd `DAS-Backup-Manager-7a3p`): a display manager, enabled only by `etc/systemd/system/display-manager.service`, was missing from `os.enabled_units`; it is now listed as `sddm.service`, and a unit wanted by an alias's name is listed by its own. The boot verdict and the guest agent's "starts at boot" still count only what starts a unit

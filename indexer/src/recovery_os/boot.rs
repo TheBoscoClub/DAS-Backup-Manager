@@ -16,7 +16,8 @@
 //! once by name, in systemd's precedence order (an instance falls back to
 //! its template), with its drop-ins; a unit reached again sooner than
 //! before passes that on; at most [`MAX_UNITS`] are read and [`MAX_PULLS`]
-//! starts followed. Beside the trees ([`Findings::beside_the_trees`]): a unit
+//! starts followed, and [`MAX_STEPS`] steps taken over their commands (more is
+//! unknown). Beside the trees ([`Findings::beside_the_trees`]): a unit
 //! `etc/kernel/cmdline` names with `systemd.wants=` or `systemd.unit=` starts
 //! at every boot too; a generator in `/etc` or `/usr/local`, or root's own
 //! user manager lingering, may start anything (bd DAS-Backup-Manager-77w).
@@ -305,6 +306,13 @@ const MAX_SCRIPT_DEPTH: usize = 4;
 /// env — before one is unknown: what a file holds never nests without a
 /// bound (bd DAS-Backup-Manager-eg4j.26).
 const MAX_NESTED: usize = 8;
+/// How many steps one reading takes over the commands it reads: a word of one,
+/// a directory searched for a program, a path another interpreter's script
+/// names. Every other bound here is on one line, script or word, and what
+/// they allow multiplies (bd DAS-Backup-Manager-eg4j.36). The heaviest
+/// ordinary OS the tests make takes 90; 413 units ([`MAX_UNITS`]) of a
+/// service that heavy each would take 37170.
+const MAX_STEPS: usize = 1 << 19;
 /// Where systemd looks for a program named without a path, on a system
 /// that merged sbin into bin as Arch has: systemd.service(5), "Command
 /// lines" — "/usr/local/bin/, /usr/bin/, and their sbin/ counterparts (only
@@ -4580,6 +4588,12 @@ struct At<'s> {
     functions: &'s BTreeSet<String>,
 }
 
+/// How many steps one reading may take ([`MAX_STEPS`]), and how many it has.
+struct Steps {
+    most: usize,
+    taken: usize,
+}
+
 /// Everything found about btrbk in one OS.
 struct Findings<'a> {
     root: &'a Path,
@@ -4597,12 +4611,34 @@ struct Findings<'a> {
     capped: bool,
     /// What is left of [`MAX_PULLS`].
     pulls: std::ops::Range<usize>,
+    steps: Steps,
     runners: Vec<(BtrbkRunner, Outcome)>,
     unknowns: Vec<String>,
     problems: Vec<String>,
 }
 
 impl Findings<'_> {
+    /// `steps` more taken; whether that is within [`MAX_STEPS`]. Past it no
+    /// command is read further, and that is unknown, said once.
+    fn step(&mut self, steps: usize) -> bool {
+        if self.steps.taken > self.steps.most {
+            return false;
+        }
+        self.steps.taken += steps;
+        if self.steps.taken <= self.steps.most {
+            return true;
+        }
+        self.unknown(
+            format!(
+                "the commands it runs at boot take more than {} steps to read: the rest were \
+                 not read",
+                self.steps.most
+            ),
+            None,
+        );
+        false
+    }
+
     /// Something that could not be told, and the read behind it, if any;
     /// each once.
     fn unknown(&mut self, reason: String, problem: Option<String>) {
@@ -5013,7 +5049,8 @@ impl Findings<'_> {
     /// each program it launches ([`launches`]), read in turn; each word a
     /// program is given, read as one it may run — unless that program runs
     /// none of them ([`Findings::inert`]); and each `PATH` it sets, which
-    /// widens `path` for what follows ([`SearchPath::widened_by`]).
+    /// widens `path` for what follows ([`SearchPath::widened_by`]). Past
+    /// [`MAX_STEPS`], only btrbk named in it.
     fn words_run(
         &mut self,
         at: At,
@@ -5022,6 +5059,9 @@ impl Findings<'_> {
         grammar: Grammar,
     ) -> Runs {
         let mut runs = self.btrbk_named(at, words);
+        if !self.step(words.len()) {
+            return runs;
+        }
         let shell = grammar == Grammar::Shell;
         // Each program given words here: whether it runs none of them. Its
         // own launch comes before them.
@@ -5077,6 +5117,9 @@ impl Findings<'_> {
                 }
             };
             runs.extend(self.program(at, path, &word, &how));
+            if self.steps.taken > self.steps.most {
+                break;
+            }
         }
         runs
     }
@@ -5182,6 +5225,9 @@ impl Findings<'_> {
                 return Vec::new();
             };
             let mut runs = Vec::new();
+            if !self.step(expanded.len()) {
+                return runs;
+            }
             for word in expanded {
                 runs.extend(self.program(at, path, &word, how));
             }
@@ -5191,7 +5237,10 @@ impl Findings<'_> {
         // Where a file has that very name the word may be quoted, and be it;
         // `[` and `[[` are sh's own.
         if !how.literal && word.contains(['$', '`', '*', '?', '[', '~']) {
-            if !matches!(word, "[" | "[[") && self.named_so(at, path, word, how) {
+            if !matches!(word, "[" | "[[")
+                && self.step(path.dirs.len())
+                && self.named_so(at, path, word, how)
+            {
                 self.unknown(
                     format!(
                         "{} may run btrbk through {word}: a file has that name, which sh \
@@ -5232,6 +5281,9 @@ impl Findings<'_> {
             );
             return Vec::new();
         } else {
+            if !self.step(path.dirs.len()) {
+                return Vec::new();
+            }
             let lookup = self.bare(at, path, word, how);
             if let Some(why) = lookup.unknown {
                 self.unknown(format!("{} may run btrbk: {why}", at.who), None);
@@ -5530,6 +5582,9 @@ impl Findings<'_> {
         };
         let mut runs = Vec::new();
         for named in absolute_paths(text) {
+            if !self.step(1) {
+                break;
+            }
             if let Program::Script(body) =
                 program_at(self.root, self.mounts, self.probe, &named, Role::Program)
             {
@@ -6128,7 +6183,7 @@ pub(super) struct Reading {
 /// reading a link only where `probe` says that records nothing.
 #[cfg(test)]
 pub(super) fn read_with(root: &Path, probe: MountFlags) -> Reading {
-    read_core(root, probe, MAX_PULLS, None)
+    read_core(root, probe, MAX_PULLS, MAX_STEPS, None)
 }
 
 /// Read what this OS starts at boot and whether any of it runs btrbk,
@@ -6137,16 +6192,28 @@ pub(super) fn read_with(root: &Path, probe: MountFlags) -> Reading {
 /// (`None`: the root alone is read): what its fstab mounts from that same
 /// filesystem is read there ([`Mounts::sibling`]).
 pub(super) fn read_with_fs(root: &Path, probe: MountFlags, fs_uuid: Option<&str>) -> Reading {
-    read_core(root, probe, MAX_PULLS, fs_uuid)
+    read_core(root, probe, MAX_PULLS, MAX_STEPS, fs_uuid)
 }
 
 /// [`read_with`], following at most `pulls` starts.
 #[cfg(test)]
 fn read_within(root: &Path, probe: MountFlags, pulls: usize) -> Reading {
-    read_core(root, probe, pulls, None)
+    read_core(root, probe, pulls, MAX_STEPS, None)
 }
 
-fn read_core(root: &Path, probe: MountFlags, pulls: usize, fs_uuid: Option<&str>) -> Reading {
+/// [`read_with`], taking at most `steps` steps over its commands.
+#[cfg(test)]
+fn read_steps(root: &Path, steps: usize) -> Reading {
+    read_core(root, |_| Some(libc::ST_NOATIME), MAX_PULLS, steps, None)
+}
+
+fn read_core(
+    root: &Path,
+    probe: MountFlags,
+    pulls: usize,
+    steps: usize,
+    fs_uuid: Option<&str>,
+) -> Reading {
     let trees: Vec<Tree> = UNIT_TREES
         .iter()
         .map(|rel| Tree {
@@ -6176,6 +6243,10 @@ fn read_core(root: &Path, probe: MountFlags, pulls: usize, fs_uuid: Option<&str>
         scripts: BTreeMap::new(),
         capped: false,
         pulls: 0..pulls,
+        steps: Steps {
+            most: steps,
+            taken: 0,
+        },
         runners: Vec::new(),
         unknowns: Vec::new(),
         problems: Vec::new(),
@@ -9168,6 +9239,71 @@ mod tests {
             b.reasons,
             ["more than 4096 units start at boot: the rest were not read"]
         );
+    }
+
+    /// `a.service`, started at boot, runs `line`; `/usr/local/bin/e` is a
+    /// link to env.
+    fn runs_line(root: &Path, line: &str) {
+        unit(root, ETC, "default.target", "[Unit]\nWants=a.service\n");
+        unit(
+            root,
+            ETC,
+            "a.service",
+            "[Service]\nExecStart=/usr/local/bin/job\n",
+        );
+        script(root, "usr/local/bin/job", &format!("{line}\n"));
+        binary(root, "usr/bin/env");
+        binary(root, "usr/bin/true");
+        link(root, "usr/local/bin/e", "/usr/bin/env");
+    }
+
+    /// What every bound on one line, script or word leaves to grow in
+    /// between them (bd DAS-Backup-Manager-eg4j.36).
+    #[test]
+    fn the_reading_reads_a_bounded_number_of_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let capped = |n: usize| {
+            format!(
+                "the commands it runs at boot take more than {n} steps to read: the rest were \
+                 not read"
+            )
+        };
+        // Each link to env runs what follows: two ways, four deep.
+        runs_line(root, &format!("{}true", "/usr/local/bin/{e,e} ".repeat(4)));
+        assert_eq!(read_with(root, FOLLOW).at_boot, nothing());
+        let short = read_steps(root, 20).at_boot;
+        assert_eq!(
+            (short.verdict, short.reasons),
+            (BootVerdict::May, vec![capped(20)])
+        );
+        // btrbk named in a command past the bound still runs.
+        script(
+            root,
+            "usr/local/bin/job",
+            "true a b c d e f g h\nbtrbk run\n",
+        );
+        write(root, "etc/btrbk/btrbk.conf", "x\n");
+        assert_eq!(read_steps(root, 3).at_boot.verdict, BootVerdict::Will);
+        // Sixteen ways eight deep, and many names each searched for in many
+        // directories: hours of reading, were they not bounded.
+        let wide = format!("/usr/local/bin/{{{}}} ", ["e"; 16].join(","));
+        let dirs: Vec<String> = (0..4000).map(|i| format!("/d{i}")).collect();
+        let names: Vec<String> = (0..4000).map(|i| format!("n{i}")).collect();
+        for (line, steps) in [
+            (format!("{}true", wide.repeat(8)), MAX_STEPS),
+            (
+                format!("PATH={}\n{}", dirs.join(":"), names.join("\n")),
+                50_000,
+            ),
+        ] {
+            script(root, "usr/local/bin/job", &format!("{line}\n"));
+            let long = read_steps(root, steps).at_boot;
+            assert_eq!(
+                (long.verdict, long.reasons),
+                (BootVerdict::May, vec![capped(steps)])
+            );
+        }
     }
 
     #[test]
