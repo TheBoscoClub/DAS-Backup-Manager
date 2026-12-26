@@ -16,11 +16,15 @@
 //! once by name, in systemd's precedence order (an instance falls back to
 //! its template), with its drop-ins; a unit reached again sooner than
 //! before passes that on; at most [`MAX_UNITS`] are read and [`MAX_PULLS`]
-//! starts followed.
+//! starts followed. Beside the trees ([`Findings::beside_the_trees`]): a unit
+//! `etc/kernel/cmdline` names with `systemd.wants=` or `systemd.unit=` starts
+//! at every boot too; a generator in `/etc` or `/usr/local`, or root's own
+//! user manager lingering, may start anything (bd DAS-Backup-Manager-77w).
 //!
 //! A unit runs btrbk if a command it runs names it — in an `Exec…=` line,
 //! in a script that command runs, in a script that script runs, at most
-//! [`MAX_SCRIPT_DEPTH`] scripts deep — or runs a program that is btrbk under
+//! [`MAX_SCRIPT_DEPTH`] scripts deep and [`MAX_NESTED`] commands inside one
+//! another on a line (more is unknown) — or runs a program that is btrbk under
 //! another name. Programs are read where they would run: an absolute path;
 //! a bare name in systemd's own search path for an `Exec…=` program
 //! (`ExecSearchPath=`, else its fixed path), and in `$PATH` for anything
@@ -50,7 +54,10 @@
 //! `$'…'` and `$"…"` ([`ansi_c`]), systemd's C-style escapes
 //! ([`systemd_escape`]), and env's options run together or shortened
 //! ([`env_option`]), one it does not know as unknown (bd
-//! DAS-Backup-Manager-eg4j.26). When a cron daemon is among the units, its
+//! DAS-Backup-Manager-eg4j.26); so are the other wrappers' that take a value
+//! or a command line ([`wrapper_option`]). A word sh would expand (`$`, a
+//! glob, `~`) may run where a file has that very name (bd
+//! DAS-Backup-Manager-eg4j.34). When a cron daemon is among the units, its
 //! tables and scripts are read the same way. Each runner's config is the `-c`
 //! it passes, else btrbk's default; it is only `lstat`ed.
 //!
@@ -95,11 +102,11 @@
 //! plain words): a program named through a variable or in an option's
 //! value, or a variable after a literal prefix (`/root/bin/$JOB`); a bare
 //! name given to a program that looks it up itself (`chronic`, `command`,
-//! `eval`, `screen`); a program behind a wrapper this does not know, or
-//! behind one other than env by options run together or shortened (`su -lc`,
-//! `timeout -vk 5 10`, `flock --comm`) or by an env assignment whose name is
-//! no shell variable's (`a.b=c`); a bare name after systemd's `|` prefix with
-//! another before it (`-|`); a program whose own name holds a `$`, a glob
+//! `eval`, `screen`); a program behind a wrapper this does not know, or a bare
+//! name after an option of a known one that takes the next word as its value
+//! and is not in its [`Wrapper`] (one a newer release adds); a bare name after
+//! systemd's `|` prefix inside quotes (`"|job"`); a program under a mount
+//! point whose own name holds a `$`, a glob
 //! character or a `~`, however quoted; a binary; a file with no `#!` line
 //! that is run anyway (a shell or `execvp` runs it as sh) or sourced; what a
 //! shell reads from stdin or a here-document; another interpreter's calls
@@ -110,9 +117,11 @@
 //! gets from a file it sources; a command substitution in a `for`, `select`
 //! or `case` header; a directory only that OS can resolve at the front of a
 //! unit's `PATH` once a script sets its own, where a program found in a
-//! directory the script added hides it; units generators create at boot (and
-//! `systemd.unit=` on the kernel command line), units udev, D-Bus or mounts
-//! start, user units and user managers, and `/etc/rc.local`.
+//! directory the script added hides it; units a generator in
+//! `/usr/lib/systemd/system-generators` creates at boot, the kernel command
+//! line from anywhere but `etc/kernel/cmdline` (a loader entry on the ESP, a
+//! boot manager's own config), units udev, D-Bus or mounts start, user units
+//! and user managers but a lingering root's, and `/etc/rc.local`.
 
 mod tmpfiles;
 
@@ -200,6 +209,26 @@ const NOT_AT_BOOT: [&str; 14] = [
     "rescue.",
     "factory-reset.",
 ];
+/// Where a generator no package ships is put (systemd.generator(7); the
+/// vendor's, `usr/lib/systemd/system-generators`, holds packages').
+const GENERATOR_DIRS: [&str; 2] = [
+    "etc/systemd/system-generators",
+    "usr/local/lib/systemd/system-generators",
+];
+/// The command line `kernel-install` gives the loader entries it writes. The
+/// entries themselves are on the ESP, which this never reads.
+const KERNEL_CMDLINE: &str = "etc/kernel/cmdline";
+/// systemd by the names an `init=` there gives it.
+const SYSTEMD_INITS: [&str; 5] = [
+    "/usr/lib/systemd/systemd",
+    "/lib/systemd/systemd",
+    "/sbin/init",
+    "/usr/sbin/init",
+    "/usr/bin/init",
+];
+/// Its being there starts root's user manager at boot (`loginctl
+/// enable-linger root`).
+const ROOT_LINGERS: &str = "var/lib/systemd/linger/root";
 /// The units that run cron jobs.
 const CRON_UNITS: [&str; 7] = [
     "cronie.service",
@@ -257,6 +286,9 @@ const FSTAB: &str = "etc/fstab";
 const MEMORY_FS: [&str; 6] = ["tmpfs", "ramfs", "proc", "sysfs", "devtmpfs", "devpts"];
 /// A file this reads that is larger than this is unknown, not read in part.
 const MAX_READ_BYTES: u64 = 64 * 1024;
+/// systemd's prefixes of an `Exec…=` program, in any order; `|` runs the line
+/// in a shell (systemd.service(5), "Command lines").
+const PREFIXES: [char; 6] = ['@', '-', ':', '+', '!', '|'];
 /// The words that end one shell command.
 const OPERATORS: [&str; 6] = [";", "&", "|", "(", ")", "`"];
 const BTRBK: &str = "btrbk";
@@ -265,6 +297,11 @@ const MAX_LINKS: usize = 8;
 /// How many scripts deep a command is read: the script it runs is the
 /// first; one past the last is unknown.
 const MAX_SCRIPT_DEPTH: usize = 4;
+/// How many commands may run one another on one command line — a wrapper's
+/// command, a command line passed on whole (`sh -c`, `env -S`), a link to
+/// env — before one is unknown: what a file holds never nests without a
+/// bound (bd DAS-Backup-Manager-eg4j.26).
+const MAX_NESTED: usize = 8;
 /// Where systemd looks for a program named without a path, on a system
 /// that merged sbin into bin as Arch has: systemd.service(5), "Command
 /// lines" — "/usr/local/bin/, /usr/bin/, and their sbin/ counterparts (only
@@ -449,7 +486,15 @@ const WRAPPERS: [Wrapper; 25] = [
     },
     Wrapper {
         name: "flock",
-        valued: &["-w", "--timeout", "-E", "--conflict-exit-code"],
+        valued: &[
+            "-w",
+            "--timeout",
+            "--wait",
+            "-E",
+            "--conflict-exit-code",
+            "--start",
+            "--length",
+        ],
         operands: 1,
         command: &["-c", "--command"],
     },
@@ -512,6 +557,8 @@ const WRAPPERS: [Wrapper; 25] = [
             "--command-timeout",
             "-U",
             "--other-user",
+            "-R",
+            "--chroot",
         ],
         operands: 0,
         command: &[],
@@ -537,7 +584,7 @@ const WRAPPERS: [Wrapper; 25] = [
             "--shell",
         ],
         operands: 0,
-        command: &["-c", "--command"],
+        command: &["-c", "--command", "--session-command"],
     },
     Wrapper {
         name: "su",
@@ -552,7 +599,7 @@ const WRAPPERS: [Wrapper; 25] = [
             "--whitelist-environment",
         ],
         operands: 1,
-        command: &["-c", "--command"],
+        command: &["-c", "--command", "--session-command"],
     },
     Wrapper {
         name: "xargs",
@@ -570,6 +617,8 @@ const WRAPPERS: [Wrapper; 25] = [
             "--max-procs",
             "-s",
             "--max-chars",
+            "--max-lines",
+            "--process-slot-var",
         ],
         operands: 0,
         command: &[],
@@ -602,13 +651,22 @@ const WRAPPERS: [Wrapper; 25] = [
             "--timer-property",
             "--path-property",
             "--socket-property",
+            "-C",
+            "--capsule",
+            "--expand-environment",
+            "--service-type",
+            "--root-directory",
+            "--output",
+            "--json",
+            "--job-mode",
+            "--background",
         ],
         operands: 0,
         command: &[],
     },
     Wrapper {
         name: "systemd-inhibit",
-        valued: &["--what", "--who", "--why", "--mode"],
+        valued: &["--what", "--who", "--why", "--mode", "--json"],
         operands: 0,
         command: &[],
     },
@@ -620,25 +678,75 @@ const WRAPPERS: [Wrapper; 25] = [
             "-p",
             "--priority",
             "--stderr-priority",
+            "--level-prefix",
+            "--namespace",
         ],
         operands: 0,
         command: &[],
     },
     Wrapper {
         name: "setpriv",
-        valued: &[],
+        valued: &[
+            "--ambient-caps",
+            "--inh-caps",
+            "--bounding-set",
+            "--ruid",
+            "--euid",
+            "--rgid",
+            "--egid",
+            "--reuid",
+            "--regid",
+            "--groups",
+            "--securebits",
+            "--pdeathsig",
+            "--ptracer",
+            "--selinux-label",
+            "--apparmor-profile",
+            "--landlock-access",
+            "--landlock-rule",
+            "--seccomp-filter",
+        ],
         operands: 0,
         command: &[],
     },
     Wrapper {
         name: "unshare",
-        valued: &[],
+        valued: &[
+            "-l",
+            "--load-interp",
+            "--propagation",
+            "-R",
+            "--root",
+            "-w",
+            "--wd",
+            "-S",
+            "--setuid",
+            "-G",
+            "--setgid",
+            "--map-user",
+            "--map-group",
+            "--map-users",
+            "--map-groups",
+            "--owner",
+            "--setgroups",
+            "--monotonic",
+            "--boottime",
+        ],
         operands: 0,
         command: &[],
     },
     Wrapper {
         name: "nsenter",
-        valued: &["-t", "--target", "-S", "--setuid", "-G", "--setgid"],
+        valued: &[
+            "-t",
+            "--target",
+            "-S",
+            "--setuid",
+            "-G",
+            "--setgid",
+            "-N",
+            "--net-socket",
+        ],
         operands: 0,
         command: &[],
     },
@@ -1809,14 +1917,16 @@ fn named_env(word: &str) -> bool {
     word.rsplit('/').next() == Some("env")
 }
 
-/// What one option word of env's gives it ([`env_option`]).
+/// What one option word of a wrapper's gives it ([`env_option`],
+/// [`wrapper_option`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EnvOption<'a> {
-    /// Nothing env takes a value or a command line from.
+    /// Nothing it takes a value or a command line from.
     Flag,
     /// A value, in the word itself (`joined`) or the next one.
     Value { joined: bool },
-    /// The command line `-S` splits: in the word itself, or the next one.
+    /// A command line (env's `-S` splits it): in the word itself, or the
+    /// next one.
     Split(Option<&'a str>),
     /// One this does not read: unknown, ambiguous, or `--env0-from`, whose
     /// file sets the environment.
@@ -1893,6 +2003,67 @@ fn env_option(w: &str) -> EnvOption<'_> {
     EnvOption::Flag
 }
 
+/// [`env_option`] for any wrapper, from the options its [`Wrapper`] names,
+/// one it does not name taken as a flag: short ones run together
+/// (`su -lc CMD`), long ones shortened (`su --comm=CMD`; bd
+/// DAS-Backup-Manager-eg4j.34). One short for two of them fails, and then
+/// runs nothing.
+fn wrapper_option<'a>(wrapper: &Wrapper, w: &'a str) -> EnvOption<'a> {
+    if wrapper.name == "env" {
+        return env_option(w);
+    }
+    if let Some(long) = w.strip_prefix("--") {
+        let (name, value) = match long.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (long, None),
+        };
+        // nsenter's own flag, no shortened `--net-socket`.
+        if (wrapper.name, name) == ("nsenter", "net") {
+            return EnvOption::Flag;
+        }
+        let among = |options: &[&str]| {
+            options
+                .iter()
+                .any(|o| o.strip_prefix("--").is_some_and(|o| o.starts_with(name)))
+        };
+        return if among(wrapper.command) {
+            EnvOption::Split(value)
+        } else if among(wrapper.valued) {
+            EnvOption::Value {
+                joined: value.is_some(),
+            }
+        } else {
+            EnvOption::Flag
+        };
+    }
+    // Flags whose value, if any, is joined to them (`-iR`, `-mFILE`).
+    let joined = match wrapper.name {
+        "xargs" => "eil",
+        "nsenter" => "muinpCUTrwW",
+        _ => "",
+    };
+    for (i, c) in w.char_indices().skip(1) {
+        if joined.contains(c) {
+            break;
+        }
+        let rest = &w[i + c.len_utf8()..];
+        let option = format!("-{c}");
+        if wrapper.command.contains(&option.as_str()) {
+            return EnvOption::Split((!rest.is_empty()).then_some(rest));
+        }
+        if wrapper.valued.contains(&option.as_str()) {
+            return EnvOption::Value {
+                joined: !rest.is_empty(),
+            };
+        }
+        // What is no letter is in a flag's own value (`-m/proc/1/ns/mnt`).
+        if !c.is_ascii_alphanumeric() {
+            break;
+        }
+    }
+    EnvOption::Flag
+}
+
 /// What env, named `env`, runs of the command line `line` its `-S` gives,
 /// with the words `after` it: it splits `line`, puts its words before those,
 /// and reads the whole again, options and all.
@@ -1904,7 +2075,7 @@ fn env_split(env: &str, line: &str, after: &[String]) -> Launch {
     let options = shell_words(line)
         .first()
         .or(after.first())
-        .is_some_and(|w| w.starts_with('-'));
+        .is_some_and(|w| w.starts_with('-') || w.contains('='));
     let mut whole = if options {
         format!("{} {line}", quoted(env))
     } else {
@@ -1968,7 +2139,8 @@ fn hashbang_of(line: &str, is_env: impl Fn(&str) -> bool) -> Hashbang<'_> {
                 }
                 EnvOption::Value { .. } | EnvOption::Unread => return Hashbang::Unread(w),
             }
-        } else if !is_assignment(w) {
+        } else if !w.contains('=') {
+            // (To env any word with a `=` is an assignment, `a.b=c` too.)
             return Hashbang::Program { word: w, env: true };
         }
         rest = after;
@@ -2244,6 +2416,24 @@ enum UnitFile {
     /// why it was not read.
     VendorAlias(String),
     Unknown(String),
+}
+
+/// The words of a kernel command line as systemd reads one: split at blanks,
+/// quotes grouping and removed.
+fn kernel_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for c in text.chars() {
+        match quote {
+            Some(q) if q == c => quote = None,
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None if c.is_whitespace() => words.push(std::mem::take(&mut word)),
+            _ => word.push(c),
+        }
+    }
+    words.push(word);
+    words
 }
 
 /// Whether `name` is a unit's name: `<something>.<a unit type>`.
@@ -3425,8 +3615,16 @@ enum Launch {
     Path(String),
 }
 
+/// Why a command past [`MAX_NESTED`], or the command line `what`, is not read.
+fn nested_why(what: &str) -> String {
+    let start: String = what.chars().take(40).collect();
+    format!("{start}: more than {MAX_NESTED} commands inside one another, not read")
+}
+
 /// How the program at a position runs ([`Launch::Program`]).
 struct Run {
+    /// How many wrappers it is behind.
+    nested: usize,
     role: Role,
     literal: bool,
     sourced: bool,
@@ -3512,6 +3710,17 @@ fn command(words: &[String], grammar: Grammar, found: &mut Vec<Launch>) {
     };
     match grammar {
         Grammar::Systemd => {
+            // A later command (`; -|job`) a shell runs: `|` is a word of its own.
+            let only = |w: &&String| w.trim_start_matches(PREFIXES).is_empty();
+            let prefixes = words.iter().take_while(only).count();
+            if words[..prefixes].iter().any(|w| w == "|") {
+                let mut line = words[prefixes..].to_vec();
+                if let Some(program) = line.first_mut() {
+                    *program = program.trim_start_matches(PREFIXES).to_string();
+                }
+                found.extend(launches(&line, Grammar::Shell));
+                return;
+            }
             let program = first.trim_start_matches(['@', '-', ':', '+', '!']);
             let prefixes = first.strip_suffix(program).unwrap_or_default();
             let mut words = words.to_vec();
@@ -3520,6 +3729,7 @@ fn command(words: &[String], grammar: Grammar, found: &mut Vec<Launch>) {
                 words.remove(1);
             }
             let run = Run {
+                nested: 0,
                 role: Role::Program,
                 literal: true,
                 sourced: false,
@@ -3559,6 +3769,7 @@ fn command(words: &[String], grammar: Grammar, found: &mut Vec<Launch>) {
                     return;
                 } else if !KEYWORDS.contains(&word.as_str()) && !is_assignment(word) {
                     let run = Run {
+                        nested: 0,
                         role: Role::Program,
                         literal: false,
                         sourced: false,
@@ -3584,6 +3795,10 @@ fn command(words: &[String], grammar: Grammar, found: &mut Vec<Launch>) {
 /// ([`wrapper_operand`]).
 fn run_from(words: &[String], i: usize, run: Run, grammar: Grammar, found: &mut Vec<Launch>) {
     let word = &words[i];
+    if run.nested > MAX_NESTED {
+        found.push(Launch::Unread(nested_why(word)));
+        return;
+    }
     let role = run.role;
     found.push(Launch::Program {
         word: word.clone(),
@@ -3601,7 +3816,7 @@ fn run_from(words: &[String], i: usize, run: Run, grammar: Grammar, found: &mut 
     } else if INTERPRETERS.contains(&name) {
         (interpreter_operand(words, i + 1, grammar, found), None)
     } else if let Some(wrapper) = WRAPPERS.iter().find(|w| w.name == name) {
-        wrapper_operand(wrapper, words, i + 1, grammar, found)
+        wrapper_operand(wrapper, words, i + 1, run.nested, grammar, found)
     } else {
         (Inner::Neither, None)
     };
@@ -3663,6 +3878,7 @@ fn shell_operand(
             // An option.
         } else {
             let run = Run {
+                nested: 0,
                 role: Role::Script,
                 literal: false,
                 sourced: matches!(shell, "." | "source"),
@@ -3694,6 +3910,7 @@ fn interpreter_operand(
             // An option.
         } else {
             let run = Run {
+                nested: 0,
                 role: Role::Code,
                 literal: false,
                 sourced: false,
@@ -3710,11 +3927,13 @@ fn interpreter_operand(
 /// operands and (for `env`) assignments — a `PATH=` among them is the one
 /// it looks that command up in; or the command line one of its options
 /// passes. With it, where the wrapper's own operand is: `flock`'s lock
-/// file, `timeout`'s duration, `su`'s user — none of which it runs.
+/// file, `timeout`'s duration, `su`'s user — none of which it runs. The
+/// wrapper is itself behind `nested` others.
 fn wrapper_operand(
     wrapper: &Wrapper,
     words: &[String],
     from: usize,
+    nested: usize,
     grammar: Grammar,
     found: &mut Vec<Launch>,
 ) -> (Inner, Option<usize>) {
@@ -3724,8 +3943,9 @@ fn wrapper_operand(
     let mut path = None;
     let mut rest = words.iter().enumerate().skip(from);
     while let Some((j, w)) = rest.next() {
-        if wrapper.name == "env" && options && w.starts_with('-') && w != "--" {
-            match env_option(w) {
+        // `-` alone too: su's login shell.
+        if options && w.starts_with('-') && w != "--" {
+            match wrapper_option(wrapper, w) {
                 EnvOption::Flag | EnvOption::Value { joined: true } => {}
                 EnvOption::Value { joined: false } => {
                     rest.next();
@@ -3736,9 +3956,10 @@ fn wrapper_operand(
                         Some(line) => Some((line, j + 1)),
                         None => words.get(j + 1).map(|line| (line.as_str(), j + 2)),
                     };
-                    found.extend(
-                        split.map(|(line, next)| env_split(&words[from - 1], line, &words[next..])),
-                    );
+                    found.extend(split.map(|(line, next)| match wrapper.name {
+                        "env" => env_split(&words[from - 1], line, &words[next..]),
+                        _ => Launch::Inline(line.to_string()),
+                    }));
                     return (Inner::Neither, operand);
                 }
                 EnvOption::Unread => found.push(Launch::Unread(format!(
@@ -3747,42 +3968,20 @@ fn wrapper_operand(
             }
             continue;
         }
-        if options && wrapper.command.contains(&w.as_str()) {
-            found.extend(words.get(j + 1).map(|line| Launch::Inline(line.clone())));
-            return (Inner::Neither, operand);
-        }
-        if let Some((flag, line)) = w.split_once('=')
-            && options
-            && wrapper.command.contains(&flag)
-        {
-            found.push(Launch::Inline(line.to_string()));
-            return (Inner::Neither, operand);
-        }
-        // A short one with its value joined on (`-cline`).
-        if options
-            && !w.starts_with("--")
-            && let Some(flag) = w.get(..2)
-            && w.len() > 2
-            && wrapper.command.contains(&flag)
-        {
-            found.push(Launch::Inline(w[2..].to_string()));
-            return (Inner::Neither, operand);
-        }
         if options && w == "--" {
             options = false;
-        } else if options && w.starts_with('-') {
-            // `-` alone too: su's login shell.
-            if wrapper.valued.contains(&w.as_str()) {
-                rest.next(); // its value
-            }
-        } else if wrapper.name == "env" && is_assignment(w) {
-            if let Some(value) = w.strip_prefix("PATH=") {
+        } else if matches!(wrapper.name, "env" | "sudo") && w.contains('=') {
+            // An assignment to either, whatever its name (`a.b=c`).
+            if wrapper.name == "env"
+                && let Some(value) = w.strip_prefix("PATH=")
+            {
                 path = Some(value.to_string());
             }
         } else if operands.next().is_some() {
             operand = Some(j);
         } else {
             let run = Run {
+                nested: nested + 1,
                 role: Role::Program,
                 literal: false,
                 sourced: false,
@@ -3796,24 +3995,54 @@ fn wrapper_operand(
 }
 
 /// sh's brace expansion of `word` (`{/usr,}/bin/x`: `/usr/bin/x`,
-/// `/bin/x`), each word it makes in order; `None` when it has no
-/// `{…,…}` group outside `${…}`.
+/// `/bin/x`), each word it makes in order, a group around another left as
+/// written ([`all_braces`]); `None` when it has no `{…,…}` group outside
+/// `${…}`. It ends once there are more than [`MAX_BRACES`].
 fn braces(word: &str) -> Option<Vec<String>> {
-    for (open, _) in word.match_indices('{') {
-        let close = open + word[open..].find('}')?;
+    let mut made = vec![String::new()];
+    // What of `word` is in `made`, and where the next group is looked for.
+    let mut done = 0;
+    let mut from = 0;
+    while made.len() <= MAX_BRACES
+        && let Some(open) = word[from..].find('{').map(|i| from + i)
+        && let Some(close) = word[open..].find('}').map(|i| open + i)
+    {
         let inner = &word[open + 1..close];
+        from = open + 1;
         if word[..open].ends_with('$') || !inner.contains(',') || inner.contains('{') {
             continue;
         }
-        let tail = &word[close + 1..];
-        let tails = braces(tail).unwrap_or_else(|| vec![tail.to_string()]);
-        let head = &word[..open];
-        return Some(
-            inner
-                .split(',')
-                .flat_map(|alt| tails.iter().map(move |t| format!("{head}{alt}{t}")))
-                .collect(),
-        );
+        let head = &word[done..open];
+        made = made
+            .iter()
+            .flat_map(|m| inner.split(',').map(move |alt| format!("{m}{head}{alt}")))
+            .take(MAX_BRACES + 1)
+            .collect();
+        done = close + 1;
+        from = done;
+    }
+    (done > 0).then(|| {
+        made.iter()
+            .map(|m| format!("{m}{}", &word[done..]))
+            .collect()
+    })
+}
+
+/// Every word sh makes of `word`'s braces, those inside one another too;
+/// `None` when they are more than [`MAX_BRACES`] — each group makes two or
+/// more of one, so this ends soon.
+fn all_braces(word: &str) -> Option<Vec<String>> {
+    let mut words = vec![word.to_string()];
+    while words.len() <= MAX_BRACES {
+        let next: Vec<Option<Vec<String>>> = words.iter().map(|w| braces(w)).collect();
+        if next.iter().all(Option::is_none) {
+            return Some(words);
+        }
+        words = next
+            .into_iter()
+            .zip(words)
+            .flat_map(|(made, word)| made.unwrap_or_else(|| vec![word]))
+            .collect();
     }
     None
 }
@@ -4244,6 +4473,9 @@ fn path_outcome(root: &Path, mounts: &Mounts, probe: MountFlags, path: &str) -> 
 struct At<'s> {
     who: &'s str,
     depth: usize,
+    /// How many command lines it is inside, of those passed on whole or
+    /// given to a link to env: [`MAX_NESTED`] at most.
+    nested: usize,
     script: Option<&'s str>,
     /// Where systemd looks for a bare program of its own: `ExecSearchPath=`,
     /// else its fixed path.
@@ -4295,6 +4527,7 @@ impl Findings<'_> {
             named: false,
             aliases: Vec::new(),
         }]);
+        self.beside_the_trees(&mut queue);
         self.run(&mut queue);
         queue.extend(enabled.iter().map(|u| Pull {
             name: u.name.clone(),
@@ -4309,6 +4542,88 @@ impl Findings<'_> {
             .find(|unit| self.units.contains_key(**unit))
         {
             self.cron(daemon);
+        }
+    }
+
+    /// What starts at boot with no unit tree to show it (bd
+    /// DAS-Backup-Manager-77w): the units a generator makes, unknown; those
+    /// [`KERNEL_CMDLINE`] names, into `queue`; the units of root's own
+    /// manager, unknown. (An ordinary user's cannot run btrbk on the
+    /// received snapshots.)
+    fn beside_the_trees(&mut self, queue: &mut VecDeque<Pull>) {
+        for dir in GENERATOR_DIRS {
+            let mut unread = self.mounts.covers(dir);
+            match list_dir(self.root, dir) {
+                Listing::Absent => {}
+                Listing::Unreadable(why) => unread = Some(why),
+                Listing::Names(names) => {
+                    for rel in names.iter().map(|name| format!("{dir}/{name}")) {
+                        // A link to /dev/null or an empty file masks one.
+                        if !matches!(
+                            locate(self.root, &rel, self.probe),
+                            Located::Masked | Located::File(_, 0)
+                        ) {
+                            self.unknown(
+                                format!("{rel}, a generator, may start btrbk at boot"),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(why) = unread {
+                self.unknown(
+                    format!("a generator may start btrbk at boot: {why}"),
+                    Some(why),
+                );
+            }
+        }
+        match read_file(self.root, KERNEL_CMDLINE, self.probe, Some(self.mounts)) {
+            FileRead::Text(text) => {
+                for word in kernel_words(&text) {
+                    let name = match word.split_once('=') {
+                        Some(("systemd.unit", name)) if is_unit_name(name) => name.to_string(),
+                        Some(("systemd.wants", name)) if is_unit_name(name) => name.to_string(),
+                        Some(("systemd.wants", name)) if !name.is_empty() => {
+                            format!("{name}.service")
+                        }
+                        // A command, another init, or what every unit's
+                        // environment then holds (its `PATH`).
+                        Some(("systemd.run" | "systemd.setenv", _)) => {
+                            self.unknown(format!("{KERNEL_CMDLINE} may run btrbk: {word}"), None);
+                            continue;
+                        }
+                        Some(("init", init)) if !SYSTEMD_INITS.contains(&init) => {
+                            self.unknown(format!("{KERNEL_CMDLINE} may run btrbk: {word}"), None);
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    queue.push_back(Pull {
+                        named: name.contains(BTRBK),
+                        name,
+                        via: Some(KERNEL_CMDLINE.to_string()),
+                        when: When::EveryBoot,
+                        aliases: Vec::new(),
+                    });
+                }
+            }
+            FileRead::Nothing | FileRead::NotFile => {}
+            FileRead::Unread(why) | FileRead::Unknown(why) => self.unknown(
+                format!("the kernel command line may start btrbk: {why}"),
+                Some(why),
+            ),
+        }
+        let lingers = match entry_at(self.root, ROOT_LINGERS) {
+            Entry::Absent => self.mounts.covers(ROOT_LINGERS),
+            Entry::Unreadable(why) => Some(why),
+            _ => Some(format!("{ROOT_LINGERS} is there")),
+        };
+        if let Some(why) = lingers {
+            self.unknown(
+                format!("root's user manager may run btrbk at boot, its units not read: {why}"),
+                None,
+            );
         }
     }
 
@@ -4391,7 +4706,9 @@ impl Findings<'_> {
                 return read;
             }
             // What the boot starts must be known: its link unread, it may.
-            Loaded::VendorAlias(why) if name == DEFAULT_TARGET => {
+            Loaded::VendorAlias(why)
+                if name == DEFAULT_TARGET || pull.via.as_deref() == Some(KERNEL_CMDLINE) =>
+            {
                 self.unknown(format!("{who} may run btrbk: {why}"), Some(why));
                 return read;
             }
@@ -4551,18 +4868,18 @@ impl Findings<'_> {
         exec: &SearchPath,
         env: &SearchPath,
     ) -> Runs {
-        let raw_words = systemd_words(raw);
         let mut lines = Vec::new();
-        let grammar = if raw_words.first().is_some_and(|w| w == "|") {
+        let line = raw.trim_start_matches(PREFIXES);
+        let grammar = if raw[..raw.len() - line.len()].contains('|') {
             // The rest is a shell's, which reads its own quotes; systemd
             // decodes its escapes first, so a line with one is read so too.
-            lines.push(shell_words(raw).into_iter().skip(1).collect());
-            if raw.contains('\\') {
-                lines.push(shell_words(&raw_words[1..].join(" ")));
+            lines.push(shell_words(line));
+            if line.contains('\\') {
+                lines.push(shell_words(&systemd_words(line).join(" ")));
             }
             Grammar::Shell
         } else {
-            lines.push(raw_words);
+            lines.push(systemd_words(raw));
             Grammar::Systemd
         };
         if grammar == Grammar::Systemd {
@@ -4584,6 +4901,7 @@ impl Findings<'_> {
         let at = At {
             who,
             depth: 0,
+            nested: 0,
             script: None,
             exec,
             functions: &none,
@@ -4687,9 +5005,28 @@ impl Findings<'_> {
         runs
     }
 
+    /// `at`, one command line further in; `None`, and what `line` runs
+    /// unknown, past [`MAX_NESTED`].
+    fn further_in<'s>(&mut self, at: At<'s>, line: &str) -> Option<At<'s>> {
+        if at.nested == MAX_NESTED {
+            self.unknown(
+                format!("{} may run btrbk: {}", at.who, nested_why(line)),
+                None,
+            );
+            return None;
+        }
+        Some(At {
+            nested: at.nested + 1,
+            ..at
+        })
+    }
+
     /// A command line passed on whole (`sh -c`), read as sh reads it, in a
     /// shell of its own: what it sets stays there.
     fn inline(&mut self, at: At, path: &SearchPath, text: &str) -> Runs {
+        let Some(at) = self.further_in(at, text) else {
+            return Vec::new();
+        };
         match shell_lines(text) {
             Ok(lines) => {
                 let mut runs = Vec::new();
@@ -4737,11 +5074,8 @@ impl Findings<'_> {
         }
         // A word with a blank in it was quoted, and sh expands no braces in
         // a quoted word.
-        if how.shell
-            && !word.contains(char::is_whitespace)
-            && let Some(expanded) = braces(word)
-        {
-            if expanded.len() > MAX_BRACES {
+        if how.shell && !word.contains(char::is_whitespace) && braces(word).is_some() {
+            let Some(expanded) = all_braces(word) else {
                 self.unknown(
                     format!(
                         "{} may run btrbk through {word}: its braces make more than \
@@ -4751,7 +5085,7 @@ impl Findings<'_> {
                     None,
                 );
                 return Vec::new();
-            }
+            };
             let mut runs = Vec::new();
             for word in expanded {
                 runs.extend(self.program(at, path, &word, how));
@@ -4759,7 +5093,19 @@ impl Findings<'_> {
             return runs;
         }
         // sh expands these when it runs: only that OS could resolve them.
+        // Where a file has that very name the word may be quoted, and be it;
+        // `[` and `[[` are sh's own.
         if !how.literal && word.contains(['$', '`', '*', '?', '[', '~']) {
+            if !matches!(word, "[" | "[[") && self.named_so(at, path, word, how) {
+                self.unknown(
+                    format!(
+                        "{} may run btrbk through {word}: a file has that name, which sh \
+                         expands when it is not quoted",
+                        at.who
+                    ),
+                    None,
+                );
+            }
             return Vec::new();
         }
         // A name with a byte in it that is no UTF-8: which file it is cannot
@@ -4819,6 +5165,9 @@ impl Findings<'_> {
                 Grammar::Shell
             } else {
                 Grammar::Systemd
+            };
+            let Some(at) = self.further_in(at, resolved) else {
+                return Vec::new();
             };
             let words: Vec<String> = std::iter::once(env).chain(how.args.clone()).collect();
             return self.words_run(at, path, &words, grammar);
@@ -5095,6 +5444,26 @@ impl Findings<'_> {
         runs
     }
 
+    /// Whether a file, or a link not read, has the very name `word`, with a
+    /// character in it that sh expands (bd DAS-Backup-Manager-eg4j.34). What
+    /// boot sees elsewhere is not known to: `/root/bin/$JOB` is a variable.
+    fn named_so(&self, at: At, path: &SearchPath, word: &str, how: &Use) -> bool {
+        let found = if word.contains('/') {
+            vec![word.to_string()]
+        } else {
+            self.bare(at, path, word, how).found
+        };
+        found
+            .iter()
+            .filter_map(|file| file.strip_prefix('/'))
+            .any(|rel| {
+                matches!(
+                    locate(self.root, rel, self.probe),
+                    Located::File(..) | Located::Unread { last: true, .. }
+                )
+            })
+    }
+
     /// Where a bare `name` is found ([`Findings::find`]): by systemd, for its
     /// own program, in [`At::exec`] — one found only in the unit's `PATH`
     /// may or may not run, as systemd searches its own path; by anything
@@ -5275,6 +5644,7 @@ impl Findings<'_> {
                 let inside = At {
                     who: at.who,
                     depth: at.depth + 1,
+                    nested: 0,
                     script: Some(script),
                     exec: at.exec,
                     functions: &functions,
@@ -5397,6 +5767,7 @@ impl Findings<'_> {
             let at = At {
                 who: &who,
                 depth: 0,
+                nested: 0,
                 script: None,
                 exec: &nowhere,
                 functions: &none,
@@ -8002,10 +8373,17 @@ mod tests {
               that OS's systemd can resolve"
             ]
         );
-        // In a script sh expands them: only that OS could (declared).
+        // In a script sh expands them: only that OS could (declared) — and a
+        // file of that very name may be meant, quoted.
         wrapped(root, "/usr/local/bin/backup.sh");
         script(root, "usr/local/bin/backup.sh", "/usr/local/bin/$X.sh\n");
-        assert_eq!(at_boot(root), nothing(), "sh's $X");
+        assert_eq!(
+            at_boot(root).verdict,
+            BootVerdict::May,
+            "a file is named $X.sh"
+        );
+        script(root, "usr/local/bin/backup.sh", "/usr/local/bin/$Y.sh\n");
+        assert_eq!(at_boot(root), nothing(), "sh's $Y");
         script(root, "usr/local/bin/backup.sh", "btrbk run\n");
         // The unit's own specifiers are its name's.
         wrapped(root, "/usr/local/bin/%p.sh");
@@ -13526,6 +13904,76 @@ mod tests {
         assert!(wrong.is_empty(), "read as no: {wrong:?}");
     }
 
+    // ---- bd DAS-Backup-Manager-eg4j.23: the links systemd's own tmpfiles.d makes ----
+
+    /// The lines of systemd 262's tmpfiles.d that make a link in or into `/run`, and those
+    /// near them.
+    const STOCK_LINKS: &str = "L /var/run - - - - ../run\n\
+        d /run/lock 0755 root root -\n\
+        d /run/varlink/registry/ 0755 root root\n\
+        L /run/varlink/registry/io.systemd.Journal - - - - ../../systemd/journal/io.systemd.journal\n\
+        L /run/varlink/registry/io.systemd.Unit - - - - ../../systemd/io.systemd.Manager\n\
+        L? /run/systemd/io.systemd.MountFileSystem   - - - - /run/host/io.systemd.MountFileSystem\n\
+        C /run/systemd/stub/profile 0444 root root - /.extra/profile\n\
+        d$ /run/systemd/netif/links 0755 systemd-network systemd-network -\n\
+        L! /etc/resolv.conf - - - - ../run/systemd/resolve/stub-resolv.conf\n\
+        L+ /etc/mtab - - - - ../proc/self/mounts\n\
+        x /run/user/*/gvfs\n\
+        Z /run/log/journal/%m ~2750 root systemd-journal - -\n\
+        f+! /run/nologin 0644 - - - \"System is booting up.\"\n\
+        z /dev/kvm 0666 - kvm -\nq /var 0755 - - -\nR! /.#machine.*\n";
+
+    #[test]
+    fn the_links_systemd_s_own_tmpfiles_makes_leave_the_rest_declared() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        declared_job_and(root, STOCK_LINKS);
+        link(root, "var/run", "../run");
+        assert_eq!(verdict_of(root), (BootVerdict::No, vec![]));
+        // What such a link leads to is not declared.
+        shutdown_runs(root, "/run/varlink/registry/io.systemd.Unit");
+        assert_eq!(verdict_of(root).0, BootVerdict::May);
+        // A declared script is read as before.
+        write(
+            root,
+            "usr/lib/tmpfiles.d/50-job.conf",
+            "f+ /run/job 0755 root root - #!/bin/sh\\nbtrbk run\\n\n",
+        );
+        shutdown_runs(root, "/run/job");
+        assert_eq!(verdict_of(root).0, BootVerdict::Will);
+    }
+
+    #[test]
+    fn a_line_that_may_go_through_a_link_or_a_copy_under_run_leaves_everything_to_that_os() {
+        // Each seen to rewrite /run/job with systemd-tmpfiles 262, or a way there.
+        let make = "0755 root root - #!/bin/sh\\nbtrbk snapshot\\n";
+        let mut wrong = Vec::new();
+        for extra in [
+            format!("L /run/d - - - - .\nf+ /run/d/job {make}"),
+            format!("L? /run/d - - - - .\nf+ /run/d/job {make}"),
+            format!("f+ /run/d/job {make}\nL /run/d - - - - ."),
+            "L /run/d - - - - .\nw+ /run/d* - - - - X".to_string(),
+            "L /run/d - - - - .\nw+ /run/?/job - - - - X".to_string(),
+            "L /run/d - - - - .\nw+ /var/r*/d/job - - - - X".to_string(),
+            "L /run/lock/d - - - - ..\nw+ /var/l*/d/job - - - - X".to_string(),
+            format!("L /var/run/d - - - - .\nf+ /run/d/job {make}"),
+            // A tree copied there may hold a link.
+            format!("C /run/t - - - - /usr/share/t\nf+ /run/t/l/job {make}"),
+            // /var/run or /var/lock made to lead elsewhere than it is read.
+            "L+ /var/run - - - - ../etc".to_string(),
+            "L /var/run".to_string(),
+            format!("L+ /var/lock - - - - ../run\nf+ /var/lock/job {make}"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            declared_job_and(root, &extra);
+            if verdict_of(root).0 != BootVerdict::May {
+                wrong.push(extra);
+            }
+        }
+        assert!(wrong.is_empty(), "read as no: {wrong:?}");
+    }
+
     // ---- bd DAS-Backup-Manager-3nb: what a desktop OS reads as "may" ------
 
     /// The filesystem of the fixture drive.
@@ -14492,6 +14940,425 @@ mod tests {
             nightly_runs(root, &format!("ExecStart={word} /usr/bin/true"));
             let (verdict, why) = verdict_of(root);
             assert_eq!(verdict, want, "{word}: {why:?}");
+        }
+    }
+
+    // ---- bd DAS-Backup-Manager-eg4j.26: nothing a file holds may nest without a bound ----
+
+    /// What [`evil_root`] reads of the unit command `exec`, `/usr/local/bin/job`
+    /// being `job`.
+    fn nested(exec: &str, job: &str) -> BootVerdict {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        link(root, "usr/local/bin/e", "/usr/bin/env");
+        program_file(root, "usr/local/bin/job", job);
+        nightly_runs(root, exec);
+        verdict_of(root).0
+    }
+
+    #[test]
+    fn eg4j26_env_command_lines_inside_one_another_end_at_a_bound() {
+        let split = "-S".repeat(1000);
+        assert_eq!(
+            nested(
+                &format!("ExecStart=/usr/bin/env {split}true"),
+                "#!/bin/sh\n"
+            ),
+            BootVerdict::May
+        );
+        assert_eq!(
+            nested(JOB, &format!("#!/usr/bin/env {split}true\n")),
+            BootVerdict::May
+        );
+        // Within it, read to its end.
+        for (exec, want) in [
+            (
+                "ExecStart=/usr/bin/env -S-S-S/usr/local/bin/evil",
+                BootVerdict::Will,
+            ),
+            (
+                "ExecStart=/usr/bin/env -S-S-S/usr/bin/true",
+                BootVerdict::No,
+            ),
+        ] {
+            assert_eq!(nested(exec, "#!/bin/sh\n"), want, "{exec}");
+        }
+    }
+
+    #[test]
+    fn eg4j26_as_deep_as_it_reads_fits_the_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        let split = "-S".repeat(MAX_NESTED);
+        nightly_runs(
+            root,
+            &format!("ExecStart=/usr/bin/env {split}/usr/local/bin/s1"),
+        );
+        for n in 1..MAX_SCRIPT_DEPTH {
+            let next = format!("/usr/bin/env {split}/usr/local/bin/s{}\n", n + 1);
+            script(root, &format!("usr/local/bin/s{n}"), &next);
+        }
+        snap(root, "usr/local/bin", &format!("s{MAX_SCRIPT_DEPTH}"));
+        assert_eq!(verdict_of(root).0, BootVerdict::Will);
+    }
+
+    #[test]
+    fn eg4j26_wrappers_inside_one_another_end_at_a_bound() {
+        for wrapper in [
+            "/usr/bin/env ",
+            "nice -n 5 ",
+            "timeout 5 ",
+            "flock /l ",
+            "su root ",
+            "sudo A=b ",
+            "timeout -vk 5 10 ",
+            "setpriv --reuid 0 ",
+        ] {
+            for (levels, program, want) in [
+                (1000, "/usr/bin/true", BootVerdict::May),
+                (4, "/usr/local/bin/evil", BootVerdict::Will),
+                (4, "/usr/bin/true", BootVerdict::No),
+            ] {
+                let line = format!("{}{program}", wrapper.repeat(levels));
+                for (exec, job) in [
+                    (format!("ExecStart={line}"), "#!/bin/sh\n".to_string()),
+                    (JOB.to_string(), format!("#!/bin/sh\n{line}\n")),
+                ] {
+                    assert_eq!(nested(&exec, &job), want, "{levels} of {wrapper}");
+                }
+            }
+        }
+        assert_eq!(
+            nested(
+                JOB,
+                &format!("#!/usr/bin/env -S {}true\n", "nice ".repeat(1000))
+            ),
+            BootVerdict::May
+        );
+    }
+
+    #[test]
+    fn eg4j26_links_to_env_inside_one_another_end_at_a_bound() {
+        let line = |levels: usize| format!("ExecStart={}evil", "/usr/local/bin/e ".repeat(levels));
+        assert_eq!(nested(&line(1000), "#!/bin/sh\n"), BootVerdict::May);
+        assert_eq!(nested(&line(3), "#!/bin/sh\n"), BootVerdict::Will);
+    }
+
+    #[test]
+    fn eg4j26_shell_lines_inside_one_another_are_read_to_the_bound() {
+        assert_eq!(
+            nested(
+                JOB,
+                "#!/bin/sh\nsh -c \"su -c 'flock /l -c /usr/local/bin/evil' root\"\n"
+            ),
+            BootVerdict::Will
+        );
+    }
+
+    #[test]
+    fn eg4j26_many_brace_groups_end_at_a_bound() {
+        for word in [
+            "/x{a,b}".repeat(1000),
+            "{a,".repeat(1000) + &"}".repeat(1000),
+        ] {
+            assert_eq!(
+                nested(JOB, &format!("#!/bin/sh\n{word}\n")),
+                BootVerdict::May
+            );
+        }
+        assert_eq!(
+            nested(JOB, "#!/bin/sh\n/usr/local/bin/{a,{b,{c,evil}}}\n"),
+            BootVerdict::Will
+        );
+    }
+
+    // ---- bd DAS-Backup-Manager-77w: generators, the kernel command line, root's manager ----
+
+    /// The verdict on [`cachyos_mounted`] with `change` made to it, and why.
+    fn changed(change: impl Fn(&Path)) -> (BootVerdict, String) {
+        let dir = tempfile::tempdir().unwrap();
+        cachyos_mounted(dir.path());
+        change(dir.path());
+        let (verdict, reasons) = verdict_of(dir.path());
+        (verdict, reasons.join("\n"))
+    }
+
+    #[test]
+    fn eg77w_a_generator_no_package_owns_may_start_anything() {
+        for tree in [
+            "etc/systemd/system-generators",
+            "usr/local/lib/systemd/system-generators",
+        ] {
+            let (verdict, why) = changed(|root| script(root, &format!("{tree}/gen"), "true\n"));
+            assert_eq!(verdict, BootVerdict::May, "{tree}");
+            assert!(why.contains(&format!("{tree}/gen")), "{why}");
+            // A link elsewhere, or a directory reached through one: may as well.
+            let made = changed(|root| link(root, &format!("{tree}/gen"), "/usr/lib/x"));
+            assert_eq!(made.0, BootVerdict::May, "{tree}: {}", made.1);
+            let made = changed(|root| link(root, tree, "/usr/lib/x"));
+            assert_eq!(made.0, BootVerdict::May, "{tree}: {}", made.1);
+            // None, or only masks (a link to /dev/null, an empty file).
+            let made = changed(|root| fs::create_dir_all(root.join(tree)).unwrap());
+            assert_eq!(made, (BootVerdict::No, String::new()), "{tree}");
+            let made = changed(|root| {
+                link(
+                    root,
+                    &format!("{tree}/systemd-gpt-auto-generator"),
+                    "/dev/null",
+                );
+                write(root, &format!("{tree}/empty"), "");
+            });
+            assert_eq!(made, (BootVerdict::No, String::new()), "{tree}");
+        }
+        // systemd's own, in the vendor directory.
+        let made = changed(|root| binary(root, "usr/lib/systemd/system-generators/systemd-x"));
+        assert_eq!(made, (BootVerdict::No, String::new()));
+    }
+
+    #[test]
+    fn eg77w_a_unit_the_kernel_command_line_names_starts_at_every_boot() {
+        let named = |line: &str| {
+            changed(|root| {
+                unit(
+                    root,
+                    VENDOR,
+                    "sync.service",
+                    "[Service]\nExecStart=/usr/bin/btrbk run\n",
+                );
+                unit(root, VENDOR, "idle.target", "[Unit]\nDescription=x\n");
+                unit(root, VENDOR, "sync.target", "[Unit]\nWants=sync.service\n");
+                configure(root);
+                write(root, "etc/kernel/cmdline", line);
+            })
+        };
+        for (line, want) in [
+            (
+                "root=UUID=x rw systemd.wants=sync.service\n",
+                BootVerdict::Will,
+            ),
+            // systemd takes a name with no type for a service's.
+            ("quiet systemd.wants=sync", BootVerdict::Will),
+            ("quiet \"systemd.wants=sync.service\"", BootVerdict::Will),
+            ("quiet systemd.wants=\"sync.service\"", BootVerdict::Will),
+            ("systemd.unit=sync.target quiet\n", BootVerdict::Will),
+            ("systemd.run=\"/usr/local/bin/x y\"", BootVerdict::May),
+            ("systemd.wants=gone-btrbk.service", BootVerdict::May),
+            ("quiet init=/usr/local/bin/job", BootVerdict::May),
+            ("systemd.setenv=PATH=/opt/x", BootVerdict::May),
+            ("init=/usr/lib/systemd/systemd rw", BootVerdict::No),
+            (
+                "quiet splash root=UUID=x rootflags=subvol=/@ rw\n",
+                BootVerdict::No,
+            ),
+            (
+                "rd.systemd.wants=sync.service systemd.unit= x=systemd.wants=sync",
+                BootVerdict::No,
+            ),
+            (
+                "systemd.unit=idle.target systemd.wants=gone.service",
+                BootVerdict::No,
+            ),
+        ] {
+            let (verdict, why) = named(line);
+            assert_eq!(verdict, want, "{line}: {why}");
+        }
+        assert!(
+            named("systemd.wants=sync.service")
+                .1
+                .contains("at every boot")
+        );
+    }
+
+    #[test]
+    fn eg77w_a_kernel_command_line_that_cannot_be_read_may_name_anything() {
+        let made = changed(|root| write(root, "etc/kernel/cmdline", &"x ".repeat(40_000)));
+        assert_eq!(made.0, BootVerdict::May, "{}", made.1);
+        // An alias among the vendor units whose link is not read.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        cachyos_mounted(root);
+        link(root, "usr/lib/systemd/system/other.target", "sync.target");
+        write(root, "etc/kernel/cmdline", "systemd.unit=other.target\n");
+        let why = read_refusing(root).at_boot.reasons.join("\n");
+        assert!(
+            why.contains("etc/kernel/cmdline starts other.target"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn eg77w_a_lingering_root_s_user_manager_may_run_btrbk() {
+        let made = changed(|root| write(root, "var/lib/systemd/linger/root", ""));
+        assert_eq!(made.0, BootVerdict::May);
+        assert!(made.1.contains("var/lib/systemd/linger/root"), "{}", made.1);
+        let made = changed(|root| link(root, "var/lib/systemd/linger", "/elsewhere"));
+        assert_eq!(made.0, BootVerdict::May);
+        // An ordinary user's cannot run btrbk on the received snapshots.
+        let made = changed(|root| write(root, "var/lib/systemd/linger/user", ""));
+        assert_eq!(made, (BootVerdict::No, String::new()));
+    }
+
+    // ---- bd DAS-Backup-Manager-eg4j.34: shapes that read a false no ----
+
+    /// What [`evil_root`] reads of a unit's command and of a script's line.
+    fn eg34(root: &Path, exec: Option<&str>, line: Option<&str>) -> (BootVerdict, Vec<String>) {
+        nightly_runs(
+            root,
+            &exec.map_or(JOB.to_string(), |e| format!("ExecStart={e}")),
+        );
+        let body = line.map_or(String::new(), |l| format!("{l}\n"));
+        script(root, "usr/local/bin/job", &body);
+        verdict_of(root)
+    }
+
+    #[test]
+    fn eg4j34_wrapper_options_run_together_or_shortened_are_read_as_getopt_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        for shape in [
+            "su -lc CMD root",
+            "su -lcCMD root",
+            "su --comm=CMD root",
+            "su --comm CMD root",
+            "su --session-command CMD root",
+            "su - root -c CMD",
+            "runuser -lc CMD root",
+            "runuser -lu root CMD",
+            "flock --comm CMD",
+            "flock /l --comm CMD",
+            "flock -nE 5 /l CMD",
+            "flock -nE5 /l CMD",
+            "flock --conf 5 /l CMD",
+            "flock --wait 5 /l CMD",
+            "timeout -vk 5 10 CMD",
+            "timeout --kill 5 10 CMD",
+            "timeout --kill-after=5 10 CMD",
+            "nice -10 CMD",
+            "ionice -tc 3 CMD",
+            "sudo -nu root CMD",
+            "sudo A=b CMD",
+            "xargs -0n 1 CMD",
+            // A flag's own value, joined to it, holds letters of others.
+            "xargs -in CMD",
+            "nsenter -t 1 -mnt CMD",
+            "nsenter -t 1 --net CMD",
+            "nsenter -t 1 --net-socket 3 CMD",
+            "unshare -Ur CMD",
+            "unshare -R /x --map-user 0 CMD",
+            "setpriv --reuid 0 --clear-groups CMD",
+            "sudo -R /x CMD",
+            "systemd-run --root-directory /x CMD",
+        ] {
+            for (program, want) in [("evil", BootVerdict::Will), ("true", BootVerdict::No)] {
+                let line = shape.replace("CMD", program);
+                let (verdict, why) = eg34(root, None, Some(&line));
+                assert_eq!(verdict, want, "{line}: {why:?}");
+                let (verdict, why) = eg34(root, Some(&line), None);
+                assert_eq!(verdict, want, "ExecStart={line}: {why:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn eg4j34_a_path_with_an_equals_sign_is_sudo_s_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        assert_eq!(
+            eg34(root, None, Some("sudo /opt/a=b/job")).0,
+            BootVerdict::No
+        );
+        script(root, "opt/a=b/job", "btrbk run\n");
+        assert_eq!(
+            eg34(root, None, Some("sudo /opt/a=b/job")).0,
+            BootVerdict::Will
+        );
+    }
+
+    #[test]
+    fn eg4j34_env_takes_any_word_with_an_equals_sign_as_an_assignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        for (program, want) in [("evil", BootVerdict::Will), ("true", BootVerdict::No)] {
+            for shape in [
+                "env a.b=c CMD",
+                "env -i a-b=c X=1 CMD",
+                "env -S \"a.b=c CMD\"",
+            ] {
+                let line = shape.replace("CMD", program);
+                let (verdict, why) = eg34(root, Some(&line), None);
+                assert_eq!(verdict, want, "{line}: {why:?}");
+            }
+            program_file(
+                root,
+                "usr/local/bin/job",
+                &format!("#!/usr/bin/env -S a.b=c {program}\n"),
+            );
+            nightly_runs(root, JOB);
+            assert_eq!(verdict_of(root).0, want, "#! with {program}");
+        }
+    }
+
+    #[test]
+    fn eg4j34_the_shell_prefix_beside_others_in_any_order_runs_the_line_in_a_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        for shape in [
+            "-|CMD",
+            "|-CMD",
+            "@|CMD",
+            "-+|CMD",
+            "-|/usr/bin/true && CMD",
+            "-|A=1 CMD",
+            "-|/usr/local/bin/\\x43MD",
+            "/usr/bin/true ; -|CMD",
+            "/usr/bin/true ; |-A=1 CMD",
+            "/usr/bin/true ; |/usr/bin/true && CMD",
+        ] {
+            for (program, want) in [("evil", BootVerdict::Will), ("true", BootVerdict::No)] {
+                let line = match program {
+                    "evil" => shape.replace("\\x43MD", "\\x65vil"),
+                    _ => shape.replace("local/bin/\\x43MD", "bin/\\x74rue"),
+                }
+                .replace("CMD", program);
+                let (verdict, why) = eg34(root, Some(&line), None);
+                assert_eq!(verdict, want, "ExecStart={line}: {why:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn eg4j34_a_program_whose_name_holds_a_character_sh_expands_may_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        // Nothing by the name: a variable or a glob, not seen.
+        for line in [
+            "'a$b'",
+            "/usr/local/bin/$JOB",
+            "\"$1\"",
+            "/opt/x/*",
+            "[ -e /x ]",
+        ] {
+            assert_eq!(eg34(root, None, Some(line)).0, BootVerdict::No, "{line}");
+        }
+        for name in ["a$b", "a*b", "a?b", "a[b", "~ab", "a`b"] {
+            snap(root, "usr/local/bin", name);
+            for line in [
+                format!("'{name}'"),
+                format!("'/usr/local/bin/{name}'"),
+                format!("nice '{name}'"),
+                format!("sh '/usr/local/bin/{name}'"),
+            ] {
+                let (verdict, why) = eg34(root, None, Some(&line));
+                assert_eq!(verdict, BootVerdict::May, "{line}: {why:?}");
+            }
+            fs::remove_file(root.join("usr/local/bin").join(name)).unwrap();
         }
     }
 }

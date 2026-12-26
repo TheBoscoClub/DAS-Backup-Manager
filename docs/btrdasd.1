@@ -2326,7 +2326,26 @@ else the one of its own name; for
 its template). Then it does the same from every name in every such directory
 of the unit trees \(em what
 .B systemctl enable
-and packages enable \(em for what the boot did not reach. The trees are
+and packages enable \(em for what the boot did not reach. Beside the trees, a
+unit that
+.I etc/kernel/cmdline
+names with
+.B systemd.wants=
+or
+.B systemd.unit=
+starts at every boot too (a
+.BR systemd.run= ,
+a
+.B systemd.setenv=
+or an
+.B init=
+that is not systemd there is unknown); a generator in
+.I etc/systemd/system\-generators
+or
+.I usr/local/lib/systemd/system\-generators
+that is not masked may create any unit, and a lingering root's user manager
+.RI ( var/lib/systemd/linger/root )
+may run anything: each is unknown. The trees are
 systemd's persistent unit path, highest first:
 .IR etc/systemd/system.control ,
 .IR etc/systemd/system ,
@@ -2434,7 +2453,12 @@ runs as an unquoted one does, and is read so (systemd's own quotes are not
 sh's: a
 .B "sh \-c \(dq...\(dq"
 line systemd passes on whole is read as that shell's line); braces expand
-into each word they make (more than 16 is unknown); after a
+into each word they make (more than 16 is unknown); a command more than eight
+others deep on one line (wrappers, command lines passed on by
+.B "sh \-c"
+or
+.BR "env \-S" )
+is unknown; after a
 .B function
 .I NAME
 header its body's commands are commands. A builtin is no program. A name the
@@ -2629,10 +2653,15 @@ decodes C escapes there, so it may name any path) or
 \fB..\fR is in a line, or when any tmpfiles.d file, or a directory of them,
 cannot be read. Nothing is declared at all when a line could reach
 .I /run
-through a link: any
+through a link: any line there at or under the path of an
 .B L
-line under it, and any line of any type elsewhere that has a parent which is a
-link the image makes
+line (a link) or a
+.B C
+line (a tree that may hold one), by a glob too \(em systemd's own links there
+have none, and its
+.B "L /var/run ... ../run"
+is that link as it is \(em and any line of any type elsewhere that has a
+parent which is a link the image makes
 .RB ( L ,
 a glob counts) or a link on the image's disk (each name a glob may stand for
 is looked at), or is under
@@ -2870,7 +2899,12 @@ loop over a glob), in an option's value
 or by a variable after a literal prefix
 .RB ( /root/bin/$JOB ,
 .BR \(dq$HOME/bin/x\(dq ),
-even where that prefix is under a mount point.
+even where that prefix is under a mount point. A file that has such a word for
+its very name (a
+.BR $ ,
+a glob character or a
+.B ~
+in it) makes the word unknown, but not where that file is under a mount point.
 .IP \- 2
 A bare name given to a program that looks it up itself:
 .BR "chronic snap\-run" ,
@@ -2878,7 +2912,14 @@ A bare name given to a program that looks it up itself:
 .BR "eval snap\-run" ,
 .BR "screen \-dmS b snap\-run" .
 .IP \- 2
-The command of a wrapper this does not know; a binary, or a file run by a
+The command of a wrapper this does not know; a bare name after an option of a
+known wrapper that takes the next word as its value and that this does not
+know (one a newer release adds);
+a bare name after systemd's
+.B |
+prefix inside quotes
+.RB ( "ExecStart=\(dq|snap\-run\(dq" );
+a binary, or a file run by a
 program this does not know as one; btrbk under another name as a renamed
 binary (a link to it is followed where links are read).
 .IP \- 2
@@ -2970,17 +3011,14 @@ A function named like one of the programs known not to run their operands
 .B install
 and the others) that a script gets from a file it sources.
 .IP \- 2
-Units that generators create at boot (from
-.IR etc/systemd/system\-generators ,
+Units that a generator in
 .I usr/lib/systemd/system\-generators
-or a
-.B systemd.wants=
-on the kernel command line, where a
-.B systemd.unit=
-also boots another target than
-.BR default.target );
-units udev, D\-Bus or a mount starts; user units, and a user manager \(em a
-lingering root user's included \(em that starts them; and
+creates at boot; what the kernel command line starts when it comes from
+anywhere but
+.I etc/kernel/cmdline
+(a loader entry on the drive's ESP, which this never reads for it, or a boot
+manager's own config); units udev, D\-Bus or a mount starts; user units, and
+a user manager that starts them, but a lingering root user's; and
 .IR /etc/rc.local .
 .PP
 .B "Enabled timers"
