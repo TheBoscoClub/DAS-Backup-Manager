@@ -7001,6 +7001,16 @@ check "provision, no agent at the first boot: exit 7" "$RC" "7"
 has "provision, no agent at the first boot: named" "$OUT" "stopped at first-boot"
 lacks "provision, no agent at the first boot: nothing deleted" "$(file "$S/stages.log")" "delete-replaced"
 
+# The live system was started and its agent never answered: the summary must
+# not say it was not booted (bd DAS-Backup-Manager-eg4j.40).
+provision_fixture
+: >"$S/agent-down-phase2"
+printf 'shut off\n' >"$S/states.after_shutdown" # no agent: off by ACPI
+run_driver_env "${PROV[@]}"
+check "provision, no agent in the live system: exit 7" "$RC" "7"
+has "provision, no agent in the live system: stopped at boot" "$OUT" "stopped at boot"
+has "provision, no agent in the live system: it was started, said" "$OUT" "Live system   started; its guest agent never answered"
+
 provision_fixture
 printf 'sddm\n' >"$S/guest.pgrep"
 run_driver_env "${PROV[@]}"

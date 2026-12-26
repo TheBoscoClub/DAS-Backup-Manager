@@ -253,6 +253,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A provision whose live system was started no longer reports it as not booted** (`recovery-os-vm.sh` 2.9.1, bd `DAS-Backup-Manager-eg4j.40`): when its guest agent never answered, the summary's `Live system` row read `not booted`; it now reads `started; its guest agent never answered`
+
 - **`forget` and `purge` name a row by the copy that is kept longest** (bd `DAS-Backup-Manager-eg4j.39`): a row whose recorded copy was deleted took the first surviving one in target order, so with a short-retention drive first it was dropped when that copy expired while another target still held one; it now follows `reconcile`'s rule. Which copies are deleted is unchanged
 
 - **A recovery drive updated twice in a short time no longer reads STALE** (`recovery-os-vm.sh` 2.8.2, bd `DAS-Backup-Manager-eg4j.41`): with nothing to upgrade pacman logs a start and no finish, as it does for an attempt that failed; the unattended session, which has pacman's exit status, now adds a line to that OS's `pacman.log`, and the reading takes only that line as an applied upgrade

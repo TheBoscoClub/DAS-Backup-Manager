@@ -1,6 +1,6 @@
 #!/bin/bash
 # recovery-os-vm.sh - update a recovery drive's own OS by booting it in a VM
-# Version: 2.9.0
+# Version: 2.9.1
 # Date: 2026-12-26
 #
 # Each role = "mirror" target (a 2 TB recovery drive) carries a fully
@@ -7474,6 +7474,9 @@ provision_install() {
     local -n steps=$1
     local entry name limit fn
     UNATTENDED_DEADLINE=0
+    # Reached only once the live system was started: the summary's row, until
+    # its agent answers, says that and never "not booted" (bd eg4j.40).
+    PROVISION_LIVE_GUARD="started; its guest agent never answered"
     progress boot start "waiting for the live system's guest agent"
     if ! wait_guest_ready "$AGENT_SECS"; then
         provision_halt boot
