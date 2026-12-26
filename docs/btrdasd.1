@@ -324,6 +324,9 @@ A copy left on the source is listed as
 and never deleted. A snapshot leaves the index only when no copy was skipped
 or failed; otherwise the records of the remaining copies stay and the command
 exits 3, so running it again finishes the job.
+Such a snapshot's row is then named by one of the copies left: a copy at its
+place on a configured target (of several, the one whose target has the longest
+retention window), else the source copy.
 .PP
 A configured target that could not be looked at, and where the index records no
 copy, is named under

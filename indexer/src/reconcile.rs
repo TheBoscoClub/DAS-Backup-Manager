@@ -364,10 +364,8 @@ fn judge_source_row(
             }
         }
     }
-    // The new name: a copy on the target that keeps it longest, so the row is
-    // not dropped while another target still holds one (bd
-    // DAS-Backup-Manager-eg4j.37). A tie goes to the first looked at.
-    let mut new_name: Option<(Option<u32>, String)> = None;
+    // The copies the row could be named by ([`kept_longest`]).
+    let mut names: Vec<(Option<u32>, String)> = Vec::new();
     for (dir, window) in places {
         match look(&dir, &dirname) {
             CopyResult::AlreadyGone => {}
@@ -376,9 +374,7 @@ fn judge_source_row(
                 // Only a copy in the row's own directory is what a walk knows
                 // it by, and a path names one row only.
                 if dir.ends_with(&snap.source) && !database.snapshot_exists(&path)? {
-                    if new_name.as_ref().is_none_or(|(best, _)| window > *best) {
-                        new_name = Some((window, path));
-                    }
+                    names.push((window, path));
                     continue;
                 }
                 unknown.get_or_insert(format!("there is a copy at {path}"));
@@ -388,10 +384,22 @@ fn judge_source_row(
             }
         }
     }
-    Ok(match new_name {
-        Some((_, path)) => SourceRow::CopyAt(path),
+    Ok(match kept_longest(names) {
+        Some(path) => SourceRow::CopyAt(path),
         None => unknown.map_or(SourceRow::Gone, SourceRow::Unknown),
     })
+}
+
+/// Of several copies of one snapshot, each with its target's longest
+/// retention window ([`longest_window_days`]), the one kept longest: the one
+/// an index row is named by, so that the row does not go while another target
+/// still holds a copy (bd DAS-Backup-Manager-eg4j.37, eg4j.39). A target with
+/// no retention tier ranks last; a tie goes to the first.
+pub(crate) fn kept_longest<T>(copies: impl IntoIterator<Item = (Option<u32>, T)>) -> Option<T> {
+    copies
+        .into_iter()
+        .reduce(|best, next| if next.0 > best.0 { next } else { best })
+        .map(|(_, copy)| copy)
 }
 
 /// Why a [`look`] that found neither a snapshot nor its absence settles nothing.

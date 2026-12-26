@@ -46,8 +46,9 @@ use crate::btrbk_conf::{normalise_dir, resolve_snapshot_names, source_subdir, so
 use crate::config::{Config, Source};
 use crate::db::{Database, Snapshot};
 use crate::doctor::glob_match;
+use crate::expire::longest_window_days;
 use crate::fsutil::CommandRunner;
-use crate::reconcile::{VerifiedRoots, root_for};
+use crate::reconcile::{VerifiedRoots, kept_longest, root_for};
 
 /// Why a plan refused to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -635,7 +636,8 @@ fn source_copies(
 
 /// Prune the snapshots with no copy left behind; for the others drop only the
 /// records of the copies that went, and name the row by the copy that keeps it
-/// findable longest: one at its place on a configured target, else the source
+/// findable longest: one at its place on a configured target (of several, the
+/// one [`kept_longest`] takes, as reconcile does), else the source
 /// copy (reconcile drops that row only once no copy is left anywhere,
 /// [`crate::reconcile::plan`]), else whatever is left. A
 /// path under a retired mount comes last: `reconcile --forget-root` drops the
@@ -655,21 +657,21 @@ fn update_index(job: &DeletionJob<'_>, plan: &ForgetPlan, copies: &[SnapshotCopy
             .filter(|x| !x.on_source && x.result.off_disk())
             .map(|x| text(x))
             .collect();
-        let in_place = |path: &Path| {
+        let target_of = |path: &Path| {
             job.config
                 .targets
                 .iter()
-                .any(|t| path == Path::new(&t.mount).join(&c.source).join(c.dirname()))
+                .find(|t| path == Path::new(&t.mount).join(&c.source).join(c.dirname()))
         };
-        let survivor = own
-            .iter()
-            .filter(|x| x.result.left_behind())
-            .min_by_key(|x| match (x.on_source, in_place(&x.path)) {
-                (false, true) => 0,
-                (true, _) => 1,
-                (false, false) => 2,
-            })
-            .map(|x| text(x));
+        let left = || own.iter().filter(|x| x.result.left_behind());
+        let survivor = kept_longest(
+            left()
+                .filter(|x| !x.on_source)
+                .filter_map(|x| Some((longest_window_days(&target_of(&x.path)?.retention), x))),
+        )
+        .or_else(|| left().find(|x| x.on_source))
+        .or_else(|| left().next())
+        .map(|x| text(x));
         if let Err(e) = job
             .database
             .drop_snapshot_copies(c.id, &gone, survivor.as_deref())
@@ -1275,6 +1277,25 @@ volume /.btrfs-hdd
         fn indexed(&self) -> bool {
             self.db.snapshot_path_by_id(self.ids[1]).unwrap().is_some()
         }
+    }
+
+    /// The row takes the surviving copy its target keeps longest, not the
+    /// first in target order, as reconcile does (bd DAS-Backup-Manager-eg4j.39).
+    /// Which copies go is the same either way.
+    #[test]
+    fn the_row_takes_the_surviving_copy_that_is_kept_longest() {
+        let mut rig = Rig::new();
+        rig.config.targets[2].retention.monthly = 12;
+        rig.run(&["a"], &Deleter::default(), false, false);
+        assert!(!rig.path("a/nvme").join(NEW).exists());
+        for kept in ["b", "c"] {
+            assert!(rig.path(kept).join("nvme").join(NEW).exists(), "{kept}");
+        }
+        assert!(rig.path("src/.btrbk-snapshots").join(NEW).exists());
+        assert_eq!(
+            rig.db.snapshot_path_by_id(rig.ids[1]).unwrap(),
+            Some(rig.path("c/nvme").join(NEW).display().to_string())
+        );
     }
 
     #[test]
