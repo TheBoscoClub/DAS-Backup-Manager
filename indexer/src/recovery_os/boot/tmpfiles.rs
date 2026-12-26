@@ -835,6 +835,41 @@ mod tests {
         assert!(parent_is_link(root, "/d/*"));
     }
 
+    /// The most names a copied tree may hold is counted over the whole tree,
+    /// and exactly that many are still read.
+    #[test]
+    fn a_copied_tree_is_read_up_to_the_most_names_counted_over_all_its_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mounts = Mounts {
+            points: Vec::new(),
+            fstab: None,
+            declared: None,
+            siblings: Vec::new(),
+        };
+        let plain = |source: &str| {
+            let line = Outside {
+                kind: 'C',
+                path: "/etc/d".to_string(),
+                argument: Some(source.to_string()),
+            };
+            copies_no_link(root, &line, &mounts)
+        };
+        let fill = |rel: &str, names: usize| {
+            std::fs::create_dir_all(root.join(rel)).unwrap();
+            for n in 0..names {
+                std::fs::write(root.join(format!("{rel}/{n}")), "").unwrap();
+            }
+        };
+        fill("flat", MAX_NAMES);
+        assert!(plain("/flat"));
+        fill("flat", MAX_NAMES + 1);
+        assert!(!plain("/flat"));
+        // One name for `sub`, then more than what is left.
+        fill("deep/sub", MAX_NAMES);
+        assert!(!plain("/deep"));
+    }
+
     /// No path that long is anything (bd DAS-Backup-Manager-eg4j.36).
     #[test]
     fn a_path_longer_than_the_kernel_takes_declares_nothing() {
