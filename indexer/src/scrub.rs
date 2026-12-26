@@ -1911,6 +1911,9 @@ pub struct ScrubFsResult {
     /// Set when a pause request ended the pass while this filesystem's scrub
     /// was stopped for it: filed `paused`, not counted as a failure.
     pub paused: Option<PausedBy>,
+    /// Processes stopped to mount this filesystem, one `SIGTERM to pid N
+    /// (…)` each (bd DAS-Backup-Manager-su1b.32): named in the report.
+    pub stopped: Vec<String>,
     /// Set when an interrupted filesystem's status record was read and
     /// belongs to this run, so `counters` and `bytes_scrubbed` are its
     /// figures as of the interruption (bd DAS-Backup-Manager-su1b.22).
@@ -1958,6 +1961,7 @@ impl ScrubFsResult {
             yields: Vec::new(),
             pending_yield: None,
             paused: None,
+            stopped: Vec::new(),
             interruption_record_read: false,
         }
     }
@@ -2551,6 +2555,61 @@ fn describe_failure(result: &ScrubFsResult) -> String {
     }
 }
 
+/// Run `mount` with a progress that keeps, on `result`, every process a
+/// clearing inside it stopped.
+fn mounting_recorded<T>(
+    result: &mut ScrubFsResult,
+    progress: &dyn ProgressCallback,
+    mount: impl FnOnce(&dyn ProgressCallback) -> T,
+) -> T {
+    let recorder = StopRecorder {
+        inner: progress,
+        stopped: std::sync::Mutex::new(Vec::new()),
+    };
+    let out = mount(&recorder);
+    result.stopped.extend(
+        recorder
+            .stopped
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    out
+}
+
+/// A job's progress that also keeps what was stopped, all else passed on.
+struct StopRecorder<'a> {
+    inner: &'a dyn ProgressCallback,
+    stopped: std::sync::Mutex<Vec<String>>,
+}
+
+impl ProgressCallback for StopRecorder<'_> {
+    fn on_stage(&self, stage: &str, total_steps: u64) {
+        self.inner.on_stage(stage, total_steps);
+    }
+    fn on_progress(&self, current: u64, total: u64, message: &str) {
+        self.inner.on_progress(current, total, message);
+    }
+    fn on_throughput(&self, bytes_per_sec: u64) {
+        self.inner.on_throughput(bytes_per_sec);
+    }
+    fn on_log(&self, level: LogLevel, message: &str) {
+        self.inner.on_log(level, message);
+    }
+    fn on_stopped(&self, sent: &[String]) {
+        self.stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(sent);
+        self.inner.on_stopped(sent);
+    }
+    fn on_complete(&self, success: bool, summary: &str) {
+        self.inner.on_complete(success, summary);
+    }
+    fn cancel_token(&self) -> Option<&crate::progress::CancelToken> {
+        self.inner.cancel_token()
+    }
+}
+
 /// Mount, scrub, parse, unmount — one filesystem, under the maintenance lock
 /// `held` proves.
 fn scrub_one_target(
@@ -2588,15 +2647,18 @@ fn scrub_one_target(
     // end-of-pass check (a degraded one shows its absent member missing all
     // its life, its period recorded at the mount; bd su1b.14, review note 1).
     let mut guard_normal = false;
-    match ensure_mounted(
-        &mount_point,
-        &fsuuid,
-        &config.das.mount_opts,
-        guarded,
-        &mut guard_normal,
-        progress,
-        held,
-    ) {
+    let mounted = mounting_recorded(&mut result, progress, |progress| {
+        ensure_mounted(
+            &mount_point,
+            &fsuuid,
+            &config.das.mount_opts,
+            guarded,
+            &mut guard_normal,
+            progress,
+            held,
+        )
+    });
+    match mounted {
         Ok(mounted_by_engine) => result.mounted_by_engine = mounted_by_engine,
         Err(e) => {
             result.errors.push(e);
@@ -4170,6 +4232,7 @@ struct Segments {
     launched: bool,
     yields: Vec<ScrubYield>,
     errors: Vec<String>,
+    stopped: Vec<String>,
 }
 
 impl Segments {
@@ -4200,6 +4263,7 @@ impl Segments {
         }
         self.launched |= segment.scrub_launched;
         self.errors.extend(segment.errors.iter().cloned());
+        self.stopped.extend(segment.stopped.iter().cloned());
     }
 
     fn paused_secs(&self) -> u64 {
@@ -4239,6 +4303,9 @@ impl Segments {
         let mut errors = self.errors;
         errors.append(&mut last.errors);
         last.errors = errors;
+        let mut stopped = self.stopped;
+        stopped.append(&mut last.stopped);
+        last.stopped = stopped;
         let mut yields = self.yields;
         yields.append(&mut last.yields);
         last.yields = yields;
@@ -4907,6 +4974,9 @@ fn attention_block(pass: &ScrubPass) -> String {
     let mut problems: Vec<(&str, String)> =
         pass.errors.iter().map(|e| ("FAILED", e.clone())).collect();
     for result in &pass.results {
+        if let Some(note) = stop_note(result) {
+            problems.push(("WARN", format!("{}: {}", note.label, note.detail)));
+        }
         if let Some(p) = &result.paused {
             problems.push((
                 "PAUSED",
@@ -4936,6 +5006,16 @@ fn attention_block(pass: &ScrubPass) -> String {
     r
 }
 
+/// What was stopped to mount one filesystem, as the backup report's note
+/// (bd DAS-Backup-Manager-su1b.32); `None` when nothing was.
+fn stop_note(result: &ScrubFsResult) -> Option<crate::mount::ClearNote> {
+    (!result.stopped.is_empty()).then(|| crate::mount::ClearNote {
+        label: result.target_label.clone(),
+        outcome: crate::mount::ClearOutcome::Stopped,
+        detail: format!("{}: {}", crate::mount::STOPPED, result.stopped.join(", ")),
+    })
+}
+
 /// `RESULT`: one row per filesystem, status first, one clause for why; empty
 /// when the pass had none (a skipped pass).
 fn result_block(pass: &ScrubPass, thin: &str) -> String {
@@ -4954,10 +5034,12 @@ fn result_block(pass: &ScrubPass, thin: &str) -> String {
     for result in &pass.results {
         let class = if result.paused.is_some() || result.unproven() {
             "WARN"
-        } else if result.ok() {
+        } else if !result.ok() {
+            "FAIL"
+        } else if result.stopped.is_empty() {
             "OK"
         } else {
-            "FAIL"
+            "WARN"
         };
         r.push_str(&format!(
             "  {class:<6}{:<w$} {} (outcome {}, errors {})\n",
@@ -5007,7 +5089,12 @@ pub fn format_scrub_report(pass: &ScrubPass, config: &Config) -> String {
         "SKIPPED (another scrub was running)"
     } else if pass.status == PassStatus::Paused && pass.success() {
         "PAUSED (resumes on `btrdasd scrub resume`)"
-    } else if pass.success() && pass.results.iter().any(ScrubFsResult::unproven) {
+    } else if pass.success()
+        && pass
+            .results
+            .iter()
+            .any(|r| r.unproven() || !r.stopped.is_empty())
+    {
         "COMPLETED WITH WARNINGS"
     } else if pass.success() {
         "ALL SCRUBS COMPLETED CLEANLY"
@@ -5077,6 +5164,20 @@ pub fn format_scrub_report(pass: &ScrubPass, config: &Config) -> String {
              its findings were in that report\n",
             "DONE"
         ));
+    }
+
+    let stops: Vec<String> = pass
+        .results
+        .iter()
+        .filter_map(stop_note)
+        .map(|note| note.row())
+        .collect();
+    if !stops.is_empty() {
+        r.push_str(&format!("\nPROCESSES STOPPED\n{thin}\n"));
+        for row in &stops {
+            r.push_str(row);
+            r.push('\n');
+        }
     }
 
     let yields: Vec<String> = pass
@@ -9693,5 +9794,112 @@ mod nothing_scrubbed_tests {
             labels_already_scrubbed_in(&state, &config, 902_000, records.path(), &NullProgress)
                 .is_empty()
         );
+    }
+}
+
+/// What the leftover stop policy stopped reaches the scrub report (bd
+/// DAS-Backup-Manager-su1b.32), as it reaches the backup's.
+#[cfg(test)]
+mod stopped_process_tests {
+    use super::*;
+    use crate::progress::TestProgress;
+
+    const SENT: &str = "SIGTERM to pid 300 (dolphin; user user, unit session-2.scope)";
+
+    fn scrubbed(label: &str) -> ScrubFsResult {
+        let mut r = ScrubFsResult::new(label);
+        r.fsuuid = format!("u-{label}");
+        r.outcome = Some(ScrubOutcome::Finished);
+        r.bytes_scrubbed = 4096;
+        r
+    }
+
+    fn pass_of(results: Vec<ScrubFsResult>) -> ScrubPass {
+        ScrubPass {
+            status: PassStatus::Completed,
+            started_epoch: 1_000_000,
+            finished_epoch: 1_000_100,
+            results,
+            errors: Vec::new(),
+            already_scrubbed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn what_a_clearing_stops_during_the_mount_is_kept_on_the_result() {
+        let progress = TestProgress::new();
+        let mut result = ScrubFsResult::new("primary");
+        let out = mounting_recorded(&mut result, &progress, |p| {
+            p.on_log(LogLevel::Warning, "said");
+            p.on_stopped(&[SENT.to_string()]);
+            p.on_stopped(&["SIGKILL to pid 301 (tail; user user, unit none)".to_string()]);
+            7
+        });
+        assert_eq!(out, 7);
+        assert_eq!(result.stopped.len(), 2, "{:?}", result.stopped);
+        assert_eq!(result.stopped[0], SENT);
+        assert!(
+            progress
+                .logs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, m)| m == "said")
+        );
+    }
+
+    /// A pause for a backup cuts a filesystem into segments: what either of
+    /// them stopped stays.
+    #[test]
+    fn a_yield_keeps_what_every_segment_stopped() {
+        let mut first = ScrubFsResult::new("primary");
+        first.stopped = vec!["one".into()];
+        let mut last = scrubbed("primary");
+        last.stopped = vec!["two".into()];
+        let mut segments = Segments::default();
+        segments.add(&first);
+        assert_eq!(segments.finish(last).stopped, ["one", "two"]);
+    }
+
+    #[test]
+    fn the_report_names_every_stopped_process_in_the_backup_report_s_row() {
+        let mut clean = scrubbed("primary");
+        clean.stopped = vec![SENT.into()];
+        let mut failed = ScrubFsResult::new("recovery-a");
+        failed.stopped = vec!["SIGKILL to pid 9 (tail; user user, unit none)".into()];
+        failed.errors.push("will not unmount".into());
+        let mut config = Config::default();
+        config.email.enabled = true;
+        config.email.from = "das@example.org".into();
+        config.email.to = "user@example.org".into();
+
+        let mailer = crate::report::RecordingMailer::accepting();
+        let pass = pass_of(vec![clean.clone()]);
+        email_scrub_report(&pass, &config, &TestProgress::new(), &mailer);
+        let sent = format!("{:?}", mailer.sent());
+        assert!(sent.contains("SUCCESS WITH WARNINGS"), "{sent}");
+
+        let report = format_scrub_report(&pass, &config);
+        let row = format!(
+            "  Target primary        WARN  (before the mount: stopped what held it: {SENT})"
+        );
+        assert!(report.lines().any(|l| l == row), "{report}");
+        assert!(
+            report.contains("Status: COMPLETED WITH WARNINGS"),
+            "{report}"
+        );
+        assert!(
+            report.contains("WARN    primary: stopped what held it: "),
+            "{report}"
+        );
+        assert!(report.contains("WARN  primary OK"), "{report}");
+
+        let both = pass_of(vec![clean, failed]);
+        let report = format_scrub_report(&both, &config);
+        assert!(report.contains("Status: FAILURES DETECTED"), "{report}");
+        assert!(report.contains("pid 9 (tail;"), "{report}");
+        assert!(report.contains("pid 300 (dolphin;"), "{report}");
+        // The journal of `btrdasd scrub run` names them too.
+        assert!(format_scrub_run(&both, "completed").contains("pid 300 (dolphin;"));
     }
 }

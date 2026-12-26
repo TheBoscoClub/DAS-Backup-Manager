@@ -3654,6 +3654,18 @@ with whom it yielded to and when, and
 judges it by the age of the last success while its process lives in this
 boot; one whose process is gone reads as interrupted.
 .PP
+A process the stop policy (see
+.BR "backup clear\-target" )
+stops so that a filesystem can be mounted is named in the pass report and in
+what
+.B "scrub run"
+prints: its pid, command, user, unit and signal, in a
+.B WARN
+line and under
+.BR "PROCESSES STOPPED" ,
+in the backup report's row form. A report with one never reads
+.BR "ALL SCRUBS COMPLETED CLEANLY" .
+.PP
 .B btrdasd scrub run
 .RB [ \-\-config
 .IR PATH ]
