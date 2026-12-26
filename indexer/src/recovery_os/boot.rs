@@ -14282,4 +14282,216 @@ mod tests {
         assert_eq!(b.verdict, BootVerdict::Will, "{:?}", b.reasons);
         assert_eq!(read_refusing(root).at_boot.verdict, BootVerdict::May);
     }
+
+    // ---- bd DAS-Backup-Manager-2kb1.19: conditions no test told apart ------
+
+    #[test]
+    fn a_tmpfiles_script_of_64_kib_is_read_and_a_byte_more_is_not() {
+        let text = |len: u64| {
+            let mut text = "#!/bin/sh\n".to_string();
+            text.push_str(&"x".repeat(len as usize - text.len()));
+            text
+        };
+        assert!(matches!(
+            program_from_text(text(MAX_READ_BYTES), Role::Program),
+            Program::Script(_)
+        ));
+        assert!(matches!(
+            program_from_text(text(MAX_READ_BYTES + 1), Role::Program),
+            Program::Unknown(_)
+        ));
+    }
+
+    /// Each as `systemd-escape --path --suffix=mount` writes it.
+    #[test]
+    fn a_mount_point_s_unit_is_named_as_systemd_escapes_it() {
+        for (point, want) in [
+            ("home", "home.mount"),
+            ("srv/data1", "srv-data1.mount"),
+            (".snap", "\\x2esnap.mount"),
+            ("a.b", "a.b.mount"),
+            ("srv/.b", "srv-.b.mount"),
+            ("a:b_c", "a:b_c.mount"),
+            ("a-b", "a\\x2db.mount"),
+            ("a b", "a\\x20b.mount"),
+        ] {
+            assert_eq!(mount_unit_name(point).as_deref(), Some(want), "{point}");
+        }
+        assert_eq!(mount_unit_name(""), None);
+    }
+
+    #[test]
+    fn a_commented_fstab_line_writes_no_mount_point() {
+        assert_eq!(
+            fstab_written_points(
+                "#UUID=x /old//x btrfs\n# a /b c\nUUID=y /home btrfs\ny none swap\n"
+            ),
+            [("home".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn a_mount_point_whose_way_cannot_be_looked_at_or_is_doubly_mounted_is_irregular() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("@");
+        let home = dir.path().join("@home");
+        write(&root, "etc/file", "x");
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let alone = |rel: &str| irregular_mount_point(&root, rel, true, &[], &[], &[]);
+        // Not there is regular; what lstat refuses for another reason (a
+        // file where a directory would be) is not known to be no link.
+        assert!(!alone("srv/none/x"));
+        assert!(alone("etc/file/x"));
+        // `/home/u`, by what is mounted on `/home`.
+        let point = |by: &str| ("home".to_string(), by.to_string());
+        let memory = ["home".to_string()];
+        let sibling = |dir: &Path| Sibling {
+            point: "home".into(),
+            dir: dir.to_path_buf(),
+        };
+        let under_home = |points: &[(String, String)], memory: &[String], dir: &Path| {
+            irregular_mount_point(&root, "home/u", true, points, memory, &[sibling(dir)])
+        };
+        assert!(!under_home(&[point("a")], &[], &home));
+        // The root's own line is no mount on the way.
+        let own = (String::new(), "etc/fstab".to_string());
+        assert!(!under_home(&[own, point("a")], &[], &home));
+        assert!(under_home(&[point("a"), point("b")], &[], &home), "twice");
+        assert!(under_home(&[point("a")], &memory, &home), "memory too");
+        assert!(
+            under_home(&[point("a")], &[], &dir.path().join("@gone")),
+            "its subvolume is not there"
+        );
+    }
+
+    #[test]
+    fn a_directory_or_a_node_in_the_subvolume_is_nothing_to_run_unless_a_link_leads_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = drive(dir.path(), &fstab_of(&home_line("subvol=/@home")));
+        let home = dir.path().join("@home");
+        // A socket: a node, never opened.
+        let _socket = std::os::unix::net::UnixListener::bind(home.join("u/node")).unwrap();
+        symlink("u", home.join("dir-link")).unwrap();
+        symlink("u/node", home.join("node-link")).unwrap();
+        for (exec, want) in [
+            ("/usr/bin/true /home/u", BootVerdict::No),
+            ("/usr/bin/true /home/dir-link", BootVerdict::May),
+            // exec fails on a node; a shell reads one.
+            ("/home/u/node", BootVerdict::No),
+            ("/usr/bin/sh /home/u/node", BootVerdict::May),
+            ("/home/node-link", BootVerdict::May),
+        ] {
+            nightly_runs(&root, &format!("ExecStart={exec}"));
+            let (verdict, why) = on_drive(&root, Some(FS));
+            assert_eq!(verdict, want, "{exec}: {why:?}");
+        }
+        // The root's own link on that path, leading nowhere: boot sees it if
+        // the mount fails.
+        nightly_runs(&root, "ExecStart=/usr/bin/true /home/u/profile.conf");
+        assert_eq!(on_drive(&root, Some(FS)).0, BootVerdict::No);
+        symlink("/gone", root.join("home/u")).unwrap();
+        assert_eq!(on_drive(&root, Some(FS)).0, BootVerdict::May);
+    }
+
+    #[test]
+    fn btrbk_as_a_script_s_interpreter_through_a_link_is_run_by_that_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        binary(root, "usr/bin/btrbk");
+        link(root, "usr/local/bin/bk", "/usr/bin/btrbk");
+        program_file(root, "usr/local/bin/job", "#!/usr/local/bin/bk\n");
+        nightly_runs(root, JOB);
+        let b = at_boot(root);
+        assert_eq!(b.verdict, BootVerdict::Will, "{:?}", b.reasons);
+        assert_eq!(b.runners[0].script.as_deref(), Some("/usr/local/bin/job"));
+    }
+
+    /// The last interpreter a chain of them reaches, past the bound: nothing
+    /// only where it, and env before it, can be told to be binaries.
+    #[test]
+    fn an_interpreter_past_the_bound_through_env_is_nothing_only_as_a_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        nightly_runs(root, JOB);
+        for (name, next) in [("job", "i1"), ("i1", "i2"), ("i2", "i3"), ("i3", "i4")] {
+            program_file(
+                root,
+                &format!("usr/local/bin/{name}"),
+                &format!("#!/usr/local/bin/{next}\n"),
+            );
+        }
+        // A planted env, which runs btrbk.
+        snap(root, "opt", "env");
+        for (line, want) in [
+            ("#!/usr/bin/env python3", BootVerdict::No),
+            ("#!/usr/bin/env evil", BootVerdict::May),
+            // From a directory only that OS knows.
+            ("#!/usr/bin/env x/python3", BootVerdict::May),
+            ("#!/opt/env python3", BootVerdict::May),
+        ] {
+            program_file(root, "usr/local/bin/i4", &format!("{line}\n"));
+            let (verdict, why) = verdict_of(root);
+            assert_eq!(verdict, want, "{line}: {why:?}");
+        }
+    }
+
+    /// `#!` and nothing after it names no program to look up, even in a PATH
+    /// only that OS can resolve.
+    #[test]
+    fn a_hash_bang_line_that_names_nothing_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        program_file(root, "usr/local/bin/job", "#!\n");
+        nightly_runs(root, &format!("Environment=PATH=%h/bin\n{JOB}"));
+        let (verdict, why) = verdict_of(root);
+        assert_eq!(verdict, BootVerdict::No, "{why:?}");
+        program_file(root, "usr/local/bin/job", "#!/usr/bin/env x\n");
+        assert_eq!(verdict_of(root).0, BootVerdict::May);
+    }
+
+    #[test]
+    fn a_split_line_not_read_says_what_it_is_and_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        let says = "it gives env -S a\\_b, an env -S command line with an escape or a variable \
+                    env reads itself, not read here";
+        for (exec, job) in [
+            ("ExecStart=/usr/bin/env -S a\\_b", "#!/bin/sh\n"),
+            (JOB, "#!/usr/bin/env -S a\\_b\n"),
+        ] {
+            program_file(root, "usr/local/bin/job", job);
+            nightly_runs(root, exec);
+            let (verdict, why) = verdict_of(root);
+            assert_eq!(verdict, BootVerdict::May);
+            assert!(why.iter().any(|r| r.contains(says)), "{exec}: {why:?}");
+        }
+    }
+
+    /// A path that starts in a directory boot fills or mounts is not read as
+    /// the link to env it leads back to here.
+    #[test]
+    fn a_link_to_env_by_way_of_a_volatile_tree_or_a_mount_point_may_be_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        link(root, "usr/local/bin/e", "/usr/bin/env");
+        // There to go through, as on a drive.
+        for dir in ["run", "home"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for (word, want) in [
+            ("/usr/local/bin/e", BootVerdict::No),
+            ("/run/../usr/local/bin/e", BootVerdict::May),
+            ("/home/../usr/local/bin/e", BootVerdict::May),
+        ] {
+            nightly_runs(root, &format!("ExecStart={word} /usr/bin/true"));
+            let (verdict, why) = verdict_of(root);
+            assert_eq!(verdict, want, "{word}: {why:?}");
+        }
+    }
 }

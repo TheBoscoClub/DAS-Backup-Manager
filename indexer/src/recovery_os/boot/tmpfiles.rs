@@ -642,4 +642,48 @@ mod tests {
             assert_eq!(declared(kind), None, "{kind}");
         }
     }
+
+    #[test]
+    fn a_bracket_or_an_escaped_character_in_a_glob_matches_one_and_the_rest_must_too() {
+        assert!(!may_match("/run/[ab]c", "/run/ax"));
+        assert!(!may_match("/run/[ab]", "/run/"));
+        assert!(may_match("/run/\\*b", "/run/*b"));
+        assert!(!may_match("/run/\\*b", "/run/*c"));
+        assert!(!may_match("/run/\\*b", "/run/xb"));
+    }
+
+    #[test]
+    fn each_escape_of_an_argument_is_read_whole_and_what_follows_it_kept() {
+        assert_eq!(unescape("a\\tb\\rc").as_deref(), Some("a\tb\rc"));
+        assert_eq!(unescape("\\101b\\x42c").as_deref(), Some("AbBc"));
+    }
+
+    #[test]
+    fn a_blank_line_and_a_comment_say_nothing_whatever_is_in_them() {
+        // Read as lines, the comments would be errors: a `..` in a path.
+        let (lines, outside) = parse("\n  \n# /run/../x\n; /run/../x\n").unwrap();
+        assert!(lines.is_empty() && outside.is_empty());
+        assert!(parse("d /run/../x\n").is_err());
+    }
+
+    #[test]
+    fn run_itself_can_be_declared_and_nothing_beside_it() {
+        let (lines, _) = parse("d /run 0755\n").unwrap();
+        let declared = Declared { lines };
+        assert_eq!(declared.entry("run"), Some(Entry::Dir));
+        assert_eq!(declared.entry("runner"), None);
+    }
+
+    #[test]
+    fn a_glob_that_stands_for_more_names_than_the_most_looked_at_may_be_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("d")).unwrap();
+        for n in 0..MAX_NAMES {
+            std::fs::write(root.join(format!("d/{n}")), "").unwrap();
+        }
+        assert!(!parent_is_link(root, "/d/*"));
+        std::fs::write(root.join("d/more"), "").unwrap();
+        assert!(parent_is_link(root, "/d/*"));
+    }
 }
