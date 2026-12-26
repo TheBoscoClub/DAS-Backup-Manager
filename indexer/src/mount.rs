@@ -1923,6 +1923,25 @@ fn mounted_is_target(
     }
 }
 
+/// Whether `target` is mounted at its mount point and is that target:
+/// `Ok(false)` when nothing is mounted there, `Err` as [`mounted_is_target`].
+/// Reads only; for a job that describes a target and never mounts one.
+fn target_mounted(
+    runner: &dyn CommandRunner,
+    target: &crate::config::Target,
+    is_mountpoint: &dyn Fn(&Path) -> bool,
+) -> Result<bool, String> {
+    if !is_mountpoint(Path::new(&target.mount)) {
+        return Ok(false);
+    }
+    mounted_is_target(runner, target).map(|()| true)
+}
+
+/// [`target_mounted`] on this host.
+pub(crate) fn target_mounted_on_host(target: &crate::config::Target) -> Result<bool, String> {
+    target_mounted(&SystemRunner, target, &health::is_mountpoint)
+}
+
 /// What the end-of-job check needs about one guarded mount.
 struct GuardedMount {
     label: String,
@@ -4326,6 +4345,28 @@ mod tests {
             std::fs::write(&p, b"").unwrap();
             self.path(rel)
         }
+    }
+
+    #[test]
+    fn a_target_is_described_only_when_it_is_mounted_and_is_itself() {
+        let mut t = target("big", "SERIAL01", "/mnt/big", TargetRole::Primary);
+        t.mount_uuid = Some("5eed0002-0000-4000-8000-000000000002".into());
+        let is = |out: &'static str| {
+            let reply = Reply::Exit {
+                code: 0,
+                stdout: out,
+                stderr: "",
+            };
+            let runner = ScriptedRunner::with_rules(&[("findmnt", reply)]);
+            target_mounted(runner.as_ref(), &t, &|_| true)
+        };
+        assert_eq!(is("5eed0002-0000-4000-8000-000000000002\n"), Ok(true));
+        let err = is("5eed0009-0000-4000-8000-000000000009\n").unwrap_err();
+        assert!(err.contains("5eed0009"), "{err}");
+        // Nothing mounted there: no command at all.
+        let idle = ScriptedRunner::succeeding();
+        assert_eq!(target_mounted(idle.as_ref(), &t, &|_| false), Ok(false));
+        assert!(idle.calls().is_empty());
     }
 
     fn target(label: &str, serial: &str, mount: &str, role: TargetRole) -> Target {

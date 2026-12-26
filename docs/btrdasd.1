@@ -2098,7 +2098,25 @@ refused. Every other top\-level
 .I *.md
 (never
 .IR author\-*.md ,
-which are not templates) has its marked blocks filled. A directory that does not
+which are not templates) has its marked blocks filled. A
+.B btrdasd:filesystem target=\fIlabel\fR
+block (in place of
+.BR volume= )
+holds a backup target's devices and usage. Nothing is mounted, unmounted or
+scanned for it: the target is read only while it is already mounted at its
+configured
+.B mount
+with its configured
+.BR mount_uuid .
+While it is not mounted the block is left as it is and a
+.B not read
+line is printed; a block never read holds a
+.B [FILL IN: ...]
+blank. Another filesystem there, a target with no
+.B mount_uuid
+or an unknown label refuses the document, as does such a block in a template. The
+scheduled backup run refreshes before it mounts its targets, so it does not
+update these blocks. A directory that does not
 exist has no documents. Exit 0: done (or, with
 .BR \-\-check ,
 all current); 1:
