@@ -26,6 +26,7 @@ pub mod lines;
 pub mod panel;
 pub mod session;
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
@@ -1080,26 +1081,45 @@ fn package_file_version(path: &str) -> Option<&str> {
     (word(suffix) && word(arch) && is_full_version(version)).then_some(version)
 }
 
-/// Whether version `a` is older than `b` by pacman's own rule, the `vercmp`
-/// program through `runner`; an error says why there is no answer.
-fn older_by_vercmp(runner: &dyn CommandRunner, a: &str, b: &str) -> Result<bool, String> {
+/// How long `vercmp` is given to answer, and how long after that it is killed.
+const VERCMP_TIMEOUT_SECS: &str = "10";
+const VERCMP_KILL_AFTER_SECS: &str = "5";
+
+/// How version `a` stands to `b` by pacman's own rule, the `vercmp` program
+/// through `runner`, bounded by `timeout`; an error says why there is no
+/// answer.
+fn order_by_vercmp(runner: &dyn CommandRunner, a: &str, b: &str) -> Result<Ordering, String> {
     let out = runner
-        .output(Command::new("vercmp").args([a, b]))
+        .output(Command::new("timeout").args([
+            "-k",
+            VERCMP_KILL_AFTER_SECS,
+            VERCMP_TIMEOUT_SECS,
+            "vercmp",
+            a,
+            b,
+        ]))
         .map_err(|e| format!("vercmp: {e}"))?;
+    // 124: ended by timeout; 137: it had to be killed.
+    if matches!(out.status.code(), Some(124 | 137)) {
+        return Err(format!(
+            "vercmp did not answer within {VERCMP_TIMEOUT_SECS} s"
+        ));
+    }
     if !out.status.success() {
         return Err(format!("vercmp failed ({})", out.status));
     }
     String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse::<i64>()
-        .map(|order| order < 0)
+        .map(|order| order.cmp(&0))
         .map_err(|_| "vercmp gave no answer".to_string())
 }
 
 /// The warning that a drive's das-backup-manager is older than `package`
-/// (`[recovery_os].package`), or that the two cannot be compared — said, never
-/// taken for current. `None` when the drive's is that version or a newer one
-/// (bd DAS-Backup-Manager-eg4j.32).
+/// (`[recovery_os].package`), newer than it (an unattended session then stops
+/// at its `payload` step, bd DAS-Backup-Manager-eg4j.43), or cannot be
+/// compared with it — said, never taken for current. `None` when the drive's
+/// is that version (bd DAS-Backup-Manager-eg4j.32).
 fn package_warning(runner: &dyn CommandRunner, os: &RecoveryOs, package: &str) -> Option<String> {
     let have = package_text(os, OWN_PACKAGE);
     let want = package_file_version(package);
@@ -1110,12 +1130,17 @@ fn package_warning(runner: &dyn CommandRunner, os: &RecoveryOs, package: &str) -
         Some(_) if !is_full_version(&have) => {
             Err("the drive's is not a version pacman gives".to_string())
         }
-        Some(want) => older_by_vercmp(runner, &have, want),
+        Some(want) => order_by_vercmp(runner, &have, want),
     };
     let configured = want.unwrap_or(package);
     match compared {
-        Ok(false) => None,
-        Ok(true) => Some(format!(
+        Ok(Ordering::Equal) => None,
+        Ok(Ordering::Greater) => Some(format!(
+            "{OWN_PACKAGE} {have} on this drive is newer than the configured package's {configured}: \
+             unattended update sessions will stop at the payload step until [recovery_os].package \
+             names {have} or newer"
+        )),
+        Ok(Ordering::Less) => Some(format!(
             "{OWN_PACKAGE} {have} on this drive is older than the configured package's {configured}: \
              an unattended update session installs it"
         )),
@@ -1162,7 +1187,7 @@ pub struct Assessment {
     pub reasons: Vec<String>,
     /// What to look at whatever its age: a [`boot_warning`]; that its ESP was
     /// not read because another program holds it; and, from a reading with a
-    /// package configured, that its das-backup-manager is older than that or
+    /// package configured, that its das-backup-manager is older or newer than that, or
     /// cannot be compared ([`warn_of_older_package`]). A warning does not make
     /// it stale.
     pub warnings: Vec<String>,
@@ -6985,7 +7010,7 @@ mod tests {
             }
             os
         };
-        let argv = "vercmp 0.7.r99-1 0.7.r318-1";
+        let argv = "timeout -k 5 10 vercmp 0.7.r99-1 0.7.r318-1";
         let old = os_at(Some("0.7.r99-1"));
         let asked = |code: i32, out: &str| {
             package_warning(&Scripted::new(&[(argv, code, out)]), &old, package)
@@ -6996,7 +7021,16 @@ mod tests {
             "{older}"
         );
         assert_eq!(asked(0, "0\n"), None);
-        assert_eq!(asked(0, "1\n"), None);
+        // Newer than the configured one: unattended sessions would stop at
+        // `payload`, so it is said too (bd DAS-Backup-Manager-eg4j.43).
+        let newer = asked(0, "1\n").expect("a newer copy is a warning");
+        assert!(
+            newer.contains("0.7.r99-1 on this drive is newer")
+                && newer.contains("0.7.r318-1")
+                && newer.contains("stop at the payload step")
+                && newer.contains("[recovery_os].package"),
+            "{newer}"
+        );
         let unanswered = |w: Option<String>, case: &str| {
             let w = w.unwrap_or_else(|| panic!("{case}: no warning"));
             assert!(w.contains("cannot be compared"), "{case}: {w}");
@@ -7041,6 +7075,30 @@ mod tests {
             "no version at all",
         );
         assert_eq!(none.calls(), Vec::<String>::new());
+    }
+
+    /// A vercmp that does not return is cut off, and reads as no comparison
+    /// (bd DAS-Backup-Manager-eg4j.43).
+    #[test]
+    fn a_vercmp_that_does_not_answer_in_time_cannot_be_compared() {
+        let mut os = RecoveryOs {
+            packages_read: true,
+            ..RecoveryOs::default()
+        };
+        os.packages
+            .insert("das-backup-manager".into(), "0.7.r99-1".into());
+        let argv = "timeout -k 5 10 vercmp 0.7.r99-1 0.7.r318-1";
+        let package = "/srv/p/das-backup-manager-0.7.r318-1-x86_64.pkg.tar.zst";
+        // 124: ended by timeout's TERM. 137: it took the KILL.
+        for code in [124, 137] {
+            let runner = Scripted::new(&[(argv, code, "")]);
+            let w = package_warning(&runner, &os, package).expect("a warning");
+            assert_eq!(runner.calls(), [argv], "vercmp is run under a time limit");
+            assert!(
+                w.contains("cannot be compared") && w.contains("vercmp did not answer within 10 s"),
+                "{code}: {w}"
+            );
+        }
     }
 
     /// The status reading of a drive carries it as a WARNING row naming both

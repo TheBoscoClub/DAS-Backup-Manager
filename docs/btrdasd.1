@@ -324,6 +324,9 @@ A copy left on the source is listed as
 and never deleted. A snapshot leaves the index only when no copy was skipped
 or failed; otherwise the records of the remaining copies stay and the command
 exits 3, so running it again finishes the job.
+Such a snapshot's row is then named by one of the copies left: a copy at its
+place on a configured target (of several, the one whose target has the longest
+retention window), else the source copy.
 .PP
 A configured target that could not be looked at, and where the index records no
 copy, is named under
@@ -3190,10 +3193,13 @@ names a das\-backup\-manager package (an absolute path, with its sha256 in
 the one every unattended recovery\-drive session given none installs, another
 .B WARNING
 row says when the drive's das\-backup\-manager is older than the version in
-that file's name, naming both. The two are compared by
-.BR vercmp (8);
-when it is missing or fails, or a version is not known, the row says they
-cannot be compared.
+that file's name, or newer than it (unattended sessions then stop at their
+.B payload
+step until the configuration names a package at least that new), naming both.
+The two are compared by
+.BR vercmp (8),
+given 10 seconds; when it is missing, fails or does not answer in that time,
+or a version is not known, the row says they cannot be compared.
 .PP
 .B btrdasd recovery\-os inspect
 .B \-\-root

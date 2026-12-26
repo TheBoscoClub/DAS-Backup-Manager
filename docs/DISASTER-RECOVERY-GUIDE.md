@@ -1511,7 +1511,7 @@ package_sha256 = "<64 lower-case hex digits>"
 
 Every `--unattended` session given no `--package` then installs it with the same three steps — in a run of both drives, on both. `--package` on the command line wins; an attended session never uses the configured one. Change both keys together when you build a newer package, and keep the file there: missing, unreadable or of another sha256, the session refuses before it takes anything and names the key. A drive that already has a **newer** version than the configured one stops at `payload`, before its upgrade, until you update the keys. With no package configured an unattended session says so in one line (`none configured`) and leaves the drive's copy as it is.
 
-While a package is configured, the nightly report's `RECOVERY OS` section (and `btrdasd recovery-os status`, `inspect` and `record`) has a `WARNING` row for a drive whose copy is older than the version in the package's file name, or that cannot be compared with it. `btrdasd health` and `doctor`, which judge the stored reading, do not repeat it.
+While a package is configured, the nightly report's `RECOVERY OS` section (and `btrdasd recovery-os status`, `inspect` and `record`) has a `WARNING` row for a drive whose copy is older than the version in the package's file name, newer than it (so you learn before a session stops at `payload`), or that cannot be compared with it. `btrdasd health` and `doctor`, which judge the stored reading, do not repeat it.
 
 A session killed before it gave the disk back can leave the cdrom in the VM's definition; `session-end` takes it out.
 

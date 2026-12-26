@@ -1,6 +1,6 @@
 #!/bin/bash
 # recovery-os-vm.sh - update a recovery drive's own OS by booting it in a VM
-# Version: 2.9.0
+# Version: 2.9.1
 # Date: 2026-12-26
 #
 # Each role = "mirror" target (a 2 TB recovery drive) carries a fully
@@ -6019,7 +6019,9 @@ parse_session_args() {
     [[ -n "$TARGET_ARG" ]] || usage
     if [[ -n "$PACKAGE_FILE$PACKAGE_SHA" ]]; then
         # Absolute: --detach runs the session from another directory. One
-        # drive: the second is only for a package the first has proven.
+        # drive on the command line, so a package given there is proven on
+        # one before the next. The configured package is not held to that: it
+        # reaches both drives of a two-drive run, in a parallel run at once.
         if [[ "$PACKAGE_FILE" != /* || ! "$PACKAGE_SHA" =~ ^[0123456789abcdef]{64}$ || "$UNATTENDED" != true || -n "$TARGET_ARG2" ]]; then
             printf 'recovery-os-vm.sh: --package takes an absolute path, with --package-sha256 (64 lower-case hex digits), for an --unattended session of one drive\n' >&2
             exit 2
@@ -7472,6 +7474,9 @@ provision_install() {
     local -n steps=$1
     local entry name limit fn
     UNATTENDED_DEADLINE=0
+    # Reached only once the live system was started: the summary's row, until
+    # its agent answers, says that and never "not booted" (bd eg4j.40).
+    PROVISION_LIVE_GUARD="started; its guest agent never answered"
     progress boot start "waiting for the live system's guest agent"
     if ! wait_guest_ready "$AGENT_SECS"; then
         provision_halt boot

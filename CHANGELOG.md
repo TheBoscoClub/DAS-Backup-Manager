@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A configured file that is missing, unreadable or of another sha256 refuses the session before anything is taken, naming the key; an attended session never uses it, and an unattended one with none configured says so
   - `package-cdrom-left` on the first drive no longer stops a sequential run before the second: it concerns only that drive's own VM definition
   - The `RECOVERY OS` section has a `WARNING` row when a drive's das-backup-manager is older than the configured package's by pacman's `vercmp`, naming both versions, or when the two cannot be compared
+  - A drive holding a **newer** version than the configured package has its own `WARNING` row: unattended sessions will stop at the `payload` step until `[recovery_os].package` names the newer one. `vercmp` is given 10 s; one that does not answer reads as cannot be compared (bd `DAS-Backup-Manager-eg4j.43`)
 
 - **A backup target's filesystem block in the local recovery documents** (bd `DAS-Backup-Manager-riwa.2`): `btrdasd:filesystem target=<label>` holds a target's devices, UUID, profiles and usage, as `volume=` does for a source volume
   - `btrdasd docs refresh` never mounts, unmounts or scans for it: the target is read only while already mounted at its mount point with its `mount_uuid`; otherwise the block is left as it is (a `not read` line says so), and a block never read holds a `[FILL IN: …]` blank
@@ -253,6 +254,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **A recovery drive's boot shows its progress messages, and no longer dumps core over them** (`das-recovery-state-sync.sh` 2.1.2, bd `DAS-Backup-Manager-eg4j.11`): plymouth's client takes at most 254 bytes of text and aborts above 255, and the fixed header alone was over 200, so almost every message aborted it, three or four core dumps a boot; the header is shorter, and a longer text is cut
+
+- **A provision whose live system was started no longer reports it as not booted** (`recovery-os-vm.sh` 2.9.1, bd `DAS-Backup-Manager-eg4j.40`): when its guest agent never answered, the summary's `Live system` row read `not booted`; it now reads `started; its guest agent never answered`
+
+- **`forget` and `purge` name a row by the copy that is kept longest** (bd `DAS-Backup-Manager-eg4j.39`): a row whose recorded copy was deleted took the first surviving one in target order, so with a short-retention drive first it was dropped when that copy expired while another target still held one; it now follows `reconcile`'s rule. Which copies are deleted is unchanged
 
 - **A recovery drive updated twice in a short time no longer reads STALE** (`recovery-os-vm.sh` 2.8.2, bd `DAS-Backup-Manager-eg4j.41`): with nothing to upgrade pacman logs a start and no finish, as it does for an attempt that failed; the unattended session, which has pacman's exit status, now adds a line to that OS's `pacman.log`, and the reading takes only that line as an applied upgrade
 
