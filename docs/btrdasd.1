@@ -3024,6 +3024,10 @@ manager's own config); units udev, D\-Bus or a mount starts; user units, and
 a user manager that starts them, but a lingering root user's; and
 .IR /etc/rc.local .
 .PP
+.B systemd
+is the version of that OS's own systemd package, whose rules what follows is
+read by, or
+.BR unknown .
 .B "Enabled timers"
 lists the enabled timers by the tree that enables them, e.g.
 .RB \(dq "btrbk.timer, fstrim.timer (etc); shadow.timer (usr/lib)" \(dq;
@@ -3178,6 +3182,9 @@ and
 .BR last_applied_upgrade ,
 .BR install ,
 or null when there is no age).
+.B os.systemd_version
+is the version of its systemd package, or null when it could not be read
+(also in a record made before it was kept).
 .B os.enabled_units
 is
 .B "{\(dqstate\(dq: \(dqlisted\(dq, \(dqunits\(dq: [{\(dqname\(dq: ..., \(dqdirs\(dq: [...]}]}"

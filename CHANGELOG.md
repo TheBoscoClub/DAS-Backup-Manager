@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The recovery OS reading names that OS's systemd version** (bd `DAS-Backup-Manager-mrx5`): a `systemd` row in the `RECOVERY OS` section and `os.systemd_version` in `--json` and the record, since what a boot starts depends on it; an older record loads with it unknown, and the record's schema version is unchanged
+
 - **Boot verdict reads generators, `etc/kernel/cmdline` and a lingering root** (bd `DAS-Backup-Manager-77w`): a custom generator and root's lingering user manager read "may"; units named by `systemd.wants=` or `systemd.unit=` are followed
 
 - **The nightly report's operations table fits its longest name** (`backup-run.sh` 4.27.0, bd `DAS-Backup-Manager-3gzs.14`): the name column was a fixed 21 characters, so a real label (`Target ` and a 20-character label or more) pushed its status out of line in the emailed report

@@ -110,6 +110,13 @@ pub struct RecoveryOs {
     /// Whether pacman's database could be listed. When false, a package
     /// missing from `packages` is unknown, not "not installed".
     pub packages_read: bool,
+    /// The version of the `systemd` package, as pacman has it: the boot
+    /// reading below follows systemd's rules, which change between versions
+    /// (bd DAS-Backup-Manager-mrx5). `None` when it could not be read, and in
+    /// a record made before it was kept; a version without the field ignores
+    /// it, so the schema version stays.
+    #[serde(default)]
+    pub systemd_version: Option<String>,
     /// The units systemd starts in this OS, by name. A record of schema
     /// version 2 has none of the three readings below; it loads with each
     /// one "not read", which is unknown, never "none".
@@ -792,7 +799,8 @@ fn inspect_with_fs(root: &Path, probe: MountFlags, fs_uuid: Option<&str>) -> Rec
                     continue;
                 };
                 let agent = dir_name == GUEST_AGENT_PACKAGE;
-                if !agent && !WATCHED_PACKAGES.contains(&dir_name) {
+                let systemd = dir_name == "systemd";
+                if !agent && !systemd && !WATCHED_PACKAGES.contains(&dir_name) {
                     continue;
                 }
                 let rel = format!("{PACMAN_LOCAL}/{entry}/desc");
@@ -801,6 +809,8 @@ fn inspect_with_fs(root: &Path, probe: MountFlags, fs_uuid: Option<&str>) -> Rec
                         Some((name, version)) if name == dir_name => {
                             if agent {
                                 seen = seen.map(|_| true);
+                            } else if systemd {
+                                os.systemd_version = Some(version);
                             } else {
                                 os.packages.insert(name, version);
                             }
@@ -1888,6 +1898,7 @@ pub fn format_section(entries: &[DriveEntry], host: &HostVersions) -> String {
                     "das-backup-manager",
                     &package_text(os, "das-backup-manager"),
                 ));
+                out.push_str(&row("systemd", or_unknown(os.systemd_version.as_deref())));
                 out.push_str(&row("Enabled timers", &timers_text(&os.enabled_units)));
                 out.push_str(&row("btrbk config", &btrbk_config_text(&os.btrbk_config)));
                 out.push_str(&row("btrbk at boot", &at_boot_text(&os.btrbk_at_boot)));
@@ -5154,6 +5165,7 @@ mod tests {
              \x20   btrfs-progs         6.10-1 (host 6.17-1)\n\
              \x20   btrbk               0.32.6-1\n\
              \x20   das-backup-manager  not installed\n\
+             \x20   systemd             unknown\n\
              \x20   Enabled timers      fstrim.timer (etc); shadow.timer (usr/lib)\n\
              \x20   btrbk config        none: /etc/btrbk.conf and /etc/btrbk/btrbk.conf are absent\n\
              \x20   btrbk at boot       no\n\
@@ -5334,6 +5346,7 @@ mod tests {
         let text = format_section(std::slice::from_ref(&e), &h);
         let tail = format!(
             "    das-backup-manager  not installed\n\
+             \x20   systemd             unknown\n\
              \x20   Enabled timers      btrbk.timer, fstrim.timer (etc); shadow.timer (usr/lib)\n\
              \x20   btrbk config        /etc/btrbk/btrbk.conf ({} bytes)\n\
              \x20   btrbk at boot       will\n\
@@ -6712,6 +6725,49 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    /// What systemd starts, and how, changes between its versions, so the
+    /// reading says which one it was made of (bd DAS-Backup-Manager-mrx5).
+    #[test]
+    fn the_reading_names_the_systemd_it_was_made_of() {
+        let dir = tempfile::tempdir().unwrap();
+        current_root(dir.path());
+        let h = current_host();
+        let read = || {
+            let e = inspect_drive("A", dir.path(), &h, TODAY, 60);
+            let section = format_section(std::slice::from_ref(&e), &h);
+            (entry_json(&e)["os"].clone(), section)
+        };
+        // Not in pacman's database: null, and said to be unknown.
+        let (os, section) = read();
+        assert_eq!(os["systemd_version"], serde_json::Value::Null);
+        assert!(
+            section.contains("\n    systemd             unknown\n"),
+            "{section}"
+        );
+        add_pkg(
+            dir.path(),
+            "systemd-libs-261.1-1",
+            "systemd-libs",
+            "261.1-1",
+        );
+        add_pkg(dir.path(), "systemd-262.3-1", "systemd", "262.3-1");
+        let (os, section) = read();
+        assert_eq!(os["systemd_version"], "262.3-1");
+        assert!(
+            section.contains("\n    systemd             262.3-1\n"),
+            "{section}"
+        );
+        // Not one of the watched packages: `packages` stays what it was.
+        assert!(os["packages"].get("systemd").is_none(), "{os}");
+        // Kept by the record, and a record without it loads as not known.
+        let mut old = os.clone();
+        let with: RecoveryOs = serde_json::from_value(os).unwrap();
+        assert_eq!(with.systemd_version.as_deref(), Some("262.3-1"));
+        old.as_object_mut().unwrap().remove("systemd_version");
+        let without: RecoveryOs = serde_json::from_value(old).unwrap();
+        assert_eq!(without.systemd_version, None);
     }
 
     /// No text the drive's names reach holds a control character: a name with
