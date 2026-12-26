@@ -1,6 +1,6 @@
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use walkdir::WalkDir;
+use walkdir::os::unix::MetadataExt;
 
 #[derive(Debug, Clone)]
 pub struct FileEntry {
