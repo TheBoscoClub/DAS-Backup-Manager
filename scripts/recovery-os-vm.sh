@@ -4981,6 +4981,7 @@ for line in $series; do
     grep -qxF "$line" "$marker" || { echo "$marker does not carry $line after writing it"; exit 2; }
 done
 sync
+[ "$(pacman -Q das-backup-manager)" != "$new" ] || echo "$new is already installed: not installed again"
 pacman -U --needed --noconfirm "$dir/$file" || { echo "pacman -U failed"; exit 1; }
 now=$(pacman -Q das-backup-manager)
 [ "$now" = "$new" ] || { echo "installed is '$now', not '$new'"; exit 1; }
@@ -6594,10 +6595,7 @@ cmd_session_end() {
         fi
     fi
     if [[ -z "$DISK" && ${#attached[@]} -eq 0 ]]; then
-        detach_package last
-        if [[ -n "$PACKAGE_LEFT" ]] && ((judged == 0)); then
-            judged=5
-        fi
+        detach_package
         if [[ "$GUARDED" != true ]]; then
             keep_guard_report
             rm -f -- "${GUARD_XML_FILE:?}" "${GUARD_FILE:?}" "${GUARD_STATE_FILE:?}" "${RESET_FILE:?}"
@@ -6605,6 +6603,10 @@ cmd_session_end() {
         elif remove_guard; then
             log "session-end: no disk to give back for $LABEL; the session guard was still in $DOMAIN's definition and is out of it now"
         elif ((judged == 0)); then
+            judged=5
+        fi
+        detach_package last
+        if [[ -n "$PACKAGE_LEFT" ]] && ((judged == 0)); then
             judged=5
         fi
         stop_console_bridge

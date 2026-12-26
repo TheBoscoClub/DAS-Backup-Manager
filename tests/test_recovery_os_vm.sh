@@ -6544,6 +6544,7 @@ check "das-package step: the unit's copy refreshed" "$(cat "$T/pk/etc/das-recove
 has "das-package step: the version read back" "$OUT" "installed: $NEW_PKG"
 run_pk das-package
 check "das-package step, again: exit 0" "$RC" "0"
+has "das-package step, again: says it was not installed again" "$OUT" "is already installed: not installed again"
 check "das-package step, again: no line twice" "$(cat "$T/pk/marker")" "$NEW_MARKER"
 touch "$T/pk/fails"
 run_pk das-package
