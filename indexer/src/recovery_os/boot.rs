@@ -148,6 +148,8 @@ pub(super) const UNIT_TREES: [&str; 5] = [
     "usr/local/lib/systemd/system",
     "usr/lib/systemd/system",
 ];
+/// The tree `systemctl enable` writes its links in.
+const ENABLE_TREE: &str = "etc/systemd/system";
 /// The tree packages own.
 const VENDOR_TREE: &str = "usr/lib/systemd/system";
 /// The dependency directories `systemctl enable` fills from `WantedBy=`,
@@ -2225,10 +2227,7 @@ fn read_enabled_units(root: &Path, trees: &[Tree]) -> EnabledUnits {
                 };
             }
         };
-        for entry in names
-            .iter()
-            .filter(|n| DEPENDENCY_DIRS.iter().any(|suffix| n.ends_with(suffix)))
-        {
+        for entry in names.iter().filter(|n| is_dependency_dir(n)) {
             let rel = format!("{}/{entry}", tree.rel);
             match entry_at(root, &rel) {
                 Entry::Dir => {}
@@ -2252,6 +2251,93 @@ fn read_enabled_units(root: &Path, trees: &[Tree]) -> EnabledUnits {
         units: units
             .into_iter()
             .map(|(name, dirs)| EnabledUnit { name, dirs })
+            .collect(),
+    }
+}
+
+/// Whether `dir` is a dependency directory, which starts the units it names —
+/// and not a unit tree, whose alias link only names one.
+pub(super) fn is_dependency_dir(dir: &str) -> bool {
+    DEPENDENCY_DIRS.iter().any(|suffix| dir.ends_with(suffix))
+}
+
+/// The unit `name` is an alias of, through its aliases' own: itself when it
+/// is none, or when a link on the way could not be read.
+fn real_name(
+    root: &Path,
+    trees: &[Tree],
+    name: &str,
+    probe: MountFlags,
+    mounts: &Mounts,
+) -> String {
+    let mut real = name.to_string();
+    for _ in 0..MAX_LINKS {
+        match find_unit_file(root, trees, &real, probe, Some(mounts)) {
+            UnitFile::Alias(next) => real = next,
+            _ => return real,
+        }
+    }
+    name.to_string()
+}
+
+/// `units` as they are recorded: each by its own name rather than an alias's
+/// ([`real_name`]), and with the units only an `Alias=` link in
+/// [`ENABLE_TREE`] enables — `display-manager.service`, a display manager's
+/// only link (bd DAS-Backup-Manager-7a3p) — whose directory is then that
+/// tree. Left out there: the default target, a template (no instance of it is
+/// named), and an alias of a unit that is masked or has no file. For the
+/// record alone: the walk starts from what the dependency directories name,
+/// since an alias link starts nothing.
+fn by_real_name(
+    root: &Path,
+    trees: &[Tree],
+    units: &EnabledUnits,
+    probe: MountFlags,
+    mounts: &Mounts,
+) -> EnabledUnits {
+    let EnabledUnits::Listed { units } = units else {
+        return units.clone();
+    };
+    let real = |name: &str| real_name(root, trees, name, probe, mounts);
+    let mut named: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for unit in units {
+        let dirs = named.entry(real(&unit.name)).or_default();
+        dirs.extend(unit.dirs.iter().cloned());
+    }
+    let links = trees
+        .iter()
+        .filter(|tree| tree.rel == ENABLE_TREE)
+        .filter_map(|tree| match &tree.listing {
+            Listing::Names(names) => Some(names),
+            _ => None,
+        })
+        .flatten()
+        .filter(|name| is_unit_name(name) && !name.contains("@.") && *name != "default.target");
+    for name in links {
+        let own = real(name);
+        if own != *name
+            && matches!(
+                find_unit_file(root, trees, &own, probe, Some(mounts)),
+                UnitFile::Text(_)
+            )
+        {
+            named.entry(own).or_default().insert(ENABLE_TREE.into());
+        }
+    }
+    let rank = |dir: &str| {
+        UNIT_TREES.iter().position(|tree| {
+            dir.strip_prefix(tree)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
+    EnabledUnits::Listed {
+        units: named
+            .into_iter()
+            .map(|(name, dirs)| {
+                let mut dirs: Vec<String> = dirs.into_iter().collect();
+                dirs.sort_by_key(|dir| rank(dir));
+                EnabledUnit { name, dirs }
+            })
             .collect(),
     }
 }
@@ -6117,7 +6203,7 @@ fn read_core(root: &Path, probe: MountFlags, pulls: usize, fs_uuid: Option<&str>
         }
     }
     Reading {
-        units,
+        units: by_real_name(root, &trees, &units, probe, &mounts),
         config,
         at_boot,
         problems,
@@ -6643,6 +6729,92 @@ mod tests {
         // No unit file is there (dangling enablements): nothing runs btrbk.
         assert_eq!(r.at_boot, nothing());
         assert!(r.problems.is_empty(), "{:?}", r.problems);
+    }
+
+    /// A display manager is enabled by its `Alias=` link alone (bd
+    /// DAS-Backup-Manager-7a3p).
+    #[test]
+    fn a_unit_enabled_through_an_alias_link_is_named_by_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let service = "[Service]\nExecStart=/usr/bin/x\n";
+        for name in [
+            "sddm.service",
+            "getty@.service",
+            "dbus-broker.service",
+            "idle.service",
+        ] {
+            unit(root, VENDOR, name, service);
+        }
+        unit(
+            root,
+            VENDOR,
+            "graphical.target",
+            "[Unit]\nWants=display-manager.service\n",
+        );
+        let alias = |tree: &str, name: &str, real: &str| {
+            link(
+                root,
+                &format!("{tree}/{name}"),
+                &format!("/{VENDOR}/{real}"),
+            );
+        };
+        alias(ETC, "display-manager.service", "sddm.service");
+        // Wanted by a package's alias, whose link is the vendor's.
+        alias(VENDOR, "dbus.service", "dbus-broker.service");
+        enable(root, VENDOR, "multi-user.target.wants", "dbus.service");
+        enable(root, ETC, "sysinit.target.wants", "dbus-broker.service");
+        // None of these enables a unit: the default target, a template with
+        // no instance, a vendor's own alias, a mask, a link to nothing.
+        alias(ETC, "default.target", "graphical.target");
+        alias(ETC, "autovt@.service", "getty@.service");
+        alias(VENDOR, "dbus-org.example.service", "idle.service");
+        link(root, &format!("{ETC}/idle.service"), "/dev/null");
+        alias(ETC, "dbus-org.masked.service", "idle.service");
+        alias(ETC, "dbus-org.gone.service", "gone.service");
+        let r = read(root);
+        let EnabledUnits::Listed { units } = &r.units else {
+            panic!("{:?}", r.units);
+        };
+        let listed: Vec<(&str, Vec<&str>)> = units
+            .iter()
+            .map(|u| (u.name.as_str(), u.dirs.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (
+                    "dbus-broker.service",
+                    vec![
+                        "etc/systemd/system/sysinit.target.wants",
+                        "usr/lib/systemd/system/multi-user.target.wants"
+                    ]
+                ),
+                ("sddm.service", vec!["etc/systemd/system"]),
+            ]
+        );
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        // Links not read: the names as they are, and nothing made up.
+        let EnabledUnits::Listed { units } = read_refusing(root).units else {
+            panic!("not listed");
+        };
+        let names: Vec<&str> = units.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, ["dbus-broker.service", "dbus.service"]);
+    }
+
+    /// An alias link names a unit; only a dependency directory starts one.
+    #[test]
+    fn a_unit_an_alias_link_alone_names_is_not_taken_as_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        configure(root);
+        package_btrbk(root);
+        link(
+            root,
+            &format!("{ETC}/dbus-org.example.service"),
+            &format!("/{VENDOR}/btrbk.service"),
+        );
+        assert_eq!(at_boot(root), nothing());
     }
 
     #[test]

@@ -117,7 +117,7 @@ pub struct RecoveryOs {
     /// it, so the schema version stays.
     #[serde(default)]
     pub systemd_version: Option<String>,
-    /// The units systemd starts in this OS, by name. A record of schema
+    /// The units enabled in this OS, by name. A record of schema
     /// version 2 has none of the three readings below; it loads with each
     /// one "not read", which is unknown, never "none".
     #[serde(default)]
@@ -143,13 +143,16 @@ pub struct RecoveryOs {
     pub problems: Vec<String>,
 }
 
-/// The units systemd starts in a recovery OS: every name in the dependency
-/// directories (`<unit>.wants/`, `.requires/`, `.upholds/`) of its three
-/// persistent unit trees — `etc/systemd/system`, where `systemctl enable`
-/// puts its links, and `usr/local/lib/systemd/system` and
-/// `usr/lib/systemd/system`, where packages enable their own. Each entry is a
-/// symlink to a unit file; only the names are read — never a link, never its
-/// target, which may not exist and, being absolute, would name the host's.
+/// The units enabled in a recovery OS: every name in the dependency
+/// directories (`<unit>.wants/`, `.requires/`, `.upholds/`) of its persistent
+/// unit trees ([`boot::UNIT_TREES`]) — `etc/systemd/system`, where `systemctl
+/// enable` puts its links, `usr/lib/systemd/system`, where packages enable
+/// their own, and the others — and every unit an `Alias=` link directly in
+/// `etc/systemd/system` names, as `display-manager.service` names the display
+/// manager (bd DAS-Backup-Manager-7a3p). A unit reached by an alias has its
+/// own name here. Links are read as the boot reading reads them (only where
+/// that leaves no access time); an alias whose link is not read keeps its
+/// name, and one directly in `etc/systemd/system` is then not listed.
 ///
 /// Stored as `{"state": "listed", "units": [{"name": ..., "dirs": [...]}]}`
 /// or `{"state": "unreadable", "reason": "..."}`.
@@ -179,7 +182,9 @@ impl Default for EnabledUnits {
 pub struct EnabledUnit {
     pub name: String,
     /// The dependency directories that name it, relative to the root
-    /// (`etc/systemd/system/timers.target.wants`), highest tree first.
+    /// (`etc/systemd/system/timers.target.wants`), highest tree first; the
+    /// tree itself, `etc/systemd/system`, for an alias link there, which
+    /// enables the unit without starting it.
     pub dirs: Vec<String>,
 }
 
@@ -921,7 +926,17 @@ fn guest_agent_in(root: &Path, installed: Option<bool>, units: &EnabledUnits) ->
     if let EnabledUnits::Listed { units } = units
         && let Some(u) = units.iter().find(|u| u.name == GUEST_AGENT_UNIT)
     {
-        return read(true, format!("enabled in {}", u.dirs.join(", ")));
+        // An alias link names it and starts nothing: only a dependency
+        // directory does.
+        let starts: Vec<&str> = u
+            .dirs
+            .iter()
+            .map(String::as_str)
+            .filter(|dir| boot::is_dependency_dir(dir))
+            .collect();
+        if !starts.is_empty() {
+            return read(true, format!("enabled in {}", starts.join(", ")));
+        }
     }
     let etc_rule = format!("etc/udev/rules.d/{GUEST_AGENT_RULE}");
     match lstat_in_root(root, &etc_rule) {
@@ -1728,9 +1743,13 @@ fn timers_text(units: &EnabledUnits) -> String {
     let groups: Vec<String> = boot::UNIT_TREES
         .iter()
         .filter_map(|tree| {
-            let prefix = format!("{tree}/");
             let names: Vec<&str> = timer_names(units)
-                .filter(|u| u.dirs.first().is_some_and(|d| d.starts_with(&prefix)))
+                .filter(|u| {
+                    u.dirs.first().is_some_and(|d| {
+                        d.strip_prefix(tree)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    })
+                })
                 .map(|u| u.name.as_str())
                 .collect();
             (!names.is_empty()).then(|| {
@@ -6420,6 +6439,13 @@ mod tests {
             )
         );
         assert!(!os.guest_agent.runs_at_boot());
+        // An alias of it starts nothing by itself (bd
+        // DAS-Backup-Manager-7a3p).
+        let alias = dir.path().join(ETC).join("dbus-org.agent.service");
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(format!("/{VENDOR}/qemu-guest-agent.service"), &alias).unwrap();
+        let os = inspect(dir.path());
+        assert!(!os.guest_agent.runs_at_boot(), "{:?}", os.guest_agent);
         // No rule, but enabled by a link: it runs.
         enable(
             dir.path(),

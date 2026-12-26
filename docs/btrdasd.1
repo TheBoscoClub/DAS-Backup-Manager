@@ -3189,7 +3189,16 @@ is the version of its systemd package, or null when it could not be read
 is
 .B "{\(dqstate\(dq: \(dqlisted\(dq, \(dqunits\(dq: [{\(dqname\(dq: ..., \(dqdirs\(dq: [...]}]}"
 or
-.BR "{\(dqstate\(dq: \(dqunreadable\(dq, \(dqreason\(dq: \(dq...\(dq}" ;
+.BR "{\(dqstate\(dq: \(dqunreadable\(dq, \(dqreason\(dq: \(dq...\(dq}" ,
+a unit enabled through an alias
+.RB ( display\-manager.service )
+by its own name
+.RB ( sddm.service ),
+with
+.I etc/systemd/system
+among its
+.B dirs
+when an alias link there names it;
 .B os.btrbk_config
 is
 .BR "{\(dqstate\(dq: \(dqpresent\(dq, \(dqpath\(dq: \(dq/etc/btrbk/btrbk.conf\(dq, \(dqsize_bytes\(dq: N}" ,
