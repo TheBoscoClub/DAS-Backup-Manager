@@ -574,6 +574,8 @@ pub mod esp;
 /// is ruled out. A warning is not a staleness reason; see
 /// [`Assessment::warnings`].
 ///
+/// Its first words tell it from the other warnings ([`warning_kinds`]).
+///
 /// A "may" beside no btrbk config at all ([`BtrbkConfig::Absent`]) is no
 /// warning: `btrbk run` stops before doing anything without one, the same
 /// rule `recovery-os-install.sh verify` accepts a rebuild by (bd
@@ -595,6 +597,39 @@ pub fn boot_warning(os: &RecoveryOs) -> Option<String> {
          metal or in the update VM",
         at_boot.reasons.join("; ")
     ))
+}
+
+/// The warning that a drive's ESP was not read, another program's mount of it
+/// being held. `check_recovery_os` in `scripts/backup-run.sh` knows it by its
+/// first words, and `tests/test_recovery_os.sh` reads this line for it.
+const ESP_NOT_READ_WARNING: &str =
+    "the ESP was not read: another program holds its mount (see the ESP row)";
+
+/// One reason per kind of warning among `warnings`, for the one-line detail
+/// of a run: a boot warning's names btrbk, the ESP's names the ESP, and one of
+/// neither kind points at its row (bd DAS-Backup-Manager-eg4j.22).
+fn warning_kinds<'a>(warnings: impl Iterator<Item = &'a String>) -> Vec<&'static str> {
+    let (mut boot, mut esp, mut other) = (false, false, false);
+    for w in warnings {
+        if ["btrbk will run ", "btrbk may run "]
+            .iter()
+            .any(|p| w.starts_with(p))
+        {
+            boot = true;
+        } else if w.starts_with("the ESP was not read") {
+            esp = true;
+        } else {
+            other = true;
+        }
+    }
+    [
+        (boot, "btrbk may run at boot"),
+        (esp, "its ESP was not read: see the ESP row"),
+        (other, "it has a warning: see WARNING"),
+    ]
+    .into_iter()
+    .filter_map(|(found, why)| found.then_some(why))
+    .collect()
 }
 
 fn unquote(v: &str) -> &str {
@@ -1005,8 +1040,9 @@ pub struct Assessment {
     pub stale: bool,
     /// Why it is stale; empty exactly when it is current.
     pub reasons: Vec<String>,
-    /// What to look at before booting it, whatever its age: [`boot_warning`].
-    /// A warning does not make it stale.
+    /// What to look at whatever its age: a [`boot_warning`], and that its ESP
+    /// was not read because another program holds it. A warning does not make
+    /// it stale.
     pub warnings: Vec<String>,
     /// What would stop that OS's boot: an `etc/fstab` entry naming a
     /// partition this drive does not have ([`fstab_problems`]; bd
@@ -1613,11 +1649,7 @@ pub fn status_noting_until(
                             // DAS-Backup-Manager-eg4j.19); a key not
                             // configured stays a said row.
                             if why.contains(crate::mount::ESP_HELD) {
-                                assessment.warnings.push(
-                                    "the ESP was not read: another program holds its mount \
-                                     (see the ESP row)"
-                                        .to_string(),
-                                );
+                                assessment.warnings.push(ESP_NOT_READ_WARNING.to_string());
                             }
                             assessment.esp = Some(format!("not checked: {why}"));
                         }
@@ -2003,8 +2035,8 @@ pub fn format_epoch_utc(epoch: i64) -> String {
 pub struct RecoveryHealth {
     /// One summary line per mirror target.
     pub lines: Vec<String>,
-    /// Stale, unreadable or never-checked drives, and every [`boot_warning`];
-    /// these make health WARNING.
+    /// Stale, unreadable or never-checked drives, and every warning of a
+    /// reading; these make health WARNING.
     pub warnings: Vec<String>,
 }
 
@@ -2443,9 +2475,7 @@ pub fn classify(entries: &[DriveEntry], state_error: Option<&str>) -> (RecordSta
         if assessments().any(|a| a.stale) {
             why.push("stale");
         }
-        if assessments().any(|a| !a.warnings.is_empty()) {
-            why.push("btrbk may run at boot");
-        }
+        why.extend(warning_kinds(assessments().flat_map(|a| &a.warnings)));
         if assessments().any(|a| !a.boot_problems.is_empty()) {
             why.push("its boot may stop: see BOOT PROBLEM");
         }
@@ -2612,7 +2642,8 @@ pub fn record(cfg: &Config, state_file: &Path, note: &mut dyn FnMut(String)) -> 
 /// One drive as JSON: `status` is `current`, `stale`, `unreadable` or
 /// `not_mounted`; `mount_uuid` is [`DriveEntry::mount_uuid`]; `os` and
 /// `assessment` are null unless it was inspected. A
-/// boot warning is in `assessment.warnings` and leaves `status` as it is.
+/// warning (a [`boot_warning`], or that the ESP was not read) is in
+/// `assessment.warnings` and leaves `status` as it is.
 pub fn entry_json(entry: &DriveEntry) -> serde_json::Value {
     let (status, os, assessment, error) = match &entry.report {
         DriveReport::NotMounted => ("not_mounted", None, None, None),
@@ -4790,7 +4821,15 @@ mod tests {
             a3.warnings
         );
         assert!(a3.boot_problems.is_empty());
-        assert_eq!(classify(&entries, None).0, RecordStatus::Warn);
+        // Its one-line reason names the ESP, not btrbk (bd
+        // DAS-Backup-Manager-eg4j.22).
+        assert_eq!(
+            classify(&entries, None),
+            (
+                RecordStatus::Warn,
+                "its ESP was not read: see the ESP row — see RECOVERY OS in the report".to_string()
+            )
+        );
         assert!(
             format_section(&entries, &current_host()).contains("pid 300 kate holds it"),
             "{}",
@@ -6749,6 +6788,22 @@ mod tests {
         for l in health.lines.iter().chain(&health.warnings) {
             clean("health", l);
         }
+    }
+
+    #[test]
+    fn each_kind_of_warning_has_its_own_reason_and_an_unknown_one_is_never_btrbks() {
+        let all: Vec<String> = [WILL_RUN, ESP_NOT_READ_WARNING, "btrbk is new here"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            warning_kinds(all.iter()),
+            [
+                "btrbk may run at boot",
+                "its ESP was not read: see the ESP row",
+                "it has a warning: see WARNING"
+            ]
+        );
+        assert!(warning_kinds([].iter()).is_empty());
     }
 
     #[test]

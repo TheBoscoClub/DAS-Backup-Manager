@@ -1,9 +1,12 @@
 #!/bin/bash
 # backup-run.sh - Run btrbk backup to DAS drives (config-driven)
-# Version: 4.28.1
+# Version: 4.28.2
 # Date: 2026-11-27
 #
 # Features:
+#   - The recovery-OS check's one-line reason names what each WARNING row is
+#     about: btrbk at boot, or an ESP that was not read (v4.28.2, bd
+#     DAS-Backup-Manager-eg4j.22).
 #   - A df that fails while record_growth reads a target costs that reading,
 #     never the run (v4.28.1, bd DAS-Backup-Manager-3gzs.15).
 #   - growth.log lines carry the target's capacity as a 4th field (v4.28.0, bd
@@ -2349,11 +2352,13 @@ check_recovery_os() {
     # Which drives were not looked at, whether any was, and what an exit 1
     # was for: read from the section the command printed (awk exits 0 on no
     # match).
-    local not_mounted inspected stale warned boot_problems suffix="" why=""
+    local not_mounted inspected stale warned boot_warned esp_warned boot_problems suffix="" why=""
     not_mounted="$(awk '/^  .*  not mounted$/ { sub(/^  /, ""); sub(/  not mounted$/, ""); printf "%s%s", sep, $0; sep = ", " }' <<<"$RECOVERY_OS_REPORT")"
     inspected="$(awk '/^    Result  / { n++ } END { print n + 0 }' <<<"$RECOVERY_OS_REPORT")"
     stale="$(awk '/^    Result  +STALE/ { n++ } END { print n + 0 }' <<<"$RECOVERY_OS_REPORT")"
     warned="$(awk '/^    WARNING  / { n++ } END { print n + 0 }' <<<"$RECOVERY_OS_REPORT")"
+    boot_warned="$(awk '/^    WARNING  +btrbk (will|may) run / { n++ } END { print n + 0 }' <<<"$RECOVERY_OS_REPORT")"
+    esp_warned="$(awk '/^    WARNING  +the ESP was not read/ { n++ } END { print n + 0 }' <<<"$RECOVERY_OS_REPORT")"
     boot_problems="$(awk '/^    BOOT PROBLEM  / { n++ } END { print n + 0 }' <<<"$RECOVERY_OS_REPORT")"
     if [[ -n "$not_mounted" ]]; then
         suffix="; not mounted: $not_mounted"
@@ -2368,16 +2373,26 @@ check_recovery_os() {
             fi
             ;;
         1)
-            # Exit 1 is "needs attention": a stale OS, a WARNING row (btrbk
-            # may run when that OS boots), or both. A section that shows
-            # neither still warns, without claiming which.
+            # Exit 1 is "needs attention": a stale OS, a WARNING row, or both.
+            # Each kind of WARNING has its own words: btrbk may run when that
+            # OS boots, or its ESP was not read (recovery_os.rs,
+            # warning_kinds; bd DAS-Backup-Manager-eg4j.22). A section that
+            # shows neither still warns, without claiming which.
             if (( stale > 0 )); then
                 why="stale"
                 log_warn "A recovery OS is behind the host — see RECOVERY OS in the report"
             fi
-            if (( warned > 0 )); then
+            if (( boot_warned > 0 )); then
                 why="${why:+$why; }btrbk may run at boot"
                 log_warn "btrbk may run when a recovery OS boots — see RECOVERY OS in the report"
+            fi
+            if (( esp_warned > 0 )); then
+                why="${why:+$why; }its ESP was not read: see the ESP row"
+                log_warn "A recovery OS's ESP was not read — see the ESP row in RECOVERY OS in the report"
+            fi
+            if (( warned > boot_warned + esp_warned )); then
+                why="${why:+$why; }it has a warning: see WARNING"
+                log_warn "A recovery OS has a warning — see WARNING in RECOVERY OS in the report"
             fi
             # A BOOT PROBLEM row: its fstab names a partition the drive does
             # not have (bd DAS-Backup-Manager-ac82), or its ESP lacks a file a
@@ -4888,7 +4903,7 @@ RESULT
   $overall_status  ($n_ops operations: $n_fail FAIL, $n_warn WARN, $((n_ops - n_fail - n_warn)) OK or not applicable)
 
 ===============================================================
-  backup-run.sh v4.28.1
+  backup-run.sh v4.28.2
   Next scheduled: $(next_scheduled)
 ===============================================================
 REPORT

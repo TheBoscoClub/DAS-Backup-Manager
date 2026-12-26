@@ -232,6 +232,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A recovery drive whose ESP was not read no longer warns "btrbk may run at boot"** (`backup-run.sh` 4.28.2, bd `DAS-Backup-Manager-eg4j.22`): the one-line reason names each kind of warning, so an ESP another program holds reads `its ESP was not read: see the ESP row`, in the nightly and in `btrdasd backup run`
+
 - **A name read from a recovery drive cannot forge a report row** (bd `DAS-Backup-Manager-7jk`): kernel, package, unit and cron file names, and the reasons built from them, are printed with every control character as `?` — the `RECOVERY OS` section, `btrdasd health`, `btrdasd doctor`, the run's Recovery OS detail and the GUI's unattended-session reason; `--json` keeps them as they are, escaped by JSON
 
 - **Boot verdict no longer crashes on deeply nested commands** (bd `DAS-Backup-Manager-eg4j.26`): more than eight commands inside one another on a line read "may", and braces and globs expand without recursion

@@ -198,6 +198,29 @@ printf 'RECOVERY OS\n  A  (/mnt/a/@)\n    ESP                 not checked: no `e
 rc=0; check_recovery_os run || rc=$?
 check "esp not checked: OK" "${OP_STATUS[recovery_os]}" "OK"
 
+# --- a warning about the ESP is not one about btrbk (bd DAS-Backup-Manager-eg4j.22)
+# Read from the text the command prints for it, so a rewording shows here.
+esp_warning="$(sed -n '/^const ESP_NOT_READ_WARNING: /{n;s/^ *"\(.*\)";$/\1/p}' "${SCRIPT%/scripts/*}/indexer/src/recovery_os.rs")"
+check "esp warning: its text was found in the source" "$([[ -n "$esp_warning" ]] && echo yes)" "yes"
+reset
+printf 'RECOVERY OS\n  A  (/mnt/a/@)\n    WARNING             %s\n    ESP                 not checked: x\n    Result              current\n' \
+    "$esp_warning" >"$WORK/out"; echo 1 >"$WORK/rc"
+check_recovery_os run
+check "esp warning: WARN" "${OP_STATUS[recovery_os]}" "WARN"
+check "esp warning: detail names the ESP, not btrbk" "${OP_STATUS[recovery_os_detail]}" \
+    "its ESP was not read: see the ESP row — see RECOVERY OS in the report"
+check "esp warning: logged once, naming the ESP" "$(grep '^WARN: ' "$WORK/log")" \
+    "WARN: A recovery OS's ESP was not read — see the ESP row in RECOVERY OS in the report"
+
+# Both kinds, one drive each: both said. A WARNING of a kind this script does
+# not know is never called btrbk's.
+reset
+printf 'RECOVERY OS\n  A  (/mnt/a/@)\n    WARNING             %s\n    Result              current\n  B  (/mnt/b/@)\n    WARNING             %s\n    WARNING             something else\n    Result              current\n' \
+    "$boot_warning" "$esp_warning" >"$WORK/out"; echo 1 >"$WORK/rc"
+check_recovery_os run
+check "each kind of warning: all in the detail" "${OP_STATUS[recovery_os_detail]}" \
+    "btrbk may run at boot; its ESP was not read: see the ESP row; it has a warning: see WARNING — see RECOVERY OS in the report"
+
 # Stale and warned at once: both said, in that order, one log line each.
 reset
 printf 'RECOVERY OS\n  A  (/mnt/a/@)\n    WARNING             %s\n    Result              STALE — x\n  B  not mounted\n' \
