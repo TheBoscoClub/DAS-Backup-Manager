@@ -234,6 +234,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `tmpfiles.d` line below a tree a `C` line copies no longer reads a false "no"** (bd `DAS-Backup-Manager-eg4j.35`): the copied tree may hold a link into `/run`, so nothing under `/run` is taken as declared unless the tree is on the drive and holds no link, as every stock one does
+
 - **The recorded enabled units name a unit enabled through an alias** (bd `DAS-Backup-Manager-7a3p`): a display manager, enabled only by `etc/systemd/system/display-manager.service`, was missing from `os.enabled_units`; it is now listed as `sddm.service`, and a unit wanted by an alias's name is listed by its own. The boot verdict and the guest agent's "starts at boot" still count only what starts a unit
 
 - **A recovery drive whose ESP was not read no longer warns "btrbk may run at boot"** (`backup-run.sh` 4.28.2, bd `DAS-Backup-Manager-eg4j.22`): the one-line reason names each kind of warning, so an ESP another program holds reads `its ESP was not read: see the ESP row`, in the nightly and in `btrdasd backup run`

@@ -14018,6 +14018,52 @@ mod tests {
         assert!(wrong.is_empty(), "read as no: {wrong:?}");
     }
 
+    /// `C` copies a tree with its links (bd DAS-Backup-Manager-eg4j.35).
+    #[test]
+    fn a_line_below_a_copied_tree_that_may_hold_a_link_leaves_everything_to_that_os() {
+        let append = "- - - - btrbk snapshot\\n";
+        let verdicts = |lines: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            declared_job_and(root, lines);
+            write(root, "usr/share/plain/sub/conf", "x\n");
+            write(root, "usr/share/factory/etc/pam.d/other", "x\n");
+            write(root, "usr/share/linked/conf", "x\n");
+            link(root, "usr/share/linked/sub", "/run");
+            link(root, "usr/share/factory/etc/linked", "/run");
+            link(root, "usr/share/file", "/run/job");
+            verdict_of(root).0
+        };
+        let wrong: Vec<String> = [
+            format!("C /etc/d - - - - /usr/share/linked\nw+ /etc/d/sub/job {append}"),
+            format!("C+ /etc/d - - - - /usr/share/linked\nw+ /etc/d/*/job {append}"),
+            // The factory's tree, when the line names none; it is a link.
+            format!("C /etc/linked\nw+ /etc/linked/job {append}"),
+            format!("C /etc/linked - - - - -\nw+ /etc/linked/job {append}"),
+            // The copy itself is a link, written through.
+            format!("C /etc/f - - - - /usr/share/file\nw+ /etc/f {append}"),
+            // A tree that cannot be told: not here, a specifier, under /run.
+            format!("C /etc/d - - - - /usr/share/gone\nw+ /etc/d/sub/job {append}"),
+            format!("C /etc/d - - - - /usr/share/%m\nw+ /etc/d/sub/job {append}"),
+            format!("C /etc/d - - - - /run/plain\nw+ /etc/d/sub/job {append}"),
+            // Whichever line comes first.
+            format!("w+ /etc/d/sub/job {append}\nC /etc/d - - - - /usr/share/linked"),
+        ]
+        .into_iter()
+        .filter(|lines| verdicts(lines) != BootVerdict::May)
+        .collect();
+        assert!(wrong.is_empty(), "read as no: {wrong:#?}");
+        // A tree with no link in it, as every stock one is, and a linked one
+        // with nothing below it: declared as before.
+        for lines in [
+            "C! /etc/pam.d\nC /etc/pam.d/sshd\nC! /etc/pam.d/other - - - - /usr/share/plain/sub/conf",
+            "C /etc/d - - - - /usr/share/plain\nd /etc/d/sub/more 0755",
+            "C /etc/d - - - - /usr/share/linked\nd /etc/dd 0755",
+        ] {
+            assert_eq!(verdicts(lines), BootVerdict::No, "{lines}");
+        }
+    }
+
     #[test]
     fn lines_with_no_link_on_their_path_leave_it_declared_whatever_their_type() {
         let dir = tempfile::tempdir().unwrap();
