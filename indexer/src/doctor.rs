@@ -3094,4 +3094,34 @@ The old -c CLASS and -n CDATA options were removed, use ionice\n";
         assert!(text.contains("DRIFT DETECTED"), "{text}");
         assert!(!format_report(&ran()).contains("SCRUB TOOL"));
     }
+
+    #[test]
+    fn a_raid_record_or_a_left_mount_row_appears_only_with_that_finding() {
+        let names = |r: &DriftReport| -> Vec<(&str, &str, String)> {
+            result_rows(r)
+                .into_iter()
+                .filter(|c| c.name == "RAID-1 targets" || c.name == "Left mounted")
+                .map(|c| (c.name, c.status, c.text))
+                .collect()
+        };
+        assert_eq!(names(&ran()), vec![]);
+
+        let mut r = ran();
+        r.raid_records = vec![RaidFinding {
+            label: "pair".into(),
+            status: "DEGRADED",
+            detail: "d".into(),
+        }];
+        assert_eq!(
+            names(&r),
+            vec![("RAID-1 targets", "DRIFT", "1 with a finding".to_string())]
+        );
+
+        let mut r = ran();
+        r.left_mounted = vec!["/.vol".into()];
+        assert_eq!(
+            names(&r),
+            vec![("Left mounted", "FAIL", "1 not unmounted".to_string())]
+        );
+    }
 }

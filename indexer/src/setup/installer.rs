@@ -7959,4 +7959,31 @@ auth = "starttls""#,
             "the other writer's change stands"
         );
     }
+
+    /// `check` hands every report line to its caller, and a configuration it
+    /// cannot read as TOML is an error, not a finished check.
+    #[test]
+    fn check_with_says_its_report_and_fails_on_an_unparsable_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let manifest = dir.path().join("manifest");
+        let probes = CheckProbes {
+            relay_up: &|_| false,
+            export_db: &|| Err("not read".to_string()),
+            io_rule: &|| Err("not read".to_string()),
+            active_scheduler: &|_| Err("not read".to_string()),
+            scrub_unit: &|| Err("not read".to_string()),
+            dependencies: &|_| Vec::new(),
+        };
+        let mut said = Vec::new();
+
+        check_with(&config, &manifest, &probes, &mut |l| said.push(l)).unwrap();
+        assert!(
+            said.iter().any(|l| l.contains("Config not found")),
+            "{said:?}"
+        );
+
+        std::fs::write(&config, "not = [toml").unwrap();
+        assert!(check_with(&config, &manifest, &probes, &mut |_| {}).is_err());
+    }
 }
