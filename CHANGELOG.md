@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A backup target's filesystem block in the local recovery documents** (bd `DAS-Backup-Manager-riwa.2`): `btrdasd:filesystem target=<label>` holds a target's devices, UUID, profiles and usage, as `volume=` does for a source volume
   - `btrdasd docs refresh` never mounts, unmounts or scans for it: the target is read only while already mounted at its mount point with its `mount_uuid`; otherwise the block is left as it is (a `not read` line says so), and a block never read holds a `[FILL IN: …]` blank
-  - The scheduled run refreshes before it mounts its targets, so these blocks are filled only by a refresh run while the target is mounted
+  - `backup-run.sh` (4.29.0) refreshes once its targets are mounted and verified, still before btrbk, so every scheduled run fills these blocks; a run that aborts at the targets refreshes no document
   - A missing device that `btrfs` reports with size 0 reads `unknown`, not `0 GiB`
 
 - **The recovery OS reading names that OS's systemd version** (bd `DAS-Backup-Manager-mrx5`): a `systemd` row in the `RECOVERY OS` section and `os.systemd_version` in `--json` and the record, since what a boot starts depends on it; an older record loads with it unknown, and the record's schema version is unchanged

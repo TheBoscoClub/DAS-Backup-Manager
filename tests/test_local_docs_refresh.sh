@@ -84,5 +84,10 @@ rc=0
 refresh_local_docs real || rc=$?
 check "a failure never stops the run" "$rc" "0"
 
+# A target's filesystem block is read only while that target is mounted, and
+# btrbk's root snapshot carries the text (bd DAS-Backup-Manager-riwa.2).
+order=$(sed -n '/^main() {/,/^}/p' "$SCRIPT" | grep -oE '^    (verify_targets_before_btrbk|refresh_local_docs|run_btrbk)\b' | tr -d ' ' | tr '\n' ' ')
+check "main: after the targets are verified, before btrbk" "$order" "verify_targets_before_btrbk refresh_local_docs run_btrbk "
+
 echo "local docs refresh: $pass passed, $fail failed"
 [[ $fail -eq 0 ]]

@@ -2115,8 +2115,8 @@ line is printed; a block never read holds a
 blank. Another filesystem there, a target with no
 .B mount_uuid
 or an unknown label refuses the document, as does such a block in a template. The
-scheduled backup run refreshes before it mounts its targets, so it does not
-update these blocks. A directory that does not
+scheduled backup run refreshes once its targets are mounted, so it keeps
+these blocks current. A directory that does not
 exist has no documents. Exit 0: done (or, with
 .BR \-\-check ,
 all current); 1:
