@@ -23,7 +23,7 @@
 //!   a line about `/run` that cannot be parsed, declares nothing at all;
 //! - exactly one line names it, of type `f`, `f+` (a file, its argument the
 //!   content) or `d` (a directory), with at most the modifiers `+`, `-` and
-//!   `!`;
+//!   `!`; a file may have one `w+` line besides, its text appended;
 //! - no line of another type names a parent of it, and no line with a glob
 //!   matches it or a parent;
 //! - no `%` specifier is in its line (`%t` is `/run`), no `..` in a path, no
