@@ -22,7 +22,10 @@
 //! block's kind (`<!-- /btrdasd:subvolume-table -->`). A third,
 //! `btrdasd:filesystem volume=<path>`, holds that filesystem's devices,
 //! profiles and usage in whole GiB (bd DAS-Backup-Manager-riwa.2): see
-//! [`render_filesystem`].
+//! [`render_filesystem`]. With `target=<label>` in place of `volume=`, it
+//! holds a backup target's: read only while the target is mounted at its
+//! configured mount point with its configured UUID, never mounted for it, and
+//! the block is kept as it stands while it is not.
 //!
 //! Fails closed: a file whose markers do not pair (an open with no close, an
 //! open inside another, a close with no open), name an unknown attribute or
@@ -32,13 +35,13 @@
 //! directory are read; a symlink is refused, never followed.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::btrbk_conf::{resolve_snapshot_names, source_subdir, source_targets};
-use crate::config::Config;
+use crate::config::{Config, Target};
 use crate::fsutil::CommandRunner;
 
 /// Every block marker opens with this; the word after it is the block's kind.
@@ -75,12 +78,13 @@ impl Kind {
             Kind::Filesystem => "filesystem",
         }
     }
-    /// The attributes it takes, the required one first.
+    /// The attributes it takes, the required one first (a filesystem block
+    /// requires exactly one of its two).
     fn attributes(self) -> &'static [&'static str] {
         match self {
             Kind::List => &["source", "under"],
             Kind::Table => &["volume", "under", "level"],
-            Kind::Filesystem => &["volume"],
+            Kind::Filesystem => &["volume", "target"],
         }
     }
     fn close(self) -> String {
@@ -101,11 +105,18 @@ pub struct Mount {
 /// What a probe runs: a command line to its stdout, or why not.
 type Runner<'a> = Box<dyn Fn(&[&str]) -> Result<String, String> + 'a>;
 
+/// Whether a target is mounted and is the configured one: `Ok(false)` not
+/// mounted, `Err` something else is there or it cannot be told.
+type TargetCheck<'a> = Box<dyn Fn(&Target) -> Result<bool, String> + 'a>;
+
 /// The read-only commands a refresh may run, each run at most once and
-/// only when a document needs what it prints. The one seam: tests answer
-/// each command line with fixture text.
+/// only when a document needs what it prints. The seams: tests answer each
+/// command line with fixture text, and say which targets are mounted.
 pub struct Probe<'a> {
     run: Runner<'a>,
+    target: TargetCheck<'a>,
+    /// What was not read, for the caller to say.
+    notes: RefCell<BTreeSet<String>>,
     got: RefCell<BTreeMap<Vec<String>, Result<String, String>>>,
 }
 
@@ -123,8 +134,19 @@ impl<'a> Probe<'a> {
     pub fn new(run: impl Fn(&[&str]) -> Result<String, String> + 'a) -> Self {
         Probe {
             run: Box::new(run),
+            target: Box::new(|_| Err("this probe cannot tell whether a target is mounted".into())),
+            notes: RefCell::new(BTreeSet::new()),
             got: RefCell::new(BTreeMap::new()),
         }
+    }
+    /// The same probe, asking `check` whether a target is mounted.
+    fn with_target_check(mut self, check: impl Fn(&Target) -> Result<bool, String> + 'a) -> Self {
+        self.target = Box::new(check);
+        self
+    }
+    /// The target blocks left as they were because their target is not mounted.
+    pub fn notes(&self) -> Vec<String> {
+        self.notes.borrow().iter().cloned().collect()
     }
     /// This host, through `runner`: the command's stdout when it exits 0.
     pub fn system(runner: &'a dyn CommandRunner) -> Self {
@@ -142,6 +164,7 @@ impl<'a> Probe<'a> {
             }
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         })
+        .with_target_check(crate::mount::target_mounted_on_host)
     }
     fn output(&self, argv: &[&str]) -> Result<String, String> {
         let key: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
@@ -299,20 +322,27 @@ fn marker(line: &str) -> Result<(Kind, BTreeMap<String, String>), String> {
         }
     }
     let required = allowed[0];
-    if !attrs.contains_key(required) {
+    if kind == Kind::Filesystem {
+        if attrs.contains_key("volume") == attrs.contains_key("target") {
+            return Err(format!("{line:?}: name one of volume= or target="));
+        }
+    } else if !attrs.contains_key(required) {
         return Err(format!("{line:?}: no {required}= named"));
     }
     Ok((kind, attrs))
 }
 
-/// The current text for one block.
+/// The current text for one block; `None` keeps what stands there.
 fn fill(
     config: &Config,
     kind: Kind,
     attrs: &BTreeMap<String, String>,
     probe: &Probe,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let under = attrs.get("under").map(String::as_str);
+    if let Some(label) = attrs.get("target") {
+        return render_target(config, label, probe);
+    }
     match kind {
         Kind::List => render(config, &attrs["source"], under),
         Kind::Table => {
@@ -325,19 +355,83 @@ fn fill(
         }
         Kind::Filesystem => render_filesystem(config, &attrs["volume"], probe),
     }
+    .map(Some)
+}
+
+/// What a never-read target block says.
+fn not_read(label: &str) -> String {
+    format!("[FILL IN: filesystem of target {label}, not read yet]\n")
+}
+
+/// A backup target's filesystem block (bd DAS-Backup-Manager-riwa.2): read
+/// only while the target is mounted at its configured mount point with its
+/// configured `mount_uuid`; nothing is mounted, unmounted or scanned for it.
+/// Not mounted: `None`, the block is kept.
+fn render_target(config: &Config, label: &str, probe: &Probe) -> Result<Option<String>, String> {
+    let target = config
+        .targets
+        .iter()
+        .find(|t| t.label == label)
+        .ok_or_else(|| format!("the configuration has no target labelled {label:?}"))?;
+    let uuid = target
+        .mount_uuid
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| {
+            format!("target {label:?} has no mount_uuid, so its filesystem cannot be checked")
+        })?;
+    if !(probe.target)(target).map_err(|e| format!("target {label:?}: {e}"))? {
+        probe.notes.borrow_mut().insert(format!(
+            "target {label:?} is not mounted: its filesystem blocks are left as they were"
+        ));
+        return Ok(None);
+    }
+    let mut out = describe_filesystem(&target.mount, uuid, probe)?;
+    out.push_str("Read while the target was mounted; left unchanged while it is not.\n");
+    Ok(Some(out))
+}
+
+/// What a block's close writes between its markers.
+enum Body {
+    New(String),
+    /// What stands there, or `blank` when nothing does.
+    Keep {
+        blank: String,
+    },
 }
 
 /// `text` with every marked block filled from `config` (and, for a table,
 /// `mounts`); `Ok(None)` when nothing would change.
 pub fn refreshed(config: &Config, text: &str, probe: &Probe) -> Result<Option<String>, String> {
+    refreshed_text(config, text, probe, true)
+}
+
+/// [`refreshed`] for text that is not the document on disk (a rendered
+/// template): a target block is refused, since keeping it would put the
+/// template's body over the document's last read figures.
+pub(crate) fn refreshed_template(
+    config: &Config,
+    text: &str,
+    probe: &Probe,
+) -> Result<Option<String>, String> {
+    refreshed_text(config, text, probe, false)
+}
+
+fn refreshed_text(
+    config: &Config,
+    text: &str,
+    probe: &Probe,
+    targets: bool,
+) -> Result<Option<String>, String> {
     let mut out = String::with_capacity(text.len());
     let mut fence: Option<char> = None;
-    // The open line's number, its kind and the block's new text, while inside one.
-    let mut block: Option<(usize, Kind, String)> = None;
+    // While inside a block: the open line's number, its kind, the block's new
+    // text and the old text read so far.
+    let mut block: Option<(usize, Kind, Body, String)> = None;
     for (i, line) in text.split_inclusive('\n').enumerate() {
         let n = i + 1;
         let t = line.trim();
-        if let Some((at, kind, new)) = &block {
+        if let Some((at, kind, body, old)) = &mut block {
             if t.starts_with(PREFIX) {
                 return Err(format!(
                     "line {n}: a marker opens inside another (line {at})"
@@ -350,9 +444,16 @@ pub fn refreshed(config: &Config, text: &str, probe: &Probe) -> Result<Option<St
                         kind.close()
                     ));
                 }
-                out.push_str(new);
+                match body {
+                    Body::New(new) => out.push_str(new),
+                    // Never read: a visible blank, never an empty block.
+                    Body::Keep { blank } if old.trim().is_empty() => out.push_str(blank),
+                    Body::Keep { .. } => out.push_str(old),
+                }
                 out.push_str(line);
                 block = None;
+            } else {
+                old.push_str(line);
             }
             continue;
         }
@@ -367,16 +468,27 @@ pub fn refreshed(config: &Config, text: &str, probe: &Probe) -> Result<Option<St
             fence = t.chars().next();
         } else if t.starts_with(PREFIX) {
             let (kind, attrs) = marker(t).map_err(|e| format!("line {n}: {e}"))?;
+            if !targets && attrs.contains_key("target") {
+                return Err(format!(
+                    "line {n}: a template cannot hold a target= block; put it in a document of your own"
+                ));
+            }
             let body = fill(config, kind, &attrs, probe).map_err(|e| format!("line {n}: {e}"))?;
             let eol = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
-            let body: String = body.lines().map(|l| format!("{l}{eol}")).collect();
-            block = Some((n, kind, body));
+            let ended = |b: String| b.lines().map(|l| format!("{l}{eol}")).collect::<String>();
+            let body = match body {
+                Some(new) => Body::New(ended(new)),
+                None => Body::Keep {
+                    blank: ended(not_read(&attrs["target"])),
+                },
+            };
+            block = Some((n, kind, body, String::new()));
         } else if t.starts_with(CLOSE_PREFIX) {
             return Err(format!("line {n}: a closing marker with no opening one"));
         }
         out.push_str(line);
     }
-    if let Some((at, kind, _)) = block {
+    if let Some((at, kind, ..)) = block {
         return Err(format!(
             "line {at}: a marker with no closing {}",
             kind.close()
@@ -535,6 +647,12 @@ fn render_filesystem(config: &Config, volume: &str, probe: &Probe) -> Result<Str
             ));
         }
     };
+    describe_filesystem(volume, uuid, probe)
+}
+
+/// The devices, label and usage of the filesystem mounted at `volume`, which
+/// must be `uuid`.
+fn describe_filesystem(volume: &str, uuid: &str, probe: &Probe) -> Result<String, String> {
     let show = probe.output(&["btrfs", "filesystem", "show", "--raw", volume])?;
     let (label, found, devices) = parse_show(&show)?;
     if !found.eq_ignore_ascii_case(uuid) {
@@ -574,8 +692,8 @@ fn render_filesystem(config: &Config, volume: &str, probe: &Probe) -> Result<Str
             serial.map_or("unknown".into(), |s| format!("`{}`", cell(&s))),
             cell(&model.unwrap_or_else(|| "unknown".into())),
             cell(&now),
-            gib(d.size),
-            gib(d.used)
+            d.figure(d.size),
+            d.figure(d.used)
         ));
     }
     out.push_str(&format!(
@@ -639,6 +757,17 @@ struct ShowDevice {
     size: u64,
     used: u64,
     path: String,
+}
+
+impl ShowDevice {
+    /// One of its sizes; an absent device's 0 is unread, not empty.
+    fn figure(&self, bytes: u64) -> String {
+        if self.path == "missing" && bytes == 0 {
+            "unknown".into()
+        } else {
+            gib(bytes)
+        }
+    }
 }
 
 /// `btrfs filesystem show --raw`: the label (`none` → `None`), the UUID and
@@ -776,13 +905,7 @@ pub fn refresh_dir(
     write: bool,
     probe: &Probe,
 ) -> Result<Vec<DocReport>, String> {
-    refresh_dir_except(
-        config,
-        dir,
-        write,
-        probe,
-        &std::collections::BTreeSet::new(),
-    )
+    refresh_dir_except(config, dir, write, probe, &BTreeSet::new())
 }
 
 /// [`refresh_dir`] leaving the named files alone (the rendered guides, which
@@ -792,7 +915,7 @@ pub(crate) fn refresh_dir_except(
     dir: &Path,
     write: bool,
     probe: &Probe,
-    skip: &std::collections::BTreeSet<String>,
+    skip: &BTreeSet<String>,
 ) -> Result<Vec<DocReport>, String> {
     let listing = match fs::read_dir(dir) {
         Ok(l) => l,
@@ -1385,6 +1508,103 @@ Sizes in GiB (2^30 bytes), rounded to the nearest whole GiB, so the text changes
             uuid.starts_with("5EED"),
             "the case is the tool's; the comparison ignores it"
         );
+    }
+
+    const TARGET_UUID: &str = "5eed0002-0000-4000-8000-000000000002";
+
+    /// [`table_config`] with its target `big` identified by UUID.
+    fn target_config() -> Config {
+        let mut c = table_config();
+        c.targets[0].mount_uuid = Some(TARGET_UUID.into());
+        c
+    }
+
+    fn target_doc(body: &str) -> String {
+        format!("<!-- btrdasd:filesystem target=big -->\n{body}<!-- /btrdasd:filesystem -->\n")
+    }
+
+    /// A probe for a target that is not mounted: no command may run.
+    fn unmounted() -> Probe<'static> {
+        no_mounts().with_target_check(|_| Ok(false))
+    }
+
+    #[test]
+    fn a_target_that_is_not_mounted_keeps_its_figures_and_runs_nothing() {
+        let probe = unmounted();
+        let text = target_doc("last  read\n\n");
+        assert_eq!(refreshed(&target_config(), &text, &probe), Ok(None));
+        assert_eq!(probe.notes().len(), 1);
+        assert!(probe.notes()[0].contains("not mounted"));
+    }
+
+    #[test]
+    fn a_target_never_read_is_a_visible_blank_once() {
+        let probe = unmounted();
+        let out = refreshed(&target_config(), &target_doc(""), &probe)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out,
+            target_doc("[FILL IN: filesystem of target big, not read yet]\n")
+        );
+        assert_eq!(refreshed(&target_config(), &out, &probe), Ok(None));
+    }
+
+    #[test]
+    fn a_mounted_target_is_read_at_its_mount_point() {
+        let probe = Probe::new(|argv: &[&str]| match argv {
+            ["btrfs", "filesystem", "show", "--raw", "/mnt/big"] => Ok(format!(
+                "Label: 'big'  uuid: {TARGET_UUID}\n\
+                 \tdevid    1 size 1073741824000 used 536870912000 path /dev/sdx\n"
+            )),
+            ["btrfs", "filesystem", "df", "-b", "/mnt/big"] => {
+                Ok("Data, single: total=2147483648, used=1073741824\n".into())
+            }
+            a if a == LSBLK => {
+                Ok(r#"PATH="/dev/sdx" SERIAL="SERIAL01" PKNAME="" MODEL="M""#.into())
+            }
+            other => Err(format!("unexpected {other:?}")),
+        })
+        .with_target_check(|_| Ok(true));
+        let out = refreshed(&target_config(), &target_doc("old\n"), &probe)
+            .unwrap()
+            .unwrap();
+        assert!(out.contains("| 1 | `SERIAL01` | M | /dev/sdx | 1,000 GiB | 500 GiB |"));
+        assert!(out.contains("| Data | single | 1 GiB | 2 GiB |"), "{out}");
+        assert!(!out.contains("old"));
+        assert!(probe.notes().is_empty());
+    }
+
+    #[test]
+    fn a_target_block_that_cannot_be_vouched_for_is_refused() {
+        let wrong = no_mounts().with_target_check(|_| Err("has filesystem UUID 'other'".into()));
+        let err = refreshed(&target_config(), &target_doc("old\n"), &wrong).unwrap_err();
+        assert!(err.contains("UUID 'other'"), "{err}");
+
+        for (open, want) in [
+            ("target=nope", "no target labelled"),
+            ("target=small", "no mount_uuid"),
+            ("target=big volume=/srv/vol", "one of volume= or target="),
+        ] {
+            let text =
+                format!("<!-- btrdasd:filesystem {open} -->\n<!-- /btrdasd:filesystem -->\n");
+            let err = refreshed(&target_config(), &text, &no_mounts()).unwrap_err();
+            assert!(err.contains(want), "{open}: {err}");
+        }
+
+        let err = refreshed_template(&target_config(), &target_doc(""), &unmounted()).unwrap_err();
+        assert!(err.contains("template"), "{err}");
+    }
+
+    #[test]
+    fn an_absent_device_of_size_zero_is_not_shown_as_zero() {
+        let gone = ShowDevice {
+            devid: 2,
+            size: 0,
+            used: 0,
+            path: "missing".into(),
+        };
+        assert_eq!(gone.figure(gone.size), "unknown");
     }
 
     #[test]

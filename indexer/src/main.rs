@@ -799,7 +799,10 @@ enum DocsAction {
     /// -->` and `<!-- /btrdasd:subvolume-table -->`, filled from config.toml
     /// and the live btrfs mounts (findmnt, read only). A filesystem block
     /// (`btrdasd:filesystem volume=<path>`) holds that volume's devices and
-    /// usage in whole GiB (btrfs filesystem show/df, lsblk; needs root). The
+    /// usage in whole GiB (btrfs filesystem show/df, lsblk; needs root). With
+    /// `target=<label>` in place of `volume=`, it holds a backup target's: read
+    /// only while that target is already mounted with its configured UUID (this
+    /// command never mounts one), and left as it was while it is not. The
     /// installed guide templates (--templates) are rendered into the directory
     /// first: each `{{name}}` is filled from config.toml or a read-only probe,
     /// and one nothing supplies becomes the blank `[FILL IN: name]`. Exit 0: done (or, with --check, all current); 1: --check
@@ -4080,6 +4083,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         DocOutcome::Updated => println!("updated      {p}"),
                         DocOutcome::Refused(why) => println!("REFUSED      {p}: {why}"),
                     }
+                }
+                for note in probe.notes() {
+                    println!("not read     {note}");
                 }
                 Ok(buttered_dasd::local_docs::exit_code(&reports, !check))
             };

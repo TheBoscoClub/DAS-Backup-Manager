@@ -146,7 +146,7 @@ fn render_one(
         Ok(r) => r,
         Err(why) => return DocOutcome::Refused(why),
     };
-    let rendered = match crate::local_docs::refreshed(config, &rendered, probe) {
+    let rendered = match crate::local_docs::refreshed_template(config, &rendered, probe) {
         Ok(Some(filled)) => filled,
         Ok(None) => rendered,
         Err(why) => return DocOutcome::Refused(why),

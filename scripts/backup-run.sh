@@ -1,9 +1,13 @@
 #!/bin/bash
 # backup-run.sh - Run btrbk backup to DAS drives (config-driven)
-# Version: 4.28.2
+# Version: 4.29.0
 # Date: 2026-12-26
 #
 # Features:
+#   - The local recovery documents are refreshed once the targets are mounted
+#     and verified, still before btrbk (v4.29.0, bd DAS-Backup-Manager-riwa.2):
+#     a document may show a target's filesystem, read only while it is mounted.
+#     A run that aborts at the targets refreshes no document.
 #   - The recovery-OS check's one-line reason names what each WARNING row is
 #     about: btrbk at boot, or an ESP that was not read (v4.28.2, bd
 #     DAS-Backup-Manager-eg4j.22).
@@ -4903,7 +4907,7 @@ RESULT
   $overall_status  ($n_ops operations: $n_fail FAIL, $n_warn WARN, $((n_ops - n_fail - n_warn)) OK or not applicable)
 
 ===============================================================
-  backup-run.sh v4.28.2
+  backup-run.sh v4.29.0
   Next scheduled: $(next_scheduled)
 ===============================================================
 REPORT
@@ -5830,13 +5834,15 @@ main() {
     # source mounted and verified, and it reloads the config, so a source it
     # adds gets its snapshot and target directories created below.
     sync_subvolumes "$mode"
-    refresh_local_docs "$mode"
     create_snapshot_dirs
     mount_targets
     # Directories only after verification: never under a path not proven to
     # be the expected DAS filesystem (verification reads mount state only and
     # needs none of them).
     verify_targets_before_btrbk
+    # Here: a document may show a target's filesystem, and the refresh mounts
+    # nothing; before btrbk, for the root snapshot.
+    refresh_local_docs "$mode"
     create_target_dirs
 
     if [[ "$mode" != "dryrun" ]]; then
