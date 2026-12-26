@@ -151,6 +151,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`forget` and `purge` exit 75 when another job holds the lock** (bd `DAS-Backup-Manager-eg4j.28`): they used to exit 0 with nothing deleted; under `--json` the deferral is now JSON
+
+- **walkdir 3.1** (bd `DAS-Backup-Manager-2kb1.24`): the index scan and a snapshot restore open each directory relative to its parent, so a directory swapped for a symbolic link during the walk is not followed
+
 - **GUI: every divider is easy to see** (operator 2026-11-27): the bar above the Progress dock and each splitter handle (sidebar, Browse page, Growth chart) are drawn 6 px wide in the theme's highlight colour, brighter under the pointer, instead of Qt's faint dotted grip; splitter handles say "Drag to resize" (`gui/src/mainwindow.cpp`, `styleDividers`)
 
 - **The boot verdict reads a path on a subvolume of the drive's own filesystem instead of calling it "may"** (bd `DAS-Backup-Manager-3nb`): `recovery_os/boot.rs` still says "may" for anything it cannot show does not run btrbk
@@ -225,6 +229,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `docs/INSTALL.md` no longer says CachyOS's packages need x86-64-v3/v4 for the updater VM's CPU passthrough
 
 ### Fixed
+
+- **`purge` and `forget` name the copies a configuration change hid** (bd `DAS-Backup-Manager-eg4j.28`): after a source's `label`, `target_subdirs` or entries changed, its source copy is reported to delete by hand (`purge` exits 3 and keeps the index record), a copy a failed `purge` recorded is no longer lost from the report, and a target that could not be looked at is named (`not_looked_at` in `--json`)
+
+- **A second snapshot taken in the same minute is indexed** (bd `DAS-Backup-Manager-su1b.36`): btrbk names it `<name>.<stamp>_1`, which neither the index walk nor the health count recognised, so it was sent and never searchable
+
+- **A scrub that finished having read nothing is no longer clean** (bd `DAS-Backup-Manager-nsvh`): it reads `UNPROVEN` (a warning) in `scrub status`, health and the report, takes no last-success age, is scrubbed again on resume and leaves a RAID-1 scrub owed
+
+- **The scrub report names the processes stopped to mount a filesystem** (bd `DAS-Backup-Manager-su1b.32`): a `PROCESSES STOPPED` section with pid, command, user, unit and signal, as the backup report has
+
+- **An interrupted scrub pass shows its real duration** (bd `DAS-Backup-Manager-su1b.35`): taken from the btrfs status record, and `unknown` when that record was not read, never `0m 0s`
+
+- **Boot verdict: three spellings of a program that runs btrbk no longer read "no"** (bd `DAS-Backup-Manager-eg4j.26`): `$'…'` and `$"…"` words, `env` options run together or shortened, and systemd's C-style escapes are decoded as bash, GNU env and systemd decode them; an `env` option it does not know reads "may"
 
 - **`purge` and `forget` delete every copy of a snapshot, not only one target's** (bd `DAS-Backup-Manager-eg4j.27`): only the copy under the target indexed first was deleted, and the index row went with it, so the copies on the other targets stayed on disk and a second run answered `nothing matched`
   - Every copy the index records, and any other in the same place on a mounted target, is deleted and listed with its target and path; a path that is not exactly that snapshot's own place on a verified target is never deleted
