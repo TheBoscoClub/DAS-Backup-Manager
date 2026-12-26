@@ -103,6 +103,7 @@ Edit `config.toml`/`btrbk.conf` between runs: sync rewrites `btrbk.conf` before 
 - **NEVER clear `ro` on a received subvolume** — it permanently destroys the Received UUID.
 - Mutating an already-sent LOCAL parent silently desynchronises source and target.
 - In-place purging of a file is safe only in snapshots that are neither send sources nor received.
+- `btrdasd purge` → deletes the source copy as well as every target's (btrbk re-sends any source snapshot a target lacks); `forget` → targets only; a copy left behind keeps its index record, exit 3 (`forget::delete_copies`, bd `eg4j.27`).
 
 ## Restore Destination Policy (since 0.7.20.0)
 

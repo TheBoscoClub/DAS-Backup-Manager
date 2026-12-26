@@ -958,7 +958,7 @@ This requires a passphrase on every database open (the indexer and `btrdasd-help
 | `expire` | `src/expire.rs` | ~2430 | Expiry of retired subvolumes' backups per target and location, with its safety refusals (`btrdasd subvol expire`) |
 | `static_send` | `src/static_send.rs` | ~2300 | Static subvolumes: planner (identity rule, incremental parent, series) and executor behind the `CommandRunner` seam, with its two deletes (`btrdasd backup static`) |
 | `fsutil` | `src/fsutil.rs` | ~1260 | Atomic file replacement and the `CommandRunner` seam for host commands |
-| `forget` | `src/forget.rs` | ~460 | Snapshot selection and deletion for `forget` / `purge`, with a live-series guard |
+| `forget` | `src/forget.rs` | ~800 | Snapshot selection for `forget` / `purge` with a live-series guard, deletion of every copy on the targets (and, for `purge`, the source), and the index records of the copies that remain |
 | `health` | `src/health.rs` | ~2250 | Drive health (SMART), mountpoint checks, serial→device resolution, scrub health, recovery OS lines |
 | `holders` | `src/holders.rs` | ~1250 | Who holds a target's filesystem (bd su1b.12): its mounts by member device from mountinfo, each mount's origin (udisks, a `.mount` unit, a hand mount), every process using one (fds by `mnt_id` with their open modes, mappings, cwd, root), and the operator's stop policy: writers never signalled (refused), readers SIGTERM then SIGKILL only for a job that writes under the target (`Job::stops_readers`; any other job refuses, naming them), start time re-read before each signal, a pidfd-based signaller that refuses in test builds |
 | `indexer` | `src/indexer.rs` | ~610 | Snapshot discovery, span logic, walk orchestration |

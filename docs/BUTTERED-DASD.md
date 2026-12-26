@@ -277,11 +277,11 @@ sudo btrdasd subvol coverage list    # Pairs no longer backed up, and the accept
 
 ```bash
 btrdasd forget 'Projects-old-name' --dry-run   # Delete obsolete snapshots whose series name matches
-btrdasd purge '*id_rsa' --dry-run              # Delete every snapshot containing a matching file path
+btrdasd purge '*id_rsa' --dry-run              # List every copy of each snapshot containing a matching file path
 sudo btrdasd reindex --rebuild                 # Discard the index and rebuild it (backup history is kept)
 ```
 
-`forget` refuses a series that `btrbk.conf` still lists as live. `purge` deletes whole snapshots, because a file cannot be removed from inside one; affected series re-send in full on the next backup.
+`forget` refuses a series that `btrbk.conf` still lists as live. `purge` deletes whole snapshots, because a file cannot be removed from inside one. Both delete the copy on every mounted target and list each one with its path; `purge` also deletes the source copy, which btrbk would otherwise send again, while `forget` only names it. A copy that could not be reached or deleted keeps its index record and the command exits 3: run it again once the cause is fixed. `purge` does not touch the live files, a target's boot subvolumes and their archives, or static subvolumes. It ends by saying, per target, whether the next backup of each affected series is incremental or full.
 
 ### Default database path
 

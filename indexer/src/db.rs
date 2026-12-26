@@ -978,6 +978,34 @@ impl Database {
         rows.collect()
     }
 
+    /// Forget the copies of `snapshot_id` at `gone` paths, keeping the
+    /// snapshot and its files. `repoint` becomes the snapshot's own path:
+    /// `reconcile::plan_reconcile` judges a snapshot by that path alone, so a
+    /// row left naming a deleted copy would be pruned on the next walk with
+    /// the records of the copies that remain
+    /// (bd DAS-Backup-Manager-eg4j.27).
+    pub fn drop_snapshot_copies(
+        &self,
+        snapshot_id: i64,
+        gone: &[String],
+        repoint: Option<&str>,
+    ) -> SqlResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for path in gone {
+            tx.execute(
+                "DELETE FROM snapshot_targets WHERE snapshot_id = ?1 AND path = ?2",
+                rusqlite::params![snapshot_id, path],
+            )?;
+        }
+        if let Some(to) = repoint {
+            tx.execute(
+                "UPDATE snapshots SET path = ?2 WHERE id = ?1",
+                rusqlite::params![snapshot_id, to],
+            )?;
+        }
+        tx.commit()
+    }
+
     /// A path of `snapshot_id` that exists on this machine: the preferred
     /// target's copy first (a recovery drive's own, `prefer_root`), then the
     /// primary path the snapshot was indexed from, then every other recorded

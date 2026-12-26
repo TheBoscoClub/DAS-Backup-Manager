@@ -287,10 +287,24 @@ so the guard cannot disagree with reality. Without that file the command exits
 with status 2 rather than proceeding unguarded. A refusal, or a pattern that
 matches nothing, exits 1.
 .PP
-The snapshots are found through the index and deleted with
-.BR "btrfs subvolume delete" ;
-their index rows are then pruned. The targets are mounted for the duration,
-and the command defers (prints
+The snapshots are found through the index. Every copy of each one is deleted
+with
+.BR "btrfs subvolume delete" :
+those the index records and any other found in the same place on a mounted
+target. Each copy is listed with its target and path as
+.BR deleted ,
+.BR "already gone" ,
+.B SKIPPED
+(its target is not mounted, or the path is not certainly that snapshot's) or
+.BR FAILED .
+A copy left on the source is listed as
+.B kept
+and never deleted. A snapshot leaves the index only when no copy was skipped
+or failed; otherwise the records of the remaining copies stay and the command
+exits 3, so running it again finishes the job.
+.PP
+The targets and the source volumes are mounted for the duration, and the
+command defers (prints
 .BR Deferred ,
 exits 0) while the maintenance interlock is held.
 .PP
@@ -311,7 +325,8 @@ for example
 .IR Projects\-old\-name .
 .TP
 .B \-\-dry\-run
-Print the plan without deleting anything.
+List every copy that would be deleted, with its target and path, and delete
+nothing.
 .TP
 .BI \-\-db " PATH"
 Path to SQLite database.
@@ -339,8 +354,22 @@ which permanently destroys the Received UUID that only
 .B btrfs receive
 can set, leaving a subvolume that looks like a valid replica while its content
 may drift. Whole-snapshot deletion is therefore the only sound granularity, and
-purge deletes whole snapshots \(em losing those restore points, and forcing a
-full re-send of the affected series on the next backup.
+purge deletes whole snapshots \(em losing those restore points.
+.PP
+Every copy goes, as for
+.BR forget ,
+and the one on the source as well: btrbk sends each source snapshot a target
+lacks, so one left there would put the content back on the next backup. A
+source copy is deleted only from a source with an entry for that series;
+otherwise it is
+.BR SKIPPED .
+The report ends with what the next backup of each affected series will cost per
+target: incremental while the source and the target still hold one snapshot in
+common, in full when they do not.
+.PP
+.B Not touched:
+the live files (delete them yourself, or the next backup copies them again), a
+target's boot subvolumes and their archives, and static subvolumes.
 .PP
 Unlike
 .BR forget ,
@@ -364,7 +393,8 @@ over the file path within a snapshot (case-sensitive), for example
 Only files the index knows about are matched.
 .TP
 .B \-\-dry\-run
-Print the plan without deleting anything.
+List every copy that would be deleted, with its target and path, and delete
+nothing.
 .TP
 .BI \-\-db " PATH"
 Path to SQLite database.
@@ -4013,6 +4043,9 @@ tell whether one runs nor restart it. This is not a failed install.
 .BR "btrdasd restore file" " and " "restore snapshot" :
 the restore began and some member or step failed; every error is listed, and
 what was restored stays in place.
+.BR "btrdasd forget" " and " purge :
+some copy was skipped or could not be deleted, or the index could not be
+updated; a dry run too, when a copy could not be reached.
 .TP
 .B 75
 .B walk

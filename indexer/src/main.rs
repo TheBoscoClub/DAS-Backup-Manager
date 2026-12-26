@@ -108,113 +108,118 @@ fn deletion_mounter(dry_run: bool) -> DeletionMounter {
     }
 }
 
-/// Prune index rows for snapshots that have disappeared from mounted targets.
+/// Which command [`run_deletion`] runs for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Deletion {
+    Forget,
+    Purge,
+}
+
+/// Shared driver for `forget` and `purge`: lock, mount, select, delete, report.
 ///
-/// Callers MUST invoke this while the targets are mounted — `plan_reconcile`
-/// refuses to prune anything under a root that is not a verified mountpoint, so
-/// calling it with everything unmounted is safe but useless (bd DAS-Backup-Manager-cu8).
-/// Shared driver for `forget` and `purge`: mount, plan, report, delete, prune.
-///
-/// Both commands differ only in how they select snapshots, so selection is the
-/// closure and everything dangerous — the interlock, the dry-run gate, deleting
-/// via `btrfs subvolume delete`, and pruning the index afterwards — is written
-/// once.
+/// Both commands differ in how they select snapshots, so selection is the
+/// closure, and in whether the source copy goes too; everything dangerous is
+/// [`forget::delete_copies`], written once.
 fn run_deletion<F>(
     db: &str,
     config: &Path,
     json: bool,
     dry_run: bool,
-    verb: &str,
+    kind: Deletion,
     select: F,
-) -> Result<(), Box<dyn std::error::Error>>
+) -> Result<Ran, Box<dyn std::error::Error>>
 where
-    F: FnOnce(&[buttered_dasd::db::Snapshot]) -> Result<forget::ForgetPlan, forget::ForgetRefusal>,
+    F: FnOnce(
+        &Database,
+        &[buttered_dasd::db::Snapshot],
+    ) -> rusqlite::Result<Result<forget::ForgetPlan, forget::ForgetRefusal>>,
 {
     let cfg = Config::load(config)?;
+    let verb = match kind {
+        Deletion::Forget => "forget",
+        Deletion::Purge => "purge",
+    };
 
     // Deleting subvolumes on the targets is maintenance: same interlock.
     let locks = match reconcile::try_acquire_locks(&format!("btrdasd {verb}"))? {
         reconcile::LockAttempt::Acquired(locks) => locks,
         reconcile::LockAttempt::Deferred(why) => {
             println!("Deferred — {why}");
-            return Ok(());
+            return Ok(Ran::Done);
         }
     };
 
     let progress = CliProgress;
+    let mut sources = mount::ensure_sources_mounted(&cfg, &progress);
     let mut guard = deletion_mounter(dry_run)(
         &cfg,
         buttered_dasd::raid_guard::Job::Forget,
         &progress,
         locks.maintenance(),
     )?;
-    let database = Database::open(db)?;
 
-    let outcome =
-        (|| -> Result<(forget::ForgetPlan, usize, Vec<String>), Box<dyn std::error::Error>> {
-            let snapshots = database.list_snapshots()?;
-            let plan = match select(&snapshots) {
-                Ok(p) => p,
-                Err(forget::ForgetRefusal::LiveSeries(name)) => {
-                    return Err(format!(
-                        "refusing: the pattern also matches '{name}', a series btrbk is \
+    let outcome = (|| -> Result<
+        (forget::ForgetPlan, forget::DeletionOutcome),
+        Box<dyn std::error::Error>,
+    > {
+        let database = Database::open(db)?;
+        let snapshots = database.list_snapshots()?;
+        let plan = match select(&database, &snapshots)? {
+            Ok(p) => p,
+            Err(forget::ForgetRefusal::LiveSeries(name)) => {
+                return Err(format!(
+                    "refusing: the pattern also matches '{name}', a series btrbk is \
                      still backing up, or a retired or top-level one whose backups are kept \
                      until `btrdasd subvol expire` removes them — narrow the pattern"
-                    )
-                    .into());
-                }
-                Err(forget::ForgetRefusal::NoMatch) => return Err("nothing matched".into()),
-            };
-            if dry_run {
-                return Ok((plan, 0, Vec::new()));
+                )
+                .into());
             }
-            let mut deleted = 0usize;
-            let mut failures = Vec::new();
-            for c in &plan.candidates {
-                match forget::delete_subvolume(&c.path) {
-                    Ok(()) => deleted += 1,
-                    Err(e) => failures.push(format!("{}: {e}", c.path.display())),
-                }
-            }
-            // Prune the index for what actually went, so search stops serving it.
-            let gone: Vec<i64> = plan.candidates.iter().map(|c| c.id).collect();
-            if deleted > 0 {
-                database.prune_snapshots(&gone)?;
-            }
-            Ok((plan, deleted, failures))
-        })();
+            Err(forget::ForgetRefusal::NoMatch) => return Err("nothing matched".into()),
+        };
+        let done = forget::delete_copies(
+            &forget::DeletionJob {
+                config: &cfg,
+                database: &database,
+                verified: &checked_roots(&cfg),
+                is_mountpoint: &buttered_dasd::health::is_mountpoint,
+                runner: &buttered_dasd::fsutil::SystemRunner,
+                delete_on_source: kind == Deletion::Purge,
+                dry_run,
+            },
+            &plan,
+        )?;
+        Ok((plan, done))
+    })();
 
-    let still_mounted = guard.unmount(&progress);
-    let (plan, deleted, failures) = outcome?;
+    let mut still_mounted = guard.unmount(&progress);
+    still_mounted.extend(sources.unmount(&progress));
+    let (plan, done) = outcome?;
 
     if json {
         println!(
-            "{{\"verb\":\"{verb}\",\"dry_run\":{dry_run},\"matched\":{},\"series\":{},\"deleted\":{},\"failed\":{}}}",
-            plan.candidates.len(),
-            plan.series.len(),
-            deleted,
-            failures.len()
+            "{}",
+            serde_json::json!({
+                "verb": verb,
+                "dry_run": dry_run,
+                "matched": plan.candidates.len(),
+                "series": plan.series.len(),
+                "deleted": done.count(|r| *r == forget::CopyResult::Deleted),
+                "failed": done.left_behind(),
+                "complete": done.complete(),
+                "copies": done.copies,
+                "next_backup": done.resend,
+                "index_errors": done.index_errors,
+            })
         );
     } else {
-        println!(
-            "Matched {} snapshots across {} series:",
-            plan.candidates.len(),
-            plan.series.len()
-        );
-        for s in &plan.series {
-            println!("  {s}");
-        }
-        if dry_run {
-            println!("\nDry run — nothing was deleted.");
-        } else {
-            println!("\nDeleted {deleted} snapshots; index rows pruned.");
-            for f in &failures {
-                eprintln!("  FAILED {f}");
-            }
-        }
+        print!("\n{}", forget::format_deletion(&plan, &done, dry_run));
     }
     mount::require_released(&still_mounted)?;
-    Ok(())
+    Ok(if done.complete() {
+        Ran::Done
+    } else {
+        Ran::Failed
+    })
 }
 
 /// Per-target reindex outcome: label, snapshots indexed, snapshots on disk.
@@ -238,6 +243,11 @@ fn checked_roots(cfg: &Config) -> reconcile::VerifiedRoots {
     verified
 }
 
+/// Prune index rows for snapshots that have disappeared from mounted targets.
+///
+/// Callers MUST invoke this while the targets are mounted — `plan_reconcile`
+/// refuses to prune anything under a root that is not a verified mountpoint, so
+/// calling it with everything unmounted is safe but useless (bd DAS-Backup-Manager-cu8).
 fn run_reconcile(
     database: &Database,
     cfg: &Config,
@@ -2311,19 +2321,21 @@ struct Interactive<'a> {
     progress: &'a dyn ProgressCallback,
 }
 
-/// How `walk` or a `restore` command ended, when it could start.
+/// How `walk`, `forget`, `purge` or a `restore` command ended, when it could
+/// start.
 #[derive(Debug, PartialEq, Eq)]
 enum Ran {
     Done,
     /// `--no-wait` and the lock was held: nothing was mounted.
     Deferred,
-    /// A restore began and some member or step failed; its errors were
-    /// printed (bd hlj4).
+    /// A restore began and some member or step failed (bd hlj4), or a
+    /// `forget`/`purge` left a copy behind (bd eg4j.27); what went wrong was
+    /// printed.
     Failed,
 }
 
 /// The exit code that is not 0: [`maintenance::DEFERRED_EXIT_CODE`] after a
-/// deferral, 3 after a restore that began and failed — the house rule
+/// deferral, 3 after a run that began and failed — the house rule
 /// (0 clean, 3 began and something failed, 1 could not start).
 fn ran_exit_code(ran: &Ran) -> Option<i32> {
     match ran {
@@ -3119,9 +3131,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .sources;
             let protected = forget::protected_series(&live, &sources);
-            run_deletion(&db, &config, json, dry_run, "forget", |snaps| {
-                forget::plan_forget(snaps, &pattern, &protected)
+            let ran = run_deletion(&db, &config, json, dry_run, Deletion::Forget, |_, snaps| {
+                Ok(forget::plan_forget(snaps, &pattern, &protected))
             })?;
+            if let Some(code) = ran_exit_code(&ran) {
+                std::process::exit(code);
+            }
         }
         Commands::Purge {
             path,
@@ -3129,20 +3144,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             config,
             dry_run,
         } => {
-            let database = Database::open(&db)?;
-            let ids = database.snapshots_containing(&path)?;
-            drop(database);
-            println!(
-                "Matched {} snapshot(s) containing files like '{path}'.",
-                ids.len()
-            );
-            println!(
-                "NOTE: whole snapshots are deleted — a file cannot be removed from \
-                 inside one. Affected series re-send in full on the next backup."
-            );
-            run_deletion(&db, &config, json, dry_run, "purge", |snaps| {
-                forget::plan_purge(snaps, &ids)
-            })?;
+            if !json {
+                println!(
+                    "Whole snapshots are deleted, on every target and on the source: a file \
+                     cannot be removed from inside one.\n\
+                     Not touched: the live files (delete them yourself, or the next backup \
+                     copies them again), and a target's boot subvolumes, their archives and \
+                     static subvolumes."
+                );
+            }
+            // The ids are looked up under the lock the deletion holds: an
+            // index job in between could give an id to another snapshot.
+            let ran = run_deletion(
+                &db,
+                &config,
+                json,
+                dry_run,
+                Deletion::Purge,
+                |index, snaps| {
+                    Ok(forget::plan_purge(
+                        snaps,
+                        &index.snapshots_containing(&path)?,
+                    ))
+                },
+            )?;
+            if let Some(code) = ran_exit_code(&ran) {
+                std::process::exit(code);
+            }
         }
         Commands::Reindex {
             db,
@@ -6079,8 +6107,8 @@ t_resumed:0|duration:120|canceled:0|finished:1\n"
             &dir.path().join("absent.toml"),
             false,
             true,
-            "forget",
-            |_| -> Result<forget::ForgetPlan, forget::ForgetRefusal> {
+            Deletion::Forget,
+            |_, _| -> rusqlite::Result<Result<forget::ForgetPlan, forget::ForgetRefusal>> {
                 panic!("nothing may be selected without a config")
             },
         )
@@ -6874,8 +6902,8 @@ t_resumed:0|duration:120|canceled:0|finished:1\n"
             Path::new("/nonexistent-frb/config.toml"),
             false,
             true,
-            "forget",
-            |_| Err(forget::ForgetRefusal::NoMatch),
+            Deletion::Forget,
+            |_, _| Ok(Err(forget::ForgetRefusal::NoMatch)),
         );
         assert!(out.is_err(), "nothing can be done without the config");
     }
