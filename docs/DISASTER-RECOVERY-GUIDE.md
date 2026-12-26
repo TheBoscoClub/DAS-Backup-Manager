@@ -1482,7 +1482,24 @@ Everything an attended session does still applies — the checks, the lock, the 
 
 **Anything unexpected stops it**: a step that exits nonzero, takes longer than its limit (each has one; it may still run in the recovery OS then), cannot be started, or meets an agent silent for 5 minutes (`DAS_RECOVERY_VM_AGENT_GRACE_SECS`); the guard not confirming; the recovery OS powering off by itself; `--timeout` (here: for the whole update). The recovery OS is asked to power off — through its agent, and by ACPI again every 20 seconds, never forced — the disk is given back, and the session exits **7**, the summary's `Unattended` line and the `PROGRESS <label> <step> fail <why>` line naming the step and why; nothing after it ran. Not off within 10 minutes, the session is kept (exit status 3), as an attended one would be. The guard's own failures keep their status: 6 on a `will` or `may` record.
 
-**Stopped at keyrings, upgrade, packages or initramfs, the recovery OS may be half-upgraded**: the power-off can end pacman or mkinitcpio in the middle of its work (a step past its limit, or `--timeout`, is still running when it comes). The summary then says so on a line of its own (`Unattended    WARNING: the recovery OS may be half-upgraded …`) and names the snapshot the snapshot step (4) took, `@.pre-update.<YYYYMMDD-HHMM>`: roll back to it from inside that OS or a live system before trusting the drive.
+**Stopped at keyrings, upgrade, packages, das-package or initramfs, the recovery OS may be half-upgraded**: the power-off can end pacman or mkinitcpio in the middle of its work (a step past its limit, or `--timeout`, is still running when it comes). The summary then says so on a line of its own (`Unattended    WARNING: the recovery OS may be half-upgraded …`) and names the snapshot the snapshot step (4) took, `@.pre-update.<YYYYMMDD-HHMM>`: roll back to it from inside that OS or a live system before trusting the drive.
+
+#### Updating das-backup-manager on a drive
+
+`das-backup-manager` is in no repository, so the `upgrade` step never reaches a recovery drive's own copy: it stays the version `provision` installed. Give a session a package you built, by absolute path and sha256, one drive at a time:
+
+```bash
+sudo /usr/lib/das-backup/recovery-os-vm.sh session A --unattended \
+    --package /absolute/path/das-backup-manager-<version>-x86_64.pkg.tar.zst --package-sha256 <hex>
+```
+
+Run it with `--dry-run` first: that checks the file, its hash and the configuration, and boots nothing. The package reaches the VM on a read-only cdrom made for the session and taken out with the disk. The session then has three more steps:
+
+- **payload**, after `repos` and before the snapshot — the package is copied off the cdrom (after the upgrade the running kernel may no longer be able to mount one) and checked. Refused, with nothing changed: another sha256, another package, a version older than the installed one, no `/etc/das-backup/recovery-drive`, or one whose `target_subdir=`, `root_series=` or `state_series=` differs from what the host's configuration gives.
+- **das-package**, after `packages` — whichever of those three lines the drive's `recovery-drive` file lacks is added **before** `pacman -U`, since `das-recovery-state-sync.sh` 2.1.0 and later refuses to sync a drive's state without them; then the package, whose version is read back, and the sync unit's copy in `/etc/systemd/system`. The same version again changes nothing.
+- **state-sync**, after the reboot — `das-recovery-state-sync` must report that it took the newest complete state snapshot the drive holds. Anything else ends the session with exit 7.
+
+Do the second drive only once the first has ended with exit 0. A session killed before it gave the disk back can leave the cdrom in the VM's definition; `session-end` takes it out.
 
 #### Both drives in one run
 

@@ -655,6 +655,7 @@ sudo /usr/lib/das-backup/recovery-os-vm.sh session A --dry-run
 sudo /usr/lib/das-backup/recovery-os-vm.sh session A
 sudo /usr/lib/das-backup/recovery-os-vm.sh session A --unattended            # once A's OS runs its guest agent
 sudo /usr/lib/das-backup/recovery-os-vm.sh session A B --unattended --mode parallel
+sudo /usr/lib/das-backup/recovery-os-vm.sh session A --unattended --package <path> --package-sha256 <hex>   # das-backup-manager too
 ```
 
 `define` makes one domain per `role = "mirror"` target and, on a host upgraded from a release with one shared domain, retires `recovery-os-updater` (only when it is shut off with no disk, no guard, no managed-save image and no libvirt snapshots; its NVRAM goes with it). Run it again after upgrading.

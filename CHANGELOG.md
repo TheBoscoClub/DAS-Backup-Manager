@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **An update session can upgrade das-backup-manager on a recovery drive** (`recovery-os-vm.sh` 2.8.0, bd `DAS-Backup-Manager-eg4j.31`): `session <drive> --unattended --package <path> --package-sha256 <hex>`; no repository carries it, so a drive kept the version it was provisioned with
+  - Three steps more: `payload` (copied and checked before anything changes), `das-package` and `state-sync` (proven after the reboot)
+  - The lines the state sync needs are added to a drive provisioned before them, ahead of the package
+  - An older version, another package or another sha256 is refused; `session-end` takes out a cdrom an interrupted session left
+
 - **The recovery OS reading names that OS's systemd version** (bd `DAS-Backup-Manager-mrx5`): a `systemd` row in the `RECOVERY OS` section and `os.systemd_version` in `--json` and the record, since what a boot starts depends on it; an older record loads with it unknown, and the record's schema version is unchanged
 
 - **Boot verdict reads generators, `etc/kernel/cmdline` and a lingering root** (bd `DAS-Backup-Manager-77w`): a custom generator and root's lingering user manager read "may"; units named by `systemd.wants=` or `systemd.unit=` are followed

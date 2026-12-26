@@ -6395,6 +6395,181 @@ run_driver_env() {
     unset DRIVER_EXTRA_ENV
 }
 
+echo "--- session --package (bd eg4j.31): our own package, which no repository carries"
+package_fixture() {
+    provision_fixture
+    printf "DAS_RECOVERY_SUBDIR='recv'\nDAS_RECOVERY_ROOT_SERIES='root-'\nDAS_RECOVERY_STATE_SERIES='st'\n" >>"$S/dump-env"
+    echo "synced 20261226-0400; index current" >"$S/guest.sync-status"
+    echo "st.20261226-0400" >"$S/guest.das-state"
+    PSESS=(session A --unattended --package "$PKG" --package-sha256 "$PKG_SHA")
+}
+PKG_STEPS="egress repos payload snapshot slot repo-level guard-lift keyrings upgrade packages das-package initramfs verify-btrbk verify-boot guard-engage"
+no_cdrom_left() { # $1 the case
+    check "$1: no cdrom left in the definition" "$(file "$S/cdroms.xml")" ""
+    check "$1: no cdrom image left on the host" "$(find "$T/images" -name '*.iso' 2>/dev/null)" ""
+}
+package_fixture
+run_driver_env "${PSESS[@]}"
+check "package: exit 0" "$RC" "0"
+check "package: its two steps, the copy before the snapshot" "$(tr '\n' ' ' <"$S/stages.log")" "$PKG_STEPS "
+matches "package: the cdrom in before the start, out after it" "$(tr '\n' '|' <"$S/events")" "virsh attach cdrom $T/images/das-package-system-recovery-A-2tb-[0-9-]+.iso\|.*virsh start.*virsh detach cdrom $T/images/das-package"
+has "package: the state sync of the boot after proven" "$OUT" "PROGRESS system-recovery-A-2tb state-sync ok synced 20261226-0400"
+no_cdrom_left "package"
+check "package: nothing unexpected" "$(file "$S/forbidden")" ""
+PAYLOAD_STEP=$(cat "$S/stage.payload.sh") DAS_PACKAGE_STEP=$(cat "$S/stage.das-package.sh")
+for sync in "synced 20261225-0400; index current" "FAILED: the marker has no root_series= line" "no state snapshot"; do
+    package_fixture
+    echo "$sync" >"$S/guest.sync-status"
+    run_driver_env "${PSESS[@]}"
+    check "package, state sync says '$sync': exit 7" "$RC" "7"
+    has "package, state sync says '$sync': stopped there, with both names" "$OUT" "state-sync fail state sync says '$sync'; the newest complete state snapshot on the drive is st.20261226-0400"
+    no_cdrom_left "package, state sync says '$sync'"
+done
+for step in payload das-package; do
+    package_fixture
+    echo 3 >"$S/stage.$step.rc"
+    run_driver_env "${PSESS[@]}"
+    check "package, $step fails: exit 7" "$RC" "7"
+    check "package, $step fails: nothing after it ran" "$(tail -n 1 "$S/stages.log")" "$step"
+    no_cdrom_left "package, $step fails"
+done
+has "package, das-package stopped: may be half done, said" "$OUT" "may be half-upgraded ('das-package'"
+# Stopped by a signal while the OS runs: kept, and session-end clears the
+# cdrom -- also once the host's /run is empty (a reboot).
+for how in "" rebooted; do
+    package_fixture
+    touch "$S/stage.payload.hangs"
+    WAIT_FILE="$S/stage.payload.sh" DAS_RECOVERY_VM_PAYLOAD_DIR="$T/images" run_interrupted "${PSESS[@]}"
+    check "package, interrupted: exit 3, kept" "$RC" "3"
+    has "package, interrupted: the cdrom is still in it" "$(file "$S/cdroms.xml")" "das-package-system-recovery-A-2tb-"
+    printf 'shut off\n' >"$S/states"
+    [[ -z "$how" ]] || rm -f -- "${STATE:?}/system-recovery-A-2tb.cdrom-sdc.xml"
+    run_driver_env session-end A
+    check "package, session-end${how:+ after a reboot}: exit 0" "$RC" "0"
+    no_cdrom_left "package, session-end${how:+ after a reboot}"
+done
+# A cdrom that will not come out: the disk goes back all the same.
+package_fixture
+: >"$S/detach_cdrom_fail"
+run_driver_env "${PSESS[@]}"
+check "package, the cdrom will not come out: exit 5" "$RC" "5"
+has "package, the cdrom will not come out: in the summary, with the way out" "$OUT" "Warnings      the package cdrom is still in"
+check "package, the cdrom will not come out: lock free" "$(lock_state)" "free"
+rm -f -- "${S:?}/detach_cdrom_fail"
+run_driver_env session-end A
+no_cdrom_left "package, the cdrom left: session-end"
+# Another image is never this script's to take out.
+package_fixture
+printf "<disk type='file' device='cdrom'>\n  <source file='/srv/other.iso'/>\n</disk>\n" >"$S/cdroms.xml"
+run_driver_env session-end A
+check "package, session-end with another image: exit 1" "$RC" "1"
+has "package, session-end with another image: left there" "$(file "$S/cdroms.xml")" "/srv/other.iso"
+# Refused before anything is taken.
+package_refused() { # $1 the case, $2 the exit, $3 what it says
+    check "package, $1: exit $2" "$RC" "$2"
+    has "package, $1: says so" "$OUT" "$3"
+    check "package, $1: nothing taken" "$(file "$S/flock.calls")$(file "$S/xorriso.log")" ""
+}
+package_fixture
+run_driver_env session A --unattended --package "$PKG" --package-sha256 "${PKG_SHA//[0-9]/0}"
+package_refused "another sha256" 1 "package sha256 is $PKG_SHA, not"
+for args in "session A --package $PKG --package-sha256 $PKG_SHA" "session A B --unattended --package $PKG --package-sha256 $PKG_SHA" \
+    "session A --unattended --package $PKG" "session A --unattended --package ${PKG##*/} --package-sha256 $PKG_SHA"; do
+    package_fixture
+    read -ra words <<<"$args"
+    run_driver_env "${words[@]}"
+    package_refused "'${args//"$T"/}'" 2 "--package takes an absolute path"
+done
+package_fixture
+sed -i '/ROOT_SERIES/d' "$S/dump-env"
+DAS_RECOVERY_ROOT_SERIES=inherited run_driver_env "${PSESS[@]}"
+package_refused "no root series, one inherited" 1 "names no ROOT series"
+package_fixture
+sed -i "s/^DAS_RECOVERY_SUBDIR=.*/DAS_RECOVERY_SUBDIR='..\/x'/" "$S/dump-env"
+run_driver_env "${PSESS[@]}"
+package_refused "a series that is no plain name" 1 "is not a plain name"
+package_fixture
+run_driver_env "${PSESS[@]}" --dry-run
+check "package, dry run: exit 0" "$RC" "0"
+check "package, dry run: no cdrom built" "$(file "$S/xorriso.log")" ""
+
+# The steps themselves, against files of the test's own.
+mkdir -p "$T/pk/bin" "$T/pk/disc" "$T/pk/usr" "$T/pk/etc"
+cat >"$T/pk/bin/pacman" <<'EOF'
+#!/bin/bash
+echo "pacman $*" >>"$PK/calls"
+case "$1" in
+    -Qp) cat "$PK/new" ;;
+    -Q) cat "$PK/old" ;;
+    -U) cp "$PK/marker" "$PK/marker.at-install"; [[ ! -f "$PK/fails" ]] || exit 1; [[ -f "$PK/lies" ]] || cp "$PK/new" "$PK/old" ;;
+esac
+EOF
+cat >"$T/pk/bin/vercmp" <<'EOF'
+#!/bin/bash
+[[ "$1" != "$2" ]] || { echo 0; exit; }
+if [[ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]; then echo 1; else echo -1; fi
+EOF
+cat >"$T/pk/bin/systemctl" <<'EOF'
+#!/bin/bash
+echo "systemctl $*" >>"$PK/calls"
+EOF
+printf '%s\n' "$PAYLOAD_STEP" >"$T/stage.payload.sh"
+printf '%s\n' "$DAS_PACKAGE_STEP" >"$T/stage.das-package.sh"
+chmod +x "$T/pk/bin/"*
+OLD_MARKER=$'label=system-recovery-A-2tb\nbay=1\nprovisioned=20261119-0000'
+NEW_MARKER="$OLD_MARKER"$'\ntarget_subdir=recv\nroot_series=root-\nstate_series=st'
+pk_fixture() { # $1 the marker, $2 the package's name and version
+    rm -f -- "${T:?}/pk/calls" "${T:?}/pk/fails" "${T:?}/pk/lies" "${T:?}/pk/marker.at-install"
+    printf '%s' "$1" >"$T/pk/marker"
+    echo "das-backup-manager 0.7.24.0.r30.ga4c799ab-1" >"$T/pk/old"
+    echo "$2" >"$T/pk/new"
+    printf 'pkg' >"$T/pk/disc/${PKG##*/}"
+    echo new >"$T/pk/usr/das-recovery-state-sync.service"
+    echo old >"$T/pk/etc/das-recovery-state-sync.service"
+}
+run_pk() { # $1 the step
+    RC=0
+    OUT="$(PATH="$T/pk/bin:$PATH" PK="$T/pk" PKG_DIR="$T/pk/run" PKG_DISC="$T/pk/disc" MARKER="$T/pk/marker" \
+        UNIT_FROM="$T/pk/usr" UNIT_TO="$T/pk/etc" sh "$T/stage.$1.sh" 2>&1)" || RC=$?
+}
+NEW_PKG="das-backup-manager 0.7.24.0.r99.gbbbbbbbb-1"
+pk_fixture "$OLD_MARKER" "$NEW_PKG"
+run_pk payload
+check "payload step: exit 0" "$RC" "0"
+check "payload step: the marker untouched" "$(cat "$T/pk/marker")" "$OLD_MARKER"
+run_pk das-package
+check "das-package step: exit 0" "$RC" "0"
+check "das-package step: the marker's lines there BEFORE pacman -U, the old ones kept" "$(cat "$T/pk/marker.at-install")" "$NEW_MARKER"
+check "das-package step: the unit's copy refreshed" "$(cat "$T/pk/etc/das-recovery-state-sync.service")" "new"
+has "das-package step: the version read back" "$OUT" "installed: $NEW_PKG"
+run_pk das-package
+check "das-package step, again: exit 0" "$RC" "0"
+check "das-package step, again: no line twice" "$(cat "$T/pk/marker")" "$NEW_MARKER"
+touch "$T/pk/fails"
+run_pk das-package
+check "das-package step, pacman fails: exit 1" "$RC" "1"
+pk_fixture "$OLD_MARKER" "$NEW_PKG"
+touch "$T/pk/lies"
+run_pk das-package
+check "das-package step, pacman says done but the old one stays: exit 1" "$RC" "1"
+has "das-package step, the old one stays: both named" "$OUT" "installed is 'das-backup-manager 0.7.24.0.r30.ga4c799ab-1', not '$NEW_PKG'"
+payload_refused() { # $1 the case, $2 what it says
+    run_pk payload
+    check "payload step, $1: exit 3" "$RC" "3"
+    has "payload step, $1: says so" "$OUT" "$2"
+}
+pk_fixture "$OLD_MARKER" "das-backup-manager 0.7.24.0.r12.gcccccccc-1"
+payload_refused "an older version" "is older than the installed"
+pk_fixture "$OLD_MARKER" "btrbk 9.9-1"
+payload_refused "another package" "is the package btrbk, not das-backup-manager"
+pk_fixture "$OLD_MARKER"$'\nroot_series=other' "$NEW_PKG"
+payload_refused "a marker that says otherwise" "says root_series=other, the host's configuration root_series=root-"
+pk_fixture "$OLD_MARKER" "$NEW_PKG"
+printf 'changed' >"$T/pk/disc/${PKG##*/}"
+payload_refused "another sha256" "-- refused"
+rm -f -- "${T:?}/pk/marker"
+payload_refused "no marker" "not a drive provision made"
+
 provision_fixture
 run_driver_env "${PROV[@]}" --dry-run
 check "provision dry run: exit 0" "$RC" "0"

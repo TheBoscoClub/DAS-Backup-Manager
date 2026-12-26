@@ -1,7 +1,7 @@
 #!/bin/bash
 # recovery-os-vm.sh - update a recovery drive's own OS by booting it in a VM
-# Version: 2.7.1
-# Date: 2026-11-27
+# Version: 2.8.0
+# Date: 2026-12-26
 #
 # Each role = "mirror" target (a 2 TB recovery drive) carries a fully
 # independent install: its own ESP on partition 1, its own root as subvolume
@@ -666,7 +666,14 @@ P_DOCS=()             # provision: the installation's own documents, $LOCAL_DOCS
 LOCAL_DOCS_DIR=""     # provision: where they are, [recovery_os].local_docs_dir as dump-env resolved it (load_targets)
 LOCAL_DOCS_ERROR=""   # ...or why dump-env could not resolve it
 PROVISION_STAMP=""    # provision: the stamp of every *.replaced.<stamp> name
-PAYLOAD_ISO=""        # provision: the payload cdrom image, removed at the end
+PAYLOAD_ISO=""        # provision, session --package: the payload cdrom image, removed at the end
+PACKAGE_FILE=""       # session --package: the das-backup-manager package to install
+PACKAGE_SHA=""        # ...and the sha256 it must have
+PACKAGE_ISO=""        # ...and its cdrom while it may be in the domain's definition
+PACKAGE_LEFT=""       # ...and why it could not be taken out again
+SERIES_SUBDIR=""      # the marker's target_subdir=, root_series= and state_series=
+SERIES_ROOT=""        # as btrdasd reads them from config.toml (load_targets)
+SERIES_STATE=""
 CAPTURE_FILE=""       # provision: where the capture step's lines are kept
 CAPTURE_LOST=""       # ...and why a line of it could not be written
 SLOT_WARNING=""       # why slot B (the previous kernel set) was not refreshed
@@ -820,6 +827,7 @@ without rebooting the workstation.
                          shut off, with no disk attached)
   session <A|B|label> [--unattended] [--dry-run] [--timeout <minutes>]
           [--wait-lock <minutes>] [--accept-boot-record-risk] [--detach]
+          [--package <path> --package-sha256 <hex>]
                          lend one role = "mirror" drive to its VM, boot it
                          with the session guard (btrbk cannot run in it),
                          wait until it powers off, give the disk back --
@@ -832,6 +840,9 @@ without rebooting the workstation.
                          --unattended: the update itself, through the
                          recovery OS's guest agent (its record must say the
                          agent runs at boot; never on "will")
+                         --package: with --unattended, one drive: also install
+                         this das-backup-manager package (an absolute path),
+                         which no repository carries; never an older version
                          --wait-lock: wait up to that many minutes for a
                          running backup or scrub to finish, instead of
                          refusing at once
@@ -1123,8 +1134,14 @@ load_targets() {
     fi
     # dump-env leaves a key out when it is unset: clear the names first, so an inherited
     # variable of the same name can never stand in for config.toml (review L2).
-    unset DAS_RECOVERY_OS_EGRESS_ORG DAS_RECOVERY_OS_INSTALL_USER DAS_RECOVERY_OS_LOCAL_DOCS_DIR DAS_RECOVERY_OS_LOCAL_DOCS_ERROR DAS_RECOVERY_OS_REPO_LEVEL DAS_RECOVERY_OS_TIMEZONE
+    unset DAS_RECOVERY_OS_EGRESS_ORG DAS_RECOVERY_OS_INSTALL_USER DAS_RECOVERY_OS_LOCAL_DOCS_DIR DAS_RECOVERY_OS_LOCAL_DOCS_ERROR DAS_RECOVERY_OS_REPO_LEVEL DAS_RECOVERY_OS_TIMEZONE \
+        DAS_RECOVERY_SUBDIR DAS_RECOVERY_ROOT_SERIES DAS_RECOVERY_STATE_SERIES
     eval "$env_text"
+    # What a drive's marker says of the backups; only session --package reads
+    # them (package_preflight checks them).
+    SERIES_SUBDIR="${DAS_RECOVERY_SUBDIR:-}"
+    SERIES_ROOT="${DAS_RECOVERY_ROOT_SERIES:-}"
+    SERIES_STATE="${DAS_RECOVERY_STATE_SERIES:-}"
     # The egress org from config.toml, when the environment gave none. Config::load
     # does not validate, so the characters are checked here as for the variable.
     if [[ -z "$EGRESS_ORG" ]]; then
@@ -3735,6 +3752,8 @@ attach_disk() {
 # cannot be proven out of the domain or the holder will not stop.
 return_disk() {
     local out rc=0 said cleared=false
+    # Before the guard goes: that defines the domain again.
+    detach_package
     if [[ "$ATTACHED" == true ]]; then
         if ! out="$(virsh_ detach-disk "$DOMAIN" "$DISK" --config 2>&1)"; then
             warn "virsh detach-disk: $out"
@@ -3752,6 +3771,7 @@ return_disk() {
     if [[ "$GUARDED" == true ]]; then
         remove_guard || :
     fi
+    detach_package last
     if [[ -n "$HOLDER_PID" ]]; then
         # session-end: this script holds no lock of its own, but a live
         # holder holds this session's, so the record in it is this session's.
@@ -4407,7 +4427,7 @@ stage_failed() {
     # A step that changes the OS (pacman, mkinitcpio) stopped for any reason
     # may still be running when the power-off ends it: mid-transaction.
     case "$1" in
-        keyrings | upgrade | packages | initramfs)
+        keyrings | upgrade | packages | das-package | initramfs)
             UNATTENDED_HALF="the recovery OS may be half-upgraded ('$1' may have been ended by the power-off in the middle of its work): roll back to ${PRE_UPDATE_SNAPSHOT:-the @.pre-update.<YYYYMMDD-HHMM> snapshot this run took} (read-only, at its filesystem's top level), from inside that OS or a live system, before trusting it"
             warn "$UNATTENDED_HALF"
             ;;
@@ -4648,6 +4668,7 @@ ensure_carrier() {
 UNATTENDED_STEPS=(
     "egress 300 step_egress"
     "repos 120 step_repos"
+    "payload 300 step_payload"
     "snapshot 900 step_snapshot"
     "slot 600 step_slot"
     "repo-level 120 step_repo_level"
@@ -4655,6 +4676,7 @@ UNATTENDED_STEPS=(
     "keyrings 1800 step_keyrings"
     "upgrade UPDATE step_upgrade"
     "packages 1800 step_packages"
+    "das-package 1800 step_das_package"
     "initramfs 1800 step_initramfs"
     "verify-btrbk 300 step_verify_btrbk"
     "verify-boot 300 step_verify_boot"
@@ -4677,6 +4699,10 @@ run_unattended() {
     progress boot ok "the session guard is engaged and the guest agent answers"
     for entry in "${UNATTENDED_STEPS[@]}"; do
         read -r name limit fn <<<"$entry"
+        # Only a session given a package has these two.
+        if [[ -z "$PACKAGE_FILE" && ("$name" == payload || "$name" == das-package) ]]; then
+            continue
+        fi
         [[ "$limit" != UPDATE ]] || limit=$UPDATE_SECS
         if [[ "$name" == egress ]] && ! ensure_carrier; then
             stage_failed egress "$UNATTENDED_WHY"
@@ -4705,6 +4731,12 @@ run_unattended() {
         stage_failed kernel "cannot read the running kernel: ${GSH_WHY:-$(printable "$GSH_OUT")}"
         progress poweroff start "the update stopped at kernel"
         power_off_guest "the unattended update stopped at kernel"
+        progress poweroff ok
+        return 0
+    fi
+    if [[ -n "$PACKAGE_FILE" ]] && ! prove_state_sync; then
+        progress poweroff start "the update stopped at state-sync"
+        power_off_guest "the unattended update stopped at state-sync"
         progress poweroff ok
         return 0
     fi
@@ -4879,6 +4911,115 @@ step_upgrade() {
 # its ESP (bd DAS-Backup-Manager-ac82), which --needed would have left so.
 step_packages() {
     printf '%s\n' 'pacman -S --needed --noconfirm qemu-guest-agent git partclone zip gvfs gvfs-smb gvfs-mtp && pacman -S --noconfirm amd-ucode intel-ucode'
+}
+
+# session --package (bd DAS-Backup-Manager-eg4j.31): das-backup-manager is in
+# no repository, so no upgrade ever reaches a drive's copy. Two steps.
+#
+# payload: before the snapshot and the upgrade, nothing on the drive changed.
+# The package is copied off its cdrom into /run here and not later: the
+# upgrade replaces the running kernel's modules, and a cdrom may not mount
+# after it. Refused: another sha256, another package, an older version, a
+# marker that is not there or that says otherwise than config.toml.
+# PKG_DIR, PKG_DISC and MARKER are for the test suite.
+package_env_lines() {
+    # The file name is one plain word, the hash hex and the series plain names
+    # (package_preflight checked them).
+    printf 'file=%s\nsha=%s\nseries="target_subdir=%s root_series=%s state_series=%s"\n' \
+        "$(basename -- "$PACKAGE_FILE")" "$PACKAGE_SHA" "$SERIES_SUBDIR" "$SERIES_ROOT" "$SERIES_STATE"
+    cat <<'EOF'
+dir=${PKG_DIR:-/run/das-package}
+marker=${MARKER:-/etc/das-backup/recovery-drive}
+EOF
+}
+step_payload() {
+    package_env_lines
+    cat <<'EOF'
+[ -f "$marker" ] || { echo "no $marker: not a drive provision made -- refused"; exit 3; }
+for line in $series; do
+    key=${line%%=*}
+    if grep -q "^$key=" "$marker" && ! grep -qxF "$line" "$marker"; then
+        echo "$marker says $(grep "^$key=" "$marker" | head -n 1), the host's configuration $line -- refused"; exit 3
+    fi
+done
+mkdir -p "$dir" || { echo "cannot create $dir"; exit 2; }
+disc=${PKG_DISC:-}
+if [ -z "$disc" ]; then
+    disc=$dir/disc
+    mkdir -p "$disc"
+    mount -o ro /dev/disk/by-label/DAS-PACKAGE "$disc" || { echo "the package cdrom (DAS-PACKAGE) is not attached or not readable"; exit 2; }
+    trap 'umount "$disc"' EXIT
+fi
+cp "$disc/$file" "$dir/$file" || { echo "cannot copy $file from the package cdrom"; exit 2; }
+got=$(sha256sum "$dir/$file" | cut -d' ' -f1)
+[ "$got" = "$sha" ] || { echo "package sha256 is $got, not $sha -- refused"; exit 3; }
+new=$(pacman -Qp "$dir/$file") || { echo "pacman cannot read $file"; exit 3; }
+[ "${new%% *}" = das-backup-manager ] || { echo "$file is the package ${new%% *}, not das-backup-manager -- refused"; exit 3; }
+old=$(pacman -Q das-backup-manager) || { echo "das-backup-manager is not installed here: not a drive provision made -- refused"; exit 3; }
+cmp=$(vercmp "${new#* }" "${old#* }") || { echo "cannot compare ${new#* } with ${old#* }"; exit 2; }
+[ "$cmp" -ge 0 ] || { echo "das-backup-manager ${new#* } is older than the installed ${old#* } -- refused"; exit 3; }
+echo "das-backup-manager ${old#* } is installed; ${new#* } copied from the cdrom, sha256 as given"
+EOF
+}
+# das-package: the marker's missing lines BEFORE pacman -U -- from this package
+# on, das-recovery-state-sync refuses a marker without them (bd pzj6), so an
+# install that stopped between the two leaves an old package that ignores
+# them, never a new one without them. Then the package, read back, and the
+# unit's copy under /etc, which provision makes and no package owns.
+step_das_package() {
+    package_env_lines
+    cat <<'EOF'
+new=$(pacman -Qp "$dir/$file") || { echo "pacman cannot read $dir/$file"; exit 2; }
+awk 1 "$marker" >"$marker.new" && chmod --reference="$marker" "$marker.new" || { echo "cannot write $marker.new"; exit 2; }
+for line in $series; do
+    grep -q "^${line%%=*}=" "$marker.new" && continue
+    printf '%s\n' "$line" >>"$marker.new" || { echo "cannot write $marker.new"; exit 2; }
+    echo "marker: $line added"
+done
+mv "$marker.new" "$marker" || { echo "cannot replace $marker"; exit 2; }
+for line in $series; do
+    grep -qxF "$line" "$marker" || { echo "$marker does not carry $line after writing it"; exit 2; }
+done
+sync
+pacman -U --needed --noconfirm "$dir/$file" || { echo "pacman -U failed"; exit 1; }
+now=$(pacman -Q das-backup-manager)
+[ "$now" = "$new" ] || { echo "installed is '$now', not '$new'"; exit 1; }
+unit=das-recovery-state-sync.service
+from=${UNIT_FROM:-/usr/lib/das-backup}/$unit to=${UNIT_TO:-/etc/systemd/system}/$unit
+if ! cmp -s "$from" "$to"; then
+    cp "$from" "$to" || { echo "cannot install $to"; exit 2; }
+    echo "$unit: the copy in /etc refreshed from the package"
+fi
+systemctl is-enabled --quiet "$unit" || { echo "$unit is not enabled"; exit 1; }
+echo "installed: $now"
+EOF
+}
+
+# After the reboot, the new package's own boot: its state sync read the marker
+# and took the newest complete state snapshot the drive holds. 1 when not.
+prove_state_sync() {
+    local status newest synced
+    progress state-sync start "waiting for das-recovery-state-sync"
+    if ! guest_until "$FIRSTBOOT_SECS" 'cat /run/das-recovery-state/status'; then
+        stage_failed state-sync "${UNATTENDED_WHY:-the sync unit wrote no status within $(format_duration "$FIRSTBOOT_SECS"): $(printable "$GSH_OUT")}"
+        return 1
+    fi
+    status="$(printable "${GSH_OUT%$'\n'}")"
+    if ! guest_sh 120 "$(proof_newest_state "$SERIES_SUBDIR" "$SERIES_STATE")" || [[ "$GSH_RC" != 0 ]]; then
+        stage_failed state-sync "cannot read the drive's state snapshots: ${GSH_WHY:-$(printable "$GSH_OUT")}"
+        return 1
+    fi
+    newest=${GSH_OUT##*newest=}
+    newest=${newest%%[[:space:]]*}
+    synced=${status#synced }
+    synced=${synced%%;*}
+    if [[ "$status" == "no state snapshot" && "$newest" == none ]] ||
+        [[ "$status" == "synced "* && "$SERIES_STATE.$synced" == "$newest" ]]; then
+        progress state-sync ok "$status"
+        return 0
+    fi
+    stage_failed state-sync "state sync says '$status'; the newest complete state snapshot on the drive is $newest"
+    return 1
 }
 
 # Every mkinitcpio preset carries the fallback image (decision 8: drive A's
@@ -5817,6 +5958,11 @@ parse_session_args() {
             --wait-lock=*) WAIT_LOCK_MIN=${1#*=} ;;
             --unattended) UNATTENDED=true ;;
             --detach) DETACH=true ;;
+            --package | --package-sha256)
+                (($# >= 2)) || usage
+                if [[ "$1" == --package ]]; then PACKAGE_FILE=$2; else PACKAGE_SHA=$2; fi
+                shift
+                ;;
             --mode)
                 (($# >= 2)) || usage
                 mode_given=$2
@@ -5837,6 +5983,14 @@ parse_session_args() {
         shift
     done
     [[ -n "$TARGET_ARG" ]] || usage
+    if [[ -n "$PACKAGE_FILE$PACKAGE_SHA" ]]; then
+        # Absolute: --detach runs the session from another directory. One
+        # drive: the second is only for a package the first has proven.
+        if [[ "$PACKAGE_FILE" != /* || ! "$PACKAGE_SHA" =~ ^[0123456789abcdef]{64}$ || "$UNATTENDED" != true || -n "$TARGET_ARG2" ]]; then
+            printf 'recovery-os-vm.sh: --package takes an absolute path, with --package-sha256 (64 lower-case hex digits), for an --unattended session of one drive\n' >&2
+            exit 2
+        fi
+    fi
     if [[ -n "$mode_given" ]]; then
         if [[ -z "$TARGET_ARG2" ]]; then
             printf 'recovery-os-vm.sh: --mode is for a session of two drives (session A B --mode sequential|parallel)\n' >&2
@@ -5986,6 +6140,8 @@ exit5_causes() {
     ((G_GAP_SECS == 0)) || echo clock-gap
     [[ "$EGRESS_RESULT" != "NOT taken out"* ]] || echo egress-not-removed
     [[ -z "$SLOT_WARNING" ]] || echo slot-not-refreshed
+    # Never in a two-drive run (--package is for one drive), so not classified.
+    [[ -z "$PACKAGE_LEFT" ]] || echo package-cdrom-left
     [[ "$SCAN_RESULT" != FAILED* ]] || echo scan-failed
     # A drive that re-enumerated is looked at under both names.
     case "$MOUNT_RESULT" in
@@ -6135,6 +6291,7 @@ cmd_session() {
     if [[ "$UNATTENDED" == true ]] && ! command -v base64 >/dev/null; then
         refuse "base64 is not installed: an unattended session reads the guest agent's answers with it"
     fi
+    [[ -z "$PACKAGE_FILE" ]] || package_preflight
     # Wait (--wait-lock) BEFORE the record is read: what a scheduled session
     # waits for is usually the backup, and that run rewrites the record, the
     # mount and the units the guard masks. As in the two-drive run, every
@@ -6201,6 +6358,7 @@ cmd_session() {
 
     define_guard
     attach_disk
+    [[ -z "$PACKAGE_FILE" ]] || attach_package
     # A USB disk that re-enumerated since the claim is another device now.
     if [[ "$(readlink -f -- "$DISK")" != "$DISK_DEV" ]]; then
         refuse "$DISK no longer leads to $DISK_DEV (the drive re-enumerated) -- start again"
@@ -6278,6 +6436,9 @@ cmd_session() {
     if [[ "$EGRESS_RESULT" == "NOT taken out"* ]]; then
         warnings+=("the egress rule was $EGRESS_RESULT")
     fi
+    if [[ -n "$PACKAGE_LEFT" ]]; then
+        warnings+=("the package cdrom is still in $DOMAIN's definition ($PACKAGE_LEFT): run $SELF session-end $LABEL, or the next session refuses")
+    fi
     if [[ -n "$SLOT_WARNING" ]]; then
         warnings+=("slot B (the previous kernel set) $SLOT_WARNING -- the upgrade went on; the previous-root entries name what they boot")
     fi
@@ -6308,6 +6469,65 @@ EOF
     session_exit "$(session_status)"
 }
 
+# session --package, before anything is taken: the file, its hash, and what
+# the drive's marker must say, checked as the installer checks it.
+package_preflight() {
+    local got k v
+    command -v xorriso >/dev/null || refuse "xorriso is not installed (package libisoburn): the package cdrom cannot be built"
+    [[ "$(basename -- "$PACKAGE_FILE")" =~ ^[${ASCII_LETTERS}[:digit:]._+-]+$ ]] ||
+        refuse "the package's file name '$(basename -- "$PACKAGE_FILE")' is not one word (letters, digits, . _ + -): the step scripts name it unquoted"
+    got="$(sha256_of "$PACKAGE_FILE")"
+    [[ "$got" == "$PACKAGE_SHA" ]] || refuse "package sha256 is $got, not $PACKAGE_SHA"
+    for k in SUBDIR ROOT STATE; do
+        v="SERIES_$k"
+        v=${!v}
+        [[ -n "$v" ]] || refuse "btrdasd config dump-env names no $k series: $DAS_CONFIG needs exactly one source holding the root subvolume @ and its after_index state subvolume, or the drive's marker cannot say where the backups are"
+        [[ "$v" =~ ^[${ASCII_LETTERS}[:digit:]._-]+(/[${ASCII_LETTERS}[:digit:]._-]+)*$ && ! "$v" =~ (^|/)\.\.?(/|$) && ("$k" == SUBDIR || "$v" != */*) ]] ||
+            refuse "the $k series '$v' from $DAS_CONFIG is not a plain name"
+    done
+    row package "$(basename -- "$PACKAGE_FILE"), sha256 as given"
+}
+
+# The package on a cdrom of its own, into the domain's definition.
+attach_package() {
+    local tmp out
+    mkdir -p -- "$PAYLOAD_DIR" || refuse "cannot create $PAYLOAD_DIR"
+    tmp="$(mktemp -d)" || refuse "cannot make a directory for the package cdrom"
+    PAYLOAD_ISO="$PAYLOAD_DIR/das-package-$LABEL-$(date +%Y%m%d-%H%M%S).iso"
+    if ! cp -- "$PACKAGE_FILE" "$tmp/"; then
+        rm -rf -- "${tmp:?}"
+        refuse "cannot copy $PACKAGE_FILE into $tmp"
+    fi
+    if ! out="$(xorriso -as mkisofs -quiet -V DAS-PACKAGE -J -R -o "$PAYLOAD_ISO" "$tmp" 2>&1)"; then
+        rm -rf -- "${tmp:?}"
+        refuse "xorriso could not build $PAYLOAD_ISO: $(printable "$out")"
+    fi
+    rm -rf -- "${tmp:?}"
+    # Set first: if the attach half-happens, the cleanup must look.
+    PACKAGE_ISO=$PAYLOAD_ISO
+    attach_cdrom "$PACKAGE_ISO" sdc 2 || refuse "$CDROM_WHY -- nothing was booted"
+}
+
+# Take the package cdrom out of the definition, if one may be in it. Never a
+# reason to keep the disk: it is a read-only file of this host. $1 "last":
+# after the guard went, whose removal defines the domain from the template
+# again, so what is still there then stays, and is said.
+detach_package() {
+    [[ -n "$PACKAGE_ISO" ]] || return 0
+    local f="$STATE_DIR/$LABEL.cdrom-sdc.xml"
+    # session-end after a host reboot: the state directory went with /run.
+    if [[ ! -e "$f" ]] && ! { make_state_dir && (umask 077 && cdrom_xml "$PACKAGE_ISO" sdc 2 >"$f"); }; then
+        warn "cannot write $f"
+    fi
+    if detach_cdrom "$PACKAGE_ISO" sdc; then
+        PACKAGE_ISO=""
+        rm -f -- "${f:?}"
+    elif [[ "${1:-}" == last ]]; then
+        PACKAGE_LEFT=$CDROM_WHY
+        warn "the package cdrom is still in $DOMAIN's definition: $CDROM_WHY. The next session refuses until it is out: $SELF session-end $LABEL"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # session-end
 # ---------------------------------------------------------------------------
@@ -6326,7 +6546,14 @@ cmd_session_end() {
         refuse "$DOMAIN is $state -- session-end never stops a running recovery OS. Shut it down from inside its VM (virt-viewer --connect $LIBVIRT_URI --attach $DOMAIN; the drive stays on), then run this again"
     fi
     xml="$(virsh_ dumpxml --inactive "$DOMAIN" 2>&1)" || refuse "cannot read $DOMAIN's definition: $xml"
-    mapfile -t attached < <(disk_sources "$xml")
+    while IFS= read -r src; do
+        # A package cdrom this script made for this drive (session --package).
+        if [[ "$src" == "$PAYLOAD_DIR/das-package-$LABEL-"*.iso && "$src" != *$'\n'* ]]; then
+            PACKAGE_ISO=$src
+        elif [[ -n "$src" ]]; then
+            attached+=("$src")
+        fi
+    done < <(disk_sources "$xml")
     # A session that ended before giving it back left its guard behind.
     if guard_in "$xml"; then
         GUARDED=true
@@ -6336,7 +6563,7 @@ cmd_session_end() {
     if [[ -e "$EGRESS_FILE" ]] && ! other_domain_running; then
         EGRESS_OWNED=true
     fi
-    if [[ -z "$DISK" && ${#attached[@]} -eq 0 && "$GUARDED" != true && ! -e "$GUARD_STATE_FILE" ]]; then
+    if [[ -z "$DISK" && ${#attached[@]} -eq 0 && "$GUARDED" != true && ! -e "$GUARD_STATE_FILE" && -z "$PACKAGE_ISO" ]]; then
         stop_console_bridge
         if [[ "$EGRESS_OWNED" == true ]]; then
             egress_remove
@@ -6350,7 +6577,7 @@ cmd_session_end() {
     # another session could be defining its own guard into the domain at this
     # very moment. Nothing to detach or redefine: no lock is needed (another
     # job may hold it, and a stale holder record can still be cleared).
-    if ((${#attached[@]} > 0)) || [[ "$GUARDED" == true ]]; then
+    if ((${#attached[@]} > 0)) || [[ "$GUARDED" == true || -n "$PACKAGE_ISO" ]]; then
         if [[ -z "$HOLDER_PID" ]] || ! holder_alive "$HOLDER_PID" "$DISK"; then
             take_lock
         fi
@@ -6367,6 +6594,10 @@ cmd_session_end() {
         fi
     fi
     if [[ -z "$DISK" && ${#attached[@]} -eq 0 ]]; then
+        detach_package last
+        if [[ -n "$PACKAGE_LEFT" ]] && ((judged == 0)); then
+            judged=5
+        fi
         if [[ "$GUARDED" != true ]]; then
             keep_guard_report
             rm -f -- "${GUARD_XML_FILE:?}" "${GUARD_FILE:?}" "${GUARD_STATE_FILE:?}" "${RESET_FILE:?}"
@@ -7203,7 +7434,9 @@ provision_install() {
 # The newest COMPLETE das-state snapshot on the booted drive's p2 (read-only
 # with a Received UUID, as das-recovery-state-sync.sh judges one), printed as
 # newest=<name> or newest=none.
+# $1 the received directory and $2 the state series; provision gives neither.
 proof_newest_state() {
+    printf "sub='%s' series='%s'\n" "${1:-nvme}" "${2:-das-state}"
     cat <<'EOF'
 src=$(findmnt -no SOURCE /) || { echo "cannot read the device of /"; exit 2; }
 top=/run/das-provision/proof
@@ -7212,8 +7445,8 @@ mount -o ro,subvolid=5 "${src%%[*}" "$top" || { echo "cannot mount the top level
 trap 'umount "$top" || echo "cannot unmount $top" >&2' EXIT
 # A listing that failed is never "none": the sync unit would have failed too,
 # and the two must not agree by both reading nothing.
-[ -d "$top/nvme" ] || { echo "no received 'nvme' directory on the top level"; exit 2; }
-list=$(find "$top/nvme" -mindepth 1 -maxdepth 1 -name 'das-state.*' -printf '%p\n') || { echo "cannot list $top/nvme"; exit 2; }
+[ -d "$top/$sub" ] || { echo "no received '$sub' directory on the top level"; exit 2; }
+list=$(find "$top/$sub" -mindepth 1 -maxdepth 1 -name "$series.*" -printf '%p\n') || { echo "cannot list $top/$sub"; exit 2; }
 n=
 for d in $(printf '%s\n' "$list" | LC_ALL=C sort -r); do
     info=$(btrfs subvolume show "$d" 2>/dev/null) || continue

@@ -8,13 +8,14 @@
 //! into a success.
 
 /// The session's steps in the order the script runs them.
-pub const STEPS: [&str; 22] = [
+pub const STEPS: [&str; 25] = [
     "preflight",
     "start",
     "wait",
     "boot",
     "egress",
     "repos",
+    "payload",
     "snapshot",
     "slot",
     "repo-level",
@@ -22,12 +23,14 @@ pub const STEPS: [&str; 22] = [
     "keyrings",
     "upgrade",
     "packages",
+    "das-package",
     "initramfs",
     "verify-btrbk",
     "verify-boot",
     "guard-engage",
     "reboot",
     "kernel",
+    "state-sync",
     "desktop",
     "poweroff",
     "giveback",
@@ -232,10 +235,14 @@ mod tests {
         assert_eq!(step_percent("newstep"), None);
         assert_eq!(step_percent("preflight"), Some(0));
         assert_eq!(step_percent("giveback"), Some(100));
-        assert_eq!(step_percent("upgrade"), Some(11 * 100 / 21));
+        assert_eq!(step_percent("upgrade"), Some(12 * 100 / 24));
         // the slot and repo-level steps and the desktop proof are steps the GUI knows
         assert!(step_percent("slot").is_some());
         assert!(step_percent("repo-level").is_some());
         assert!(step_percent("desktop").is_some());
+        // the three only a session given a package has
+        for step in ["payload", "das-package", "state-sync"] {
+            assert!(step_percent(step).is_some(), "{step}");
+        }
     }
 }
