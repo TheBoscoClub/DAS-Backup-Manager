@@ -13533,11 +13533,55 @@ mod tests {
         assert_eq!(verdict, BootVerdict::May, "{reasons:?}");
     }
 
+    /// plymouth's own tmpfiles.d file, in the shape it ships it: it appends to
+    /// the file mkinitcpio's creates (bd DAS-Backup-Manager-eg4j.23).
+    #[test]
+    fn a_line_appended_to_the_declared_file_is_read_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        shutdown_ramfs_root(root);
+        let plymouth = "usr/lib/tmpfiles.d/50-plymouth.conf";
+        write(
+            root,
+            plymouth,
+            "w+ /run/initramfs/mkinitcpio-shutdown.conf - - - - HOOKS+=(plymouth-shutdown)\\n\n",
+        );
+        assert_eq!(verdict_of(root), (BootVerdict::No, vec![]));
+        // What is appended runs with the rest, wherever its line sorts.
+        for name in [plymouth, "usr/lib/tmpfiles.d/10-first.conf"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            shutdown_ramfs_root(root);
+            write(
+                root,
+                "usr/lib/tmpfiles.d/20-job.conf",
+                "f+ /run/job 0755 root root - #!/bin/sh\\n\n",
+            );
+            write(root, name, "w+ /run/job - - - - btrbk run\\n\n");
+            shutdown_runs(root, "/run/job");
+            let (verdict, reasons) = verdict_of(root);
+            assert_eq!(verdict, BootVerdict::Will, "{name}: {reasons:?}");
+        }
+        // Appended to a file no line creates: nothing says what it holds.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        shutdown_ramfs_root(root);
+        write(root, plymouth, "w+ /run/job - - - - X=1\\n\n");
+        shutdown_runs(root, "/run/job");
+        assert_eq!(verdict_of(root).0, BootVerdict::May);
+    }
+
     #[test]
     fn a_second_line_for_the_path_or_a_parent_leaves_it_to_that_os() {
         for extra in [
             "w /run/initramfs/mkinitcpio-shutdown.conf - - - - echo\\n",
-            "w+ /run/initramfs/mkinitcpio-shutdown.conf - - - - echo\\n",
+            // Two appended lines: which comes first is not told.
+            "w+ /run/initramfs/mkinitcpio-shutdown.conf - - - - A=1\\n\n\
+             w+ /run/initramfs/mkinitcpio-shutdown.conf - - - - B=1\\n",
+            // An appended line whose text cannot be read, or that has none.
+            "w+ /run/initramfs/mkinitcpio-shutdown.conf - - - - X=%b\\n",
+            "w+ /run/initramfs/mkinitcpio-shutdown.conf - - - - -",
+            "w+! /run/initramfs/mkinitcpio-shutdown.conf - - - - X=1\\n",
             "L+ /run/initramfs/mkinitcpio-shutdown.conf - - - - /tmp/x",
             "C /run/initramfs/mkinitcpio-shutdown.conf - - - - /usr/share/x",
             "f /run/initramfs/mkinitcpio-shutdown.conf 0644 root root - X=1",

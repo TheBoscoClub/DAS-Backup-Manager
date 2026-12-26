@@ -595,13 +595,17 @@ fn unescape(raw: &str) -> Option<String> {
 
 impl Declared {
     /// What is declared at `rel`, root-relative (`run/initramfs`), if
-    /// exactly one plain line declares it and nothing else could change it.
+    /// exactly one plain line declares it and nothing else could change it,
+    /// but for one `w+` line that appends to a declared file (plymouth's to
+    /// mkinitcpio's): systemd makes the file before it writes to it, wherever
+    /// the two lines sort. Of two `w+` lines the order is not told.
     fn entry(&self, rel: &str) -> Option<Entry> {
         let path = format!("/{}", rel.trim_matches('/'));
         if path != "/run" && !path.starts_with("/run/") {
             return None;
         }
         let mut own = None;
+        let mut appended = None;
         for line in &self.lines {
             if has_glob(&line.path) {
                 // A glob that may match the path, or a parent of it, by either name.
@@ -611,10 +615,14 @@ impl Declared {
                     return None;
                 }
             } else if line.path == path {
-                if own.is_some() {
+                let slot = if line.kind == 'w' && line.modifiers == "+" {
+                    &mut appended
+                } else {
+                    &mut own
+                };
+                if slot.replace(line).is_some() {
                     return None;
                 }
-                own = Some(line);
             } else if path.starts_with(&format!("{}/", line.path)) && line.kind != 'd' {
                 // Something but a plain directory is made of a parent.
                 return None;
@@ -624,9 +632,15 @@ impl Declared {
         if !own.modifiers.chars().all(|c| matches!(c, '+' | '-' | '!')) {
             return None;
         }
-        match own.kind {
-            'd' => Some(Entry::Dir),
-            'f' => unescape(own.argument.as_deref().unwrap_or_default()).map(Entry::File),
+        match (own.kind, appended) {
+            ('d', None) => Some(Entry::Dir),
+            ('f', appended) => {
+                let mut text = unescape(own.argument.as_deref().unwrap_or_default())?;
+                if let Some(line) = appended {
+                    text.push_str(&unescape(line.argument.as_deref()?)?);
+                }
+                Some(Entry::File(text))
+            }
             _ => None,
         }
     }

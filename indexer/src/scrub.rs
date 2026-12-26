@@ -7996,6 +7996,7 @@ mod interrupted_pass_tests {
         take_interrupted_figures(&mut r, Ok(record), 1_000_000);
         let a = filed(&r);
         assert_eq!((a.duration_secs, a.known_duration()), (13, Some(13)));
+        assert_eq!(r.known_duration(), Some(13));
     }
 
     /// bd su1b.35: with no usable record the duration is unknown, in the
@@ -8007,6 +8008,7 @@ mod interrupted_pass_tests {
         let mut stale = interrupted_result();
         take_interrupted_figures(&mut stale, Ok(damaged_record(500_000)), 1_000_000);
         assert_eq!(filed(&stale).known_duration(), None);
+        assert_eq!(stale.known_duration(), None);
         let attempt = |outcome: &str| AttemptState {
             outcome: outcome.into(),
             ..Default::default()
@@ -9806,6 +9808,8 @@ mod nothing_scrubbed_tests {
     #[test]
     fn a_finished_record_with_nothing_scrubbed_is_not_clean() {
         assert!(!record(0, 0).is_clean());
+        assert!(record(0, 0).is_unproven());
+        assert!(!record(4096, 0).is_unproven());
         let r = result(0, 0);
         assert!(!r.ok());
         assert_eq!(r.status_word(), "UNPROVEN");
