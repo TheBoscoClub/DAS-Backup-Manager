@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The recovery OS reading names that OS's systemd version** (bd `DAS-Backup-Manager-mrx5`): a `systemd` row in the `RECOVERY OS` section and `os.systemd_version` in `--json` and the record, since what a boot starts depends on it; an older record loads with it unknown, and the record's schema version is unchanged
+
 - **Boot verdict reads generators, `etc/kernel/cmdline` and a lingering root** (bd `DAS-Backup-Manager-77w`): a custom generator and root's lingering user manager read "may"; units named by `systemd.wants=` or `systemd.unit=` are followed
 
 - **The nightly report's operations table fits its longest name** (`backup-run.sh` 4.27.0, bd `DAS-Backup-Manager-3gzs.14`): the name column was a fixed 21 characters, so a real label (`Target ` and a 20-character label or more) pushed its status out of line in the emailed report
@@ -240,6 +242,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Search no longer keeps a snapshot that btrbk pruned from the source** (bd `DAS-Backup-Manager-eg4j.33`): `reconcile`, and the pass inside `walk`, never judged an index row named by its source path
   - The row goes only when the source volume and every configured target are mounted, verified and hold no copy; if a target holds one, the row is renamed to that copy's path
   - Anything that cannot be told keeps the row and is printed with the reason (`kept` and `renamed` in `reconcile --json`)
+
+- **A boot command that multiplies no longer keeps the recovery-OS reading busy for hours** (bd `DAS-Backup-Manager-eg4j.36`): one reading takes at most 524288 steps over all the commands it reads (a word, a directory searched, a path named), then says "may", with that as the reason; the heaviest ordinary OS the tests make takes 90. A `tmpfiles.d` path of 4096 bytes or more, longer than the kernel takes, declares nothing
+
+- **A `tmpfiles.d` line below a tree a `C` line copies no longer reads a false "no"** (bd `DAS-Backup-Manager-eg4j.35`): the copied tree may hold a link into `/run`, so nothing under `/run` is taken as declared unless the tree is on the drive and holds no link, as every stock one does
+
+- **The recorded enabled units name a unit enabled through an alias** (bd `DAS-Backup-Manager-7a3p`): a display manager, enabled only by `etc/systemd/system/display-manager.service`, was missing from `os.enabled_units`; it is now listed as `sddm.service`, and a unit wanted by an alias's name is listed by its own. The boot verdict and the guest agent's "starts at boot" still count only what starts a unit
+
+- **A recovery drive whose ESP was not read no longer warns "btrbk may run at boot"** (`backup-run.sh` 4.28.2, bd `DAS-Backup-Manager-eg4j.22`): the one-line reason names each kind of warning, so an ESP another program holds reads `its ESP was not read: see the ESP row`, in the nightly and in `btrdasd backup run`
+
+- **A name read from a recovery drive cannot forge a report row** (bd `DAS-Backup-Manager-7jk`): kernel, package, unit and cron file names, and the reasons built from them, are printed with every control character as `?` — the `RECOVERY OS` section, `btrdasd health`, `btrdasd doctor`, the run's Recovery OS detail and the GUI's unattended-session reason; `--json` keeps them as they are, escaped by JSON
 
 - **Boot verdict no longer crashes on deeply nested commands** (bd `DAS-Backup-Manager-eg4j.26`): more than eight commands inside one another on a line read "may", and braces and globs expand without recursion
 

@@ -6,6 +6,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::config::{Config, Target, TargetRole};
+use crate::holders::safe;
 use crate::recovery_os::{
     Assessment, BootVerdict, GuestAgent, HostVersions, RecoveryOs, StoredDrive, StoredState,
     assess, newest_kernel,
@@ -110,7 +111,7 @@ fn agent_words(a: &GuestAgent) -> String {
             }
         }
         GuestAgent::Read { .. } => "not installed".to_string(),
-        GuestAgent::Unreadable { reason } => format!("unreadable: {reason}"),
+        GuestAgent::Unreadable { reason } => format!("unreadable: {}", safe(reason)),
     }
 }
 
@@ -148,7 +149,11 @@ pub fn unattended_possible(
         ));
     };
     if let Some(e) = &d.error {
-        return Err(format!("the last reading of {} failed: {e}", target.label));
+        return Err(format!(
+            "the last reading of {} failed: {}",
+            target.label,
+            safe(e)
+        ));
     }
     let Some(os) = &d.os else {
         return Err(format!("the record of {} holds no reading", target.label));

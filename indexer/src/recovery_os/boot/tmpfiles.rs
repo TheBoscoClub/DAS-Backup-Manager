@@ -36,7 +36,9 @@
 //!   have no such line, and its `L /var/run ../run` is the link this reads
 //!   already ([`leads_where_read`]; bd DAS-Backup-Manager-eg4j.23); and none
 //!   of any type elsewhere ([`outside_is_plain`]) has a parent that
-//!   is a link the image makes (`L`, a glob counts) or one on its disk (each
+//!   is a link the image makes (`L`, a glob counts), one in a tree another
+//!   line copies there (`C`, unless that tree is here and holds no link; bd
+//!   DAS-Backup-Manager-eg4j.35) or one on its disk (each
 //!   name a glob may stand for is looked at), or under `/proc`
 //!   (`/proc/self/root/run`) but `/proc/sys`; a line that writes (`f`, `F`,
 //!   `w`, `C`) also when its own name is such a link or it is under `/dev`.
@@ -53,7 +55,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::{
-    Entry as OnDisk, FileRead, Listing, MountFlags, Mounts, entry_at, list_dir, read_file,
+    Entry as OnDisk, FileRead, Listing, MountFlags, Mounts, entry_at, list_dir, read_file, shadowed,
 };
 
 /// Where tmpfiles.d is read, highest precedence first (`tmpfiles.d(5)`,
@@ -94,6 +96,8 @@ struct Outside {
     kind: char,
     /// Absolute, simplified; a glob's characters as written.
     path: String,
+    /// The last field, as written: what a `C` line copies.
+    argument: Option<String>,
 }
 
 /// The lines of an image's tmpfiles.d that touch `/run`.
@@ -154,7 +158,7 @@ pub(super) fn read_declarations(root: &Path, probe: MountFlags, mounts: &Mounts)
             FileRead::Unread(_) | FileRead::Unknown(_) => return Declarations::Unread,
         }
     }
-    if through_a_link(&lines) || !outside_is_plain(root, &outside) {
+    if through_a_link(&lines) || !outside_is_plain(root, &outside, mounts) {
         return Declarations::Unread;
     }
     Declarations::Read(Declared { lines })
@@ -220,16 +224,21 @@ fn leads_where_read(path: &str, target: Option<&str>) -> bool {
 ///   writes (`f`, `F`, `w`, `C`), under `/dev` (`/dev/fd`);
 /// - no link the image makes (`L`, a glob counts) is a parent of it, or for
 ///   a line that writes, it;
+/// - nor does it have such a place at or under the path of another line that
+///   copies a tree (`C`), unless that tree holds no link
+///   ([`copies_no_link`]; bd DAS-Backup-Manager-eg4j.35);
 /// - on the image's disk no parent is a link (each name a glob may stand for
 ///   is looked at), nor, for a line that writes, it, unless it ends in a
 ///   glob: the names that glob matches are not followed.
-fn outside_is_plain(root: &Path, outside: &[Outside]) -> bool {
-    let links: Vec<&str> = outside
+fn outside_is_plain(root: &Path, outside: &[Outside], mounts: &Mounts) -> bool {
+    let links: Vec<(usize, &Outside)> = outside
         .iter()
-        .filter(|o| o.kind == 'L')
-        .map(|o| o.path.as_str())
+        .enumerate()
+        .filter(|(_, o)| matches!(o.kind, 'L' | 'C'))
         .collect();
-    for line in outside {
+    // Each copied tree is looked at once, and only when a line needs it.
+    let mut plain: BTreeMap<usize, bool> = BTreeMap::new();
+    for (own, line) in outside.iter().enumerate() {
         let path = line.path.as_str();
         if ["/sys/", "/proc/sys/"]
             .iter()
@@ -244,12 +253,20 @@ fn outside_is_plain(root: &Path, outside: &[Outside]) -> bool {
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         let mut at = if writes { path } else { parent };
         while !at.is_empty() {
-            // Either may be the glob.
-            if links
-                .iter()
-                .any(|link| may_match(link, at) || may_match(at, link))
-            {
-                return false;
+            for (i, link) in &links {
+                // Either may be the glob. A copy is no link on its own way.
+                if (link.kind == 'C' && *i == own)
+                    || !(may_match(&link.path, at) || may_match(at, &link.path))
+                {
+                    continue;
+                }
+                let no_link = link.kind == 'C'
+                    && *plain
+                        .entry(*i)
+                        .or_insert_with(|| copies_no_link(root, link, mounts));
+                if !no_link {
+                    return false;
+                }
             }
             at = at.rsplit_once('/').map_or("", |(up, _)| up);
         }
@@ -258,6 +275,48 @@ fn outside_is_plain(root: &Path, outside: &[Outside]) -> bool {
         }
         if writes && !has_glob(name) && is_link(root, path) {
             return false;
+        }
+    }
+    true
+}
+
+/// Whether what the `C` line `copy` copies surely holds no link: a file, or a
+/// directory of files and directories, read here whole (at most [`MAX_NAMES`]
+/// of them) and as boot sees it ([`shadowed`]). Its source is its argument,
+/// else its own path under `/usr/share/factory` (`tmpfiles.d(5)`). One with a
+/// specifier or an escape in it, or that is not here, may hold one.
+fn copies_no_link(root: &Path, copy: &Outside, mounts: &Mounts) -> bool {
+    let source = match copy.argument.as_deref() {
+        Some(named) => named.to_string(),
+        None => format!("/usr/share/factory{}", copy.path),
+    };
+    if source.contains(['%', '\\', '"', '\'']) {
+        return false;
+    }
+    let Some(source) = simplify(&source) else {
+        return false;
+    };
+    let mut left = MAX_NAMES;
+    let mut todo = vec![source.trim_start_matches('/').to_string()];
+    while let Some(rel) = todo.pop() {
+        if shadowed(Some(mounts), &rel).is_some() {
+            return false;
+        }
+        match entry_at(root, &rel) {
+            OnDisk::File => {}
+            OnDisk::Dir => {
+                let Listing::Names(names) = list_dir(root, &rel) else {
+                    return false;
+                };
+                if names.len() > left {
+                    return false;
+                }
+                left -= names.len();
+                todo.extend(names.into_iter().map(|name| format!("{rel}/{name}")));
+            }
+            OnDisk::Symlink(_) | OnDisk::Other | OnDisk::Absent | OnDisk::Unreadable(_) => {
+                return false;
+            }
         }
     }
     true
@@ -273,6 +332,9 @@ fn is_link(root: &Path, path: &str) -> bool {
 
 /// How many names a glob in a parent may stand for before this gives up.
 const MAX_NAMES: usize = 4096;
+/// `PATH_MAX`, its ending zero included: no path the kernel takes is longer,
+/// and each parent of one is looked at (bd DAS-Backup-Manager-eg4j.36).
+const MAX_PATH: usize = 4096;
 
 /// Whether `parent`, a directory path (a glob in any name), or a directory on
 /// its way is a link on the image's disk, or cannot be told: each name a glob
@@ -381,10 +443,19 @@ fn parse(text: &str) -> Result<(Vec<Line>, Vec<Outside>), String> {
         let Some(base) = letters.next() else {
             continue;
         };
+        if simple.len() >= MAX_PATH {
+            return Err(format!(
+                "a path of {} bytes, more than any path has",
+                simple.len()
+            ));
+        }
+        // `-` leaves a field unset.
+        let argument = fields.get(6).filter(|a| a.as_str() != "-").cloned();
         let Some(path) = under_run(&simple) else {
             outside.push(Outside {
                 kind: base,
                 path: simple,
+                argument,
             });
             continue;
         };
@@ -393,8 +464,6 @@ fn parse(text: &str) -> Result<(Vec<Line>, Vec<Outside>), String> {
             // there: the glob it is read as never matches what it reaches.
             return Err(format!("{line}: a specifier where /run may begin"));
         }
-        // `-` leaves a field unset.
-        let argument = fields.get(6).filter(|a| a.as_str() != "-").cloned();
         if base == 'L' && leads_where_read(&simple, argument.as_deref()) {
             continue;
         }
@@ -764,6 +833,16 @@ mod tests {
         assert!(!parent_is_link(root, "/d/*"));
         std::fs::write(root.join("d/more"), "").unwrap();
         assert!(parent_is_link(root, "/d/*"));
+    }
+
+    /// No path that long is anything (bd DAS-Backup-Manager-eg4j.36).
+    #[test]
+    fn a_path_longer_than_the_kernel_takes_declares_nothing() {
+        let path = |dir: &str, len: usize| format!("{dir}{}", "a".repeat(len - dir.len()));
+        for dir in ["/run/", "/etc/"] {
+            assert!(parse(&format!("d {} 0755\n", path(dir, 4095))).is_ok());
+            assert!(parse(&format!("d {} 0755\n", path(dir, 4096))).is_err());
+        }
     }
 
     #[test]

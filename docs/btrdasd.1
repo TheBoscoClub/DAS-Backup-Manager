@@ -2393,7 +2393,9 @@ are resolved in the names it gives and in its commands \(em but a template's
 own instance, a connection's, is unknown \(em and a template left over is
 instantiated as systemd does; a name with any other specifier is unknown. A
 unit reached again sooner than before passes that on to what it starts; at
-most 4096 units are read and 262144 starts followed (more is unknown), and
+most 4096 units are read and 262144 starts followed, and 524288 steps taken
+over their commands (a word read, a directory searched for a program, a path
+another interpreter's script names); more is unknown, and
 each way a unit is started is reported.
 .PP
 A unit runs btrbk if a command it runs names it \(em a word that is
@@ -2688,7 +2690,9 @@ have none, and its
 is that link as it is \(em and any line of any type elsewhere that has a
 parent which is a link the image makes
 .RB ( L ,
-a glob counts) or a link on the image's disk (each name a glob may stand for
+a glob counts), or may be one in a tree another line copies there
+.RB ( C ,
+unless that tree is on the disk and holds no link), or a link on the image's disk (each name a glob may stand for
 is looked at), or is under
 .I /proc
 (except
@@ -2716,7 +2720,7 @@ Paths under
 .I /sys
 and
 .I /proc/sys
-are exempt. It rests on the limit below for what is put in place at boot:
+are exempt; a path of 4096 bytes or more declares nothing. It rests on the limit below for what is put in place at boot:
 a path declared there is still unknown to a service, the initramfs or a
 .I /run/tmpfiles.d
 that writes it besides
@@ -3046,6 +3050,10 @@ manager's own config); units udev, D\-Bus or a mount starts; user units, and
 a user manager that starts them, but a lingering root user's; and
 .IR /etc/rc.local .
 .PP
+.B systemd
+is the version of that OS's own systemd package, whose rules what follows is
+read by, or
+.BR unknown .
 .B "Enabled timers"
 lists the enabled timers by the tree that enables them, e.g.
 .RB \(dq "btrbk.timer, fstrim.timer (etc); shadow.timer (usr/lib)" \(dq;
@@ -3065,6 +3073,15 @@ is
 with what was ruled out, such as a runner whose config is absent so that
 btrbk would stop at once. What could not be read is also listed under
 .BR "Could not read" .
+A control character in a name read from the drive (a newline, a terminal
+escape) is printed as
+.BR ? ,
+here and in
+.B btrdasd health
+and
+.BR "btrdasd doctor" ;
+.B \-\-json
+keeps it, escaped as JSON does.
 .PP
 The OS is
 .B STALE
@@ -3191,11 +3208,23 @@ and
 .BR last_applied_upgrade ,
 .BR install ,
 or null when there is no age).
+.B os.systemd_version
+is the version of its systemd package, or null when it could not be read
+(also in a record made before it was kept).
 .B os.enabled_units
 is
 .B "{\(dqstate\(dq: \(dqlisted\(dq, \(dqunits\(dq: [{\(dqname\(dq: ..., \(dqdirs\(dq: [...]}]}"
 or
-.BR "{\(dqstate\(dq: \(dqunreadable\(dq, \(dqreason\(dq: \(dq...\(dq}" ;
+.BR "{\(dqstate\(dq: \(dqunreadable\(dq, \(dqreason\(dq: \(dq...\(dq}" ,
+a unit enabled through an alias
+.RB ( display\-manager.service )
+by its own name
+.RB ( sddm.service ),
+with
+.I etc/systemd/system
+among its
+.B dirs
+when an alias link there names it;
 .B os.btrbk_config
 is
 .BR "{\(dqstate\(dq: \(dqpresent\(dq, \(dqpath\(dq: \(dq/etc/btrbk/btrbk.conf\(dq, \(dqsize_bytes\(dq: N}" ,
@@ -3256,8 +3285,9 @@ an operation: exit 0 is OK (the detail reads
 naming any mirror that was not mounted),
 exit 1 is WARN, its detail saying
 .BR stale ,
-.B btrbk may run at boot
-or both, as the section's
+.BR "btrbk may run at boot" ,
+.B its ESP was not read
+(another program holds its mount) or several of them, as the section's
 .B Result
 and
 .B WARNING

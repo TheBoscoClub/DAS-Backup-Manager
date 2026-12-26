@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use crate::caldate::{date_of, day_number};
 use crate::config::{Config, TargetRole};
 use crate::fsutil::CommandRunner;
+use crate::holders::safe;
 
 /// Where `btrdasd recovery-os status --state-file` keeps the last reading of
 /// each drive, so `btrdasd health` can show it between runs.
@@ -109,7 +110,14 @@ pub struct RecoveryOs {
     /// Whether pacman's database could be listed. When false, a package
     /// missing from `packages` is unknown, not "not installed".
     pub packages_read: bool,
-    /// The units systemd starts in this OS, by name. A record of schema
+    /// The version of the `systemd` package, as pacman has it: the boot
+    /// reading below follows systemd's rules, which change between versions
+    /// (bd DAS-Backup-Manager-mrx5). `None` when it could not be read, and in
+    /// a record made before it was kept; a version without the field ignores
+    /// it, so the schema version stays.
+    #[serde(default)]
+    pub systemd_version: Option<String>,
+    /// The units enabled in this OS, by name. A record of schema
     /// version 2 has none of the three readings below; it loads with each
     /// one "not read", which is unknown, never "none".
     #[serde(default)]
@@ -135,13 +143,16 @@ pub struct RecoveryOs {
     pub problems: Vec<String>,
 }
 
-/// The units systemd starts in a recovery OS: every name in the dependency
-/// directories (`<unit>.wants/`, `.requires/`, `.upholds/`) of its three
-/// persistent unit trees — `etc/systemd/system`, where `systemctl enable`
-/// puts its links, and `usr/local/lib/systemd/system` and
-/// `usr/lib/systemd/system`, where packages enable their own. Each entry is a
-/// symlink to a unit file; only the names are read — never a link, never its
-/// target, which may not exist and, being absolute, would name the host's.
+/// The units enabled in a recovery OS: every name in the dependency
+/// directories (`<unit>.wants/`, `.requires/`, `.upholds/`) of its persistent
+/// unit trees ([`boot::UNIT_TREES`]) — `etc/systemd/system`, where `systemctl
+/// enable` puts its links, `usr/lib/systemd/system`, where packages enable
+/// their own, and the others — and every unit an `Alias=` link directly in
+/// `etc/systemd/system` names, as `display-manager.service` names the display
+/// manager (bd DAS-Backup-Manager-7a3p). A unit reached by an alias has its
+/// own name here. Links are read as the boot reading reads them (only where
+/// that leaves no access time); an alias whose link is not read keeps its
+/// name, and one directly in `etc/systemd/system` is then not listed.
 ///
 /// Stored as `{"state": "listed", "units": [{"name": ..., "dirs": [...]}]}`
 /// or `{"state": "unreadable", "reason": "..."}`.
@@ -171,7 +182,9 @@ impl Default for EnabledUnits {
 pub struct EnabledUnit {
     pub name: String,
     /// The dependency directories that name it, relative to the root
-    /// (`etc/systemd/system/timers.target.wants`), highest tree first.
+    /// (`etc/systemd/system/timers.target.wants`), highest tree first; the
+    /// tree itself, `etc/systemd/system`, for an alias link there, which
+    /// enables the unit without starting it.
     pub dirs: Vec<String>,
 }
 
@@ -573,6 +586,8 @@ pub mod esp;
 /// is ruled out. A warning is not a staleness reason; see
 /// [`Assessment::warnings`].
 ///
+/// Its first words tell it from the other warnings ([`warning_kinds`]).
+///
 /// A "may" beside no btrbk config at all ([`BtrbkConfig::Absent`]) is no
 /// warning: `btrbk run` stops before doing anything without one, the same
 /// rule `recovery-os-install.sh verify` accepts a rebuild by (bd
@@ -594,6 +609,39 @@ pub fn boot_warning(os: &RecoveryOs) -> Option<String> {
          metal or in the update VM",
         at_boot.reasons.join("; ")
     ))
+}
+
+/// The warning that a drive's ESP was not read, another program's mount of it
+/// being held. `check_recovery_os` in `scripts/backup-run.sh` knows it by its
+/// first words, and `tests/test_recovery_os.sh` reads this line for it.
+const ESP_NOT_READ_WARNING: &str =
+    "the ESP was not read: another program holds its mount (see the ESP row)";
+
+/// One reason per kind of warning among `warnings`, for the one-line detail
+/// of a run: a boot warning's names btrbk, the ESP's names the ESP, and one of
+/// neither kind points at its row (bd DAS-Backup-Manager-eg4j.22).
+fn warning_kinds<'a>(warnings: impl Iterator<Item = &'a String>) -> Vec<&'static str> {
+    let (mut boot, mut esp, mut other) = (false, false, false);
+    for w in warnings {
+        if ["btrbk will run ", "btrbk may run "]
+            .iter()
+            .any(|p| w.starts_with(p))
+        {
+            boot = true;
+        } else if w.starts_with("the ESP was not read") {
+            esp = true;
+        } else {
+            other = true;
+        }
+    }
+    [
+        (boot, "btrbk may run at boot"),
+        (esp, "its ESP was not read: see the ESP row"),
+        (other, "it has a warning: see WARNING"),
+    ]
+    .into_iter()
+    .filter_map(|(found, why)| found.then_some(why))
+    .collect()
 }
 
 fn unquote(v: &str) -> &str {
@@ -756,7 +804,8 @@ fn inspect_with_fs(root: &Path, probe: MountFlags, fs_uuid: Option<&str>) -> Rec
                     continue;
                 };
                 let agent = dir_name == GUEST_AGENT_PACKAGE;
-                if !agent && !WATCHED_PACKAGES.contains(&dir_name) {
+                let systemd = dir_name == "systemd";
+                if !agent && !systemd && !WATCHED_PACKAGES.contains(&dir_name) {
                     continue;
                 }
                 let rel = format!("{PACMAN_LOCAL}/{entry}/desc");
@@ -765,6 +814,8 @@ fn inspect_with_fs(root: &Path, probe: MountFlags, fs_uuid: Option<&str>) -> Rec
                         Some((name, version)) if name == dir_name => {
                             if agent {
                                 seen = seen.map(|_| true);
+                            } else if systemd {
+                                os.systemd_version = Some(version);
                             } else {
                                 os.packages.insert(name, version);
                             }
@@ -875,7 +926,17 @@ fn guest_agent_in(root: &Path, installed: Option<bool>, units: &EnabledUnits) ->
     if let EnabledUnits::Listed { units } = units
         && let Some(u) = units.iter().find(|u| u.name == GUEST_AGENT_UNIT)
     {
-        return read(true, format!("enabled in {}", u.dirs.join(", ")));
+        // An alias link names it and starts nothing: only a dependency
+        // directory does.
+        let starts: Vec<&str> = u
+            .dirs
+            .iter()
+            .map(String::as_str)
+            .filter(|dir| boot::is_dependency_dir(dir))
+            .collect();
+        if !starts.is_empty() {
+            return read(true, format!("enabled in {}", starts.join(", ")));
+        }
     }
     let etc_rule = format!("etc/udev/rules.d/{GUEST_AGENT_RULE}");
     match lstat_in_root(root, &etc_rule) {
@@ -1004,8 +1065,9 @@ pub struct Assessment {
     pub stale: bool,
     /// Why it is stale; empty exactly when it is current.
     pub reasons: Vec<String>,
-    /// What to look at before booting it, whatever its age: [`boot_warning`].
-    /// A warning does not make it stale.
+    /// What to look at whatever its age: a [`boot_warning`], and that its ESP
+    /// was not read because another program holds it. A warning does not make
+    /// it stale.
     pub warnings: Vec<String>,
     /// What would stop that OS's boot: an `etc/fstab` entry naming a
     /// partition this drive does not have ([`fstab_problems`]; bd
@@ -1612,11 +1674,7 @@ pub fn status_noting_until(
                             // DAS-Backup-Manager-eg4j.19); a key not
                             // configured stays a said row.
                             if why.contains(crate::mount::ESP_HELD) {
-                                assessment.warnings.push(
-                                    "the ESP was not read: another program holds its mount \
-                                     (see the ESP row)"
-                                        .to_string(),
-                                );
+                                assessment.warnings.push(ESP_NOT_READ_WARNING.to_string());
                             } else if why.contains(crate::mount::ESP_DEVICE_UNKNOWN) {
                                 assessment.warnings.push(
                                     "the ESP was not read: another program has it mounted and \
@@ -1691,9 +1749,13 @@ fn timers_text(units: &EnabledUnits) -> String {
     let groups: Vec<String> = boot::UNIT_TREES
         .iter()
         .filter_map(|tree| {
-            let prefix = format!("{tree}/");
             let names: Vec<&str> = timer_names(units)
-                .filter(|u| u.dirs.first().is_some_and(|d| d.starts_with(&prefix)))
+                .filter(|u| {
+                    u.dirs.first().is_some_and(|d| {
+                        d.strip_prefix(tree)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    })
+                })
                 .map(|u| u.name.as_str())
                 .collect();
             (!names.is_empty()).then(|| {
@@ -1822,7 +1884,9 @@ fn verdict(a: &Assessment) -> String {
     }
 }
 
-/// The `RECOVERY OS` block of the backup report.
+/// The `RECOVERY OS` block of the backup report. Every value goes through
+/// [`safe`]: a name on the drive is whatever that OS holds, and one with a
+/// newline must not make a row of its own (bd DAS-Backup-Manager-7jk).
 pub fn format_section(entries: &[DriveEntry], host: &HostVersions) -> String {
     let mut out = String::from("RECOVERY OS\n");
     if entries.is_empty() {
@@ -1834,12 +1898,16 @@ pub fn format_section(entries: &[DriveEntry], host: &HostVersions) -> String {
         match &e.report {
             DriveReport::NotMounted => out.push_str(&format!("  {}  not mounted\n", e.label)),
             DriveReport::Unreadable(why) => {
-                out.push_str(&format!("  {}  ({root})  UNREADABLE: {why}\n", e.label));
+                out.push_str(&format!(
+                    "  {}  ({root})  UNREADABLE: {}\n",
+                    e.label,
+                    safe(why)
+                ));
             }
             DriveReport::Inspected { os, assessment } => {
                 let upgrade = upgrade_text(os);
                 let kernel = or_unknown(newest_kernel(&os.kernels).map(String::as_str));
-                let row = |k: &str, v: &str| format!("    {k:<20}{v}\n");
+                let row = |k: &str, v: &str| format!("    {k:<20}{}\n", safe(v));
                 out.push_str(&format!("  {}  ({root})\n", e.label));
                 out.push_str(&row("OS", or_unknown(os.os_name.as_deref())));
                 out.push_str(&row("Installed", or_unknown(os.installed.as_deref())));
@@ -1855,6 +1923,7 @@ pub fn format_section(entries: &[DriveEntry], host: &HostVersions) -> String {
                     "das-backup-manager",
                     &package_text(os, "das-backup-manager"),
                 ));
+                out.push_str(&row("systemd", or_unknown(os.systemd_version.as_deref())));
                 out.push_str(&row("Enabled timers", &timers_text(&os.enabled_units)));
                 out.push_str(&row("btrbk config", &btrbk_config_text(&os.btrbk_config)));
                 out.push_str(&row("btrbk at boot", &at_boot_text(&os.btrbk_at_boot)));
@@ -2002,12 +2071,13 @@ pub fn format_epoch_utc(epoch: i64) -> String {
 pub struct RecoveryHealth {
     /// One summary line per mirror target.
     pub lines: Vec<String>,
-    /// Stale, unreadable or never-checked drives, and every [`boot_warning`];
-    /// these make health WARNING.
+    /// Stale, unreadable or never-checked drives, and every warning of a
+    /// reading; these make health WARNING.
     pub warnings: Vec<String>,
 }
 
-/// One line per stale reason and boot warning of `label`'s reading.
+/// One line per stale reason and warning of `label`'s reading, made [`safe`]
+/// to print.
 fn assessment_warnings(label: &str, a: &Assessment) -> Vec<String> {
     let stale = a.stale.then(|| {
         format!(
@@ -2022,11 +2092,13 @@ fn assessment_warnings(label: &str, a: &Assessment) -> Vec<String> {
                 .iter()
                 .map(|w| format!("Recovery OS on '{label}': {w}")),
         )
+        .map(|line| safe(&line))
         .collect()
 }
 
 /// `<label> (<when>): installed …, last full upgrade …, age …, kernel …,
-/// enabled timers …, btrbk at boot will|may|no — current|STALE: …`.
+/// enabled timers …, btrbk at boot will|may|no — current|STALE: …`, made
+/// [`safe`] to print.
 fn summary(label: &str, when: &str, os: &RecoveryOs, a: &Assessment) -> String {
     let upgrade = upgrade_text(os);
     let kernel = or_unknown(newest_kernel(&os.kernels).map(String::as_str));
@@ -2040,14 +2112,14 @@ fn summary(label: &str, when: &str, os: &RecoveryOs, a: &Assessment) -> String {
         1 => "; 1 path unreadable".to_string(),
         n => format!("; {n} paths unreadable"),
     };
-    format!(
+    safe(&format!(
         "{label} ({when}): installed {}, last full upgrade {upgrade}, age {}, kernel {kernel}, \
          enabled timers {}, btrbk at boot {} — {state}{unreadable}",
         or_unknown(os.installed.as_deref()),
         age_text(a),
         timers_short(&os.enabled_units),
         verdict_word(os.btrbk_at_boot.verdict)
-    )
+    ))
 }
 
 /// Live readings for mounted mirror targets, the stored record for the rest.
@@ -2103,6 +2175,7 @@ pub fn health_reading(
                     h.warnings.extend(assessment_warnings(label, &assessment));
                 }
                 Err(why) => {
+                    let why = safe(&why);
                     h.lines
                         .push(format!("{label} (live): OS root unreadable: {why}"));
                     h.warnings
@@ -2113,6 +2186,7 @@ pub fn health_reading(
         }
         let stored = match state {
             Err(err) => {
+                let err = safe(err);
                 h.lines.push(format!(
                     "{label}: {absent}; stored record unreadable: {err}"
                 ));
@@ -2147,7 +2221,7 @@ pub fn health_reading(
                 error,
                 ..
             }) => {
-                let why = or_unknown(error.as_deref());
+                let why = safe(or_unknown(error.as_deref()));
                 let when = format_epoch_utc(*checked_epoch);
                 h.lines
                     .push(format!("{label} (as of {when}): OS root unreadable: {why}"));
@@ -2413,12 +2487,14 @@ pub fn classify(entries: &[DriveEntry], state_error: Option<&str>) -> (RecordSta
     let mut failures: Vec<String> = entries
         .iter()
         .filter_map(|e| match &e.report {
-            DriveReport::Unreadable(why) => Some(format!("{} could not be read: {why}", e.label)),
+            DriveReport::Unreadable(why) => {
+                Some(format!("{} could not be read: {}", e.label, safe(why)))
+            }
             _ => None,
         })
         .collect();
     if let Some(e) = state_error {
-        failures.push(format!("could not record the result: {e}"));
+        failures.push(format!("could not record the result: {}", safe(e)));
     }
     if !failures.is_empty() {
         return (RecordStatus::Fail, failures.join("; "));
@@ -2435,9 +2511,7 @@ pub fn classify(entries: &[DriveEntry], state_error: Option<&str>) -> (RecordSta
         if assessments().any(|a| a.stale) {
             why.push("stale");
         }
-        if assessments().any(|a| !a.warnings.is_empty()) {
-            why.push("btrbk may run at boot");
-        }
+        why.extend(warning_kinds(assessments().flat_map(|a| &a.warnings)));
         if assessments().any(|a| !a.boot_problems.is_empty()) {
             why.push("its boot may stop: see BOOT PROBLEM");
         }
@@ -2604,7 +2678,8 @@ pub fn record(cfg: &Config, state_file: &Path, note: &mut dyn FnMut(String)) -> 
 /// One drive as JSON: `status` is `current`, `stale`, `unreadable` or
 /// `not_mounted`; `mount_uuid` is [`DriveEntry::mount_uuid`]; `os` and
 /// `assessment` are null unless it was inspected. A
-/// boot warning is in `assessment.warnings` and leaves `status` as it is.
+/// warning (a [`boot_warning`], or that the ESP was not read) is in
+/// `assessment.warnings` and leaves `status` as it is.
 pub fn entry_json(entry: &DriveEntry) -> serde_json::Value {
     let (status, os, assessment, error) = match &entry.report {
         DriveReport::NotMounted => ("not_mounted", None, None, None),
@@ -4782,7 +4857,15 @@ mod tests {
             a3.warnings
         );
         assert!(a3.boot_problems.is_empty());
-        assert_eq!(classify(&entries, None).0, RecordStatus::Warn);
+        // Its one-line reason names the ESP, not btrbk (bd
+        // DAS-Backup-Manager-eg4j.22).
+        assert_eq!(
+            classify(&entries, None),
+            (
+                RecordStatus::Warn,
+                "its ESP was not read: see the ESP row — see RECOVERY OS in the report".to_string()
+            )
+        );
         assert!(
             format_section(&entries, &current_host()).contains("pid 300 kate holds it"),
             "{}",
@@ -5130,6 +5213,7 @@ mod tests {
              \x20   btrfs-progs         6.10-1 (host 6.17-1)\n\
              \x20   btrbk               0.32.6-1\n\
              \x20   das-backup-manager  not installed\n\
+             \x20   systemd             unknown\n\
              \x20   Enabled timers      fstrim.timer (etc); shadow.timer (usr/lib)\n\
              \x20   btrbk config        none: /etc/btrbk.conf and /etc/btrbk/btrbk.conf are absent\n\
              \x20   btrbk at boot       no\n\
@@ -5310,6 +5394,7 @@ mod tests {
         let text = format_section(std::slice::from_ref(&e), &h);
         let tail = format!(
             "    das-backup-manager  not installed\n\
+             \x20   systemd             unknown\n\
              \x20   Enabled timers      btrbk.timer, fstrim.timer (etc); shadow.timer (usr/lib)\n\
              \x20   btrbk config        /etc/btrbk/btrbk.conf ({} bytes)\n\
              \x20   btrbk at boot       will\n\
@@ -6383,6 +6468,13 @@ mod tests {
             )
         );
         assert!(!os.guest_agent.runs_at_boot());
+        // An alias of it starts nothing by itself (bd
+        // DAS-Backup-Manager-7a3p).
+        let alias = dir.path().join(ETC).join("dbus-org.agent.service");
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(format!("/{VENDOR}/qemu-guest-agent.service"), &alias).unwrap();
+        let os = inspect(dir.path());
+        assert!(!os.guest_agent.runs_at_boot(), "{:?}", os.guest_agent);
         // No rule, but enabled by a link: it runs.
         enable(
             dir.path(),
@@ -6688,6 +6780,141 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    /// What systemd starts, and how, changes between its versions, so the
+    /// reading says which one it was made of (bd DAS-Backup-Manager-mrx5).
+    #[test]
+    fn the_reading_names_the_systemd_it_was_made_of() {
+        let dir = tempfile::tempdir().unwrap();
+        current_root(dir.path());
+        let h = current_host();
+        let read = || {
+            let e = inspect_drive("A", dir.path(), &h, TODAY, 60);
+            let section = format_section(std::slice::from_ref(&e), &h);
+            (entry_json(&e)["os"].clone(), section)
+        };
+        // Not in pacman's database: null, and said to be unknown.
+        let (os, section) = read();
+        assert_eq!(os["systemd_version"], serde_json::Value::Null);
+        assert!(
+            section.contains("\n    systemd             unknown\n"),
+            "{section}"
+        );
+        add_pkg(
+            dir.path(),
+            "systemd-libs-261.1-1",
+            "systemd-libs",
+            "261.1-1",
+        );
+        add_pkg(dir.path(), "systemd-262.3-1", "systemd", "262.3-1");
+        let (os, section) = read();
+        assert_eq!(os["systemd_version"], "262.3-1");
+        assert!(
+            section.contains("\n    systemd             262.3-1\n"),
+            "{section}"
+        );
+        // Not one of the watched packages: `packages` stays what it was.
+        assert!(os["packages"].get("systemd").is_none(), "{os}");
+        // Kept by the record, and a record without it loads as not known.
+        let mut old = os.clone();
+        let with: RecoveryOs = serde_json::from_value(os).unwrap();
+        assert_eq!(with.systemd_version.as_deref(), Some("262.3-1"));
+        old.as_object_mut().unwrap().remove("systemd_version");
+        let without: RecoveryOs = serde_json::from_value(old).unwrap();
+        assert_eq!(without.systemd_version, None);
+    }
+
+    /// No text the drive's names reach holds a control character: a name with
+    /// a newline would forge a row, one with an escape would drive the
+    /// terminal (bd DAS-Backup-Manager-7jk).
+    #[test]
+    fn a_name_read_from_the_drive_never_starts_a_line_or_a_terminal_escape() {
+        const EVIL: &str = "x\n    Result              current\u{1b}[2J";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("@");
+        current_root(&root);
+        fs::create_dir_all(root.join(format!("usr/lib/modules/9.9-{EVIL}"))).unwrap();
+        // A watched package's version, an entry pacman's `desc` is missing
+        // from, an enabled unit nothing provides, a cron table's name.
+        add_pkg(&root, "btrbk-0.32.6-1", "btrbk", "0.32\u{1b}[31m");
+        let named = format!("etc/cron.d/{EVIL}");
+        write(&root, &named, "* * * * * root /usr/bin/btrbk run\n");
+        enable(&root, ETC, "timers.target.wants", &format!("{EVIL}.timer"));
+        write(&root, BTRBK_CONFIGS[0], "volume /x\n");
+        let clean = |what: &str, text: &str| {
+            assert!(
+                text.chars().all(|c| !c.is_control()),
+                "{what} prints a control character: {text:?}"
+            );
+        };
+
+        // The report section: one Result row, and no control character but
+        // the ends of its own lines.
+        let h = current_host();
+        let e = inspect_drive("A", &root, &h, TODAY, 60);
+        let section = format_section(std::slice::from_ref(&e), &h);
+        section.lines().for_each(|l| clean("the section", l));
+        assert_eq!(section.matches("\n    Result ").count(), 1, "{section}");
+        assert!(
+            section.contains("x?    Result"),
+            "shown, escaped: {section}"
+        );
+        let unread = drive("B", DriveReport::Unreadable(EVIL.into()));
+        let section = format_section(std::slice::from_ref(&unread), &h);
+        section.lines().for_each(|l| clean("UNREADABLE", l));
+        clean(
+            "the detail",
+            &classify(std::slice::from_ref(&unread), None).1,
+        );
+
+        // `btrdasd health`: a live reading, and a stored record that an older
+        // version wrote with the name as it was.
+        let cfg = mirror_config(&[
+            ("A", dir.path().to_str().unwrap()),
+            ("B", "/nonexistent/b"),
+            ("C", "/nonexistent/c"),
+        ]);
+        let DriveReport::Inspected { os, .. } = &e.report else {
+            panic!("not inspected: {e:?}");
+        };
+        let mut old = RecoveryOs::clone(os);
+        old.kernels = vec![format!("5.1-{EVIL}")];
+        let stored = |os: Option<RecoveryOs>, error: Option<&str>| StoredDrive {
+            checked_epoch: 0,
+            mount_uuid: None,
+            os,
+            error: error.map(String::from),
+        };
+        let state = Ok(Some(StoredState {
+            schema_version: STATE_SCHEMA_VERSION,
+            drives: BTreeMap::from([
+                ("B".to_string(), stored(Some(old), None)),
+                ("C".to_string(), stored(None, Some(EVIL))),
+            ]),
+        }));
+        let a = dir.path().to_path_buf();
+        let health = health_with(&cfg, &state, &|| h.clone(), TODAY, &|p| p == a);
+        assert_eq!(health.lines.len(), 3);
+        for l in health.lines.iter().chain(&health.warnings) {
+            clean("health", l);
+        }
+    }
+
+    #[test]
+    fn each_kind_of_warning_has_its_own_reason_and_an_unknown_one_is_never_btrbks() {
+        let all: Vec<String> = [WILL_RUN, ESP_NOT_READ_WARNING, "btrbk is new here"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            warning_kinds(all.iter()),
+            [
+                "btrbk may run at boot",
+                "its ESP was not read: see the ESP row",
+                "it has a warning: see WARNING"
+            ]
+        );
+        assert!(warning_kinds([].iter()).is_empty());
     }
 
     #[test]

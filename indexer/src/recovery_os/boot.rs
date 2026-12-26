@@ -16,7 +16,8 @@
 //! once by name, in systemd's precedence order (an instance falls back to
 //! its template), with its drop-ins; a unit reached again sooner than
 //! before passes that on; at most [`MAX_UNITS`] are read and [`MAX_PULLS`]
-//! starts followed. Beside the trees ([`Findings::beside_the_trees`]): a unit
+//! starts followed, and [`MAX_STEPS`] steps taken over their commands (more is
+//! unknown). Beside the trees ([`Findings::beside_the_trees`]): a unit
 //! `etc/kernel/cmdline` names with `systemd.wants=` or `systemd.unit=` starts
 //! at every boot too; a generator in `/etc` or `/usr/local`, or root's own
 //! user manager lingering, may start anything (bd DAS-Backup-Manager-77w).
@@ -148,6 +149,8 @@ pub(super) const UNIT_TREES: [&str; 5] = [
     "usr/local/lib/systemd/system",
     "usr/lib/systemd/system",
 ];
+/// The tree `systemctl enable` writes its links in.
+const ENABLE_TREE: &str = "etc/systemd/system";
 /// The tree packages own.
 const VENDOR_TREE: &str = "usr/lib/systemd/system";
 /// The dependency directories `systemctl enable` fills from `WantedBy=`,
@@ -303,6 +306,13 @@ const MAX_SCRIPT_DEPTH: usize = 4;
 /// env — before one is unknown: what a file holds never nests without a
 /// bound (bd DAS-Backup-Manager-eg4j.26).
 const MAX_NESTED: usize = 8;
+/// How many steps one reading takes over the commands it reads: a word of one,
+/// a directory searched for a program, a path another interpreter's script
+/// names. Every other bound here is on one line, script or word, and what
+/// they allow multiplies (bd DAS-Backup-Manager-eg4j.36). The heaviest
+/// ordinary OS the tests make takes 90; the 413 units of the host this
+/// was written on, each that heavy, would take 37170.
+const MAX_STEPS: usize = 1 << 19;
 /// Where systemd looks for a program named without a path, on a system
 /// that merged sbin into bin as Arch has: systemd.service(5), "Command
 /// lines" — "/usr/local/bin/, /usr/bin/, and their sbin/ counterparts (only
@@ -2225,10 +2235,7 @@ fn read_enabled_units(root: &Path, trees: &[Tree]) -> EnabledUnits {
                 };
             }
         };
-        for entry in names
-            .iter()
-            .filter(|n| DEPENDENCY_DIRS.iter().any(|suffix| n.ends_with(suffix)))
-        {
+        for entry in names.iter().filter(|n| is_dependency_dir(n)) {
             let rel = format!("{}/{entry}", tree.rel);
             match entry_at(root, &rel) {
                 Entry::Dir => {}
@@ -2252,6 +2259,93 @@ fn read_enabled_units(root: &Path, trees: &[Tree]) -> EnabledUnits {
         units: units
             .into_iter()
             .map(|(name, dirs)| EnabledUnit { name, dirs })
+            .collect(),
+    }
+}
+
+/// Whether `dir` is a dependency directory, which starts the units it names —
+/// and not a unit tree, whose alias link only names one.
+pub(super) fn is_dependency_dir(dir: &str) -> bool {
+    DEPENDENCY_DIRS.iter().any(|suffix| dir.ends_with(suffix))
+}
+
+/// The unit `name` is an alias of, through its aliases' own: itself when it
+/// is none, or when a link on the way could not be read.
+fn real_name(
+    root: &Path,
+    trees: &[Tree],
+    name: &str,
+    probe: MountFlags,
+    mounts: &Mounts,
+) -> String {
+    let mut real = name.to_string();
+    for _ in 0..MAX_LINKS {
+        match find_unit_file(root, trees, &real, probe, Some(mounts)) {
+            UnitFile::Alias(next) => real = next,
+            _ => return real,
+        }
+    }
+    name.to_string()
+}
+
+/// `units` as they are recorded: each by its own name rather than an alias's
+/// ([`real_name`]), and with the units only an `Alias=` link in
+/// [`ENABLE_TREE`] enables — `display-manager.service`, a display manager's
+/// only link (bd DAS-Backup-Manager-7a3p) — whose directory is then that
+/// tree. Left out there: the default target, a template (no instance of it is
+/// named), and an alias of a unit that is masked or has no file. For the
+/// record alone: the walk starts from what the dependency directories name,
+/// since an alias link starts nothing.
+fn by_real_name(
+    root: &Path,
+    trees: &[Tree],
+    units: &EnabledUnits,
+    probe: MountFlags,
+    mounts: &Mounts,
+) -> EnabledUnits {
+    let EnabledUnits::Listed { units } = units else {
+        return units.clone();
+    };
+    let real = |name: &str| real_name(root, trees, name, probe, mounts);
+    let mut named: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for unit in units {
+        let dirs = named.entry(real(&unit.name)).or_default();
+        dirs.extend(unit.dirs.iter().cloned());
+    }
+    let links = trees
+        .iter()
+        .filter(|tree| tree.rel == ENABLE_TREE)
+        .filter_map(|tree| match &tree.listing {
+            Listing::Names(names) => Some(names),
+            _ => None,
+        })
+        .flatten()
+        .filter(|name| is_unit_name(name) && !name.contains("@.") && *name != "default.target");
+    for name in links {
+        let own = real(name);
+        if own != *name
+            && matches!(
+                find_unit_file(root, trees, &own, probe, Some(mounts)),
+                UnitFile::Text(_)
+            )
+        {
+            named.entry(own).or_default().insert(ENABLE_TREE.into());
+        }
+    }
+    let rank = |dir: &str| {
+        UNIT_TREES.iter().position(|tree| {
+            dir.strip_prefix(tree)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
+    EnabledUnits::Listed {
+        units: named
+            .into_iter()
+            .map(|(name, dirs)| {
+                let mut dirs: Vec<String> = dirs.into_iter().collect();
+                dirs.sort_by_key(|dir| rank(dir));
+                EnabledUnit { name, dirs }
+            })
             .collect(),
     }
 }
@@ -4494,6 +4588,12 @@ struct At<'s> {
     functions: &'s BTreeSet<String>,
 }
 
+/// How many steps one reading may take ([`MAX_STEPS`]), and how many it has.
+struct Steps {
+    most: usize,
+    taken: usize,
+}
+
 /// Everything found about btrbk in one OS.
 struct Findings<'a> {
     root: &'a Path,
@@ -4511,12 +4611,34 @@ struct Findings<'a> {
     capped: bool,
     /// What is left of [`MAX_PULLS`].
     pulls: std::ops::Range<usize>,
+    steps: Steps,
     runners: Vec<(BtrbkRunner, Outcome)>,
     unknowns: Vec<String>,
     problems: Vec<String>,
 }
 
 impl Findings<'_> {
+    /// `steps` more taken; whether that is within [`MAX_STEPS`]. Past it no
+    /// command is read further, and that is unknown, said once.
+    fn step(&mut self, steps: usize) -> bool {
+        if self.steps.taken > self.steps.most {
+            return false;
+        }
+        self.steps.taken += steps;
+        if self.steps.taken <= self.steps.most {
+            return true;
+        }
+        self.unknown(
+            format!(
+                "the commands it runs at boot take more than {} steps to read: the rest were \
+                 not read",
+                self.steps.most
+            ),
+            None,
+        );
+        false
+    }
+
     /// Something that could not be told, and the read behind it, if any;
     /// each once.
     fn unknown(&mut self, reason: String, problem: Option<String>) {
@@ -4927,7 +5049,8 @@ impl Findings<'_> {
     /// each program it launches ([`launches`]), read in turn; each word a
     /// program is given, read as one it may run — unless that program runs
     /// none of them ([`Findings::inert`]); and each `PATH` it sets, which
-    /// widens `path` for what follows ([`SearchPath::widened_by`]).
+    /// widens `path` for what follows ([`SearchPath::widened_by`]). Past
+    /// [`MAX_STEPS`], only btrbk named in it.
     fn words_run(
         &mut self,
         at: At,
@@ -4936,6 +5059,9 @@ impl Findings<'_> {
         grammar: Grammar,
     ) -> Runs {
         let mut runs = self.btrbk_named(at, words);
+        if !self.step(words.len()) {
+            return runs;
+        }
         let shell = grammar == Grammar::Shell;
         // Each program given words here: whether it runs none of them. Its
         // own launch comes before them.
@@ -4991,6 +5117,9 @@ impl Findings<'_> {
                 }
             };
             runs.extend(self.program(at, path, &word, &how));
+            if self.steps.taken > self.steps.most {
+                break;
+            }
         }
         runs
     }
@@ -5096,6 +5225,9 @@ impl Findings<'_> {
                 return Vec::new();
             };
             let mut runs = Vec::new();
+            if !self.step(expanded.len()) {
+                return runs;
+            }
             for word in expanded {
                 runs.extend(self.program(at, path, &word, how));
             }
@@ -5105,7 +5237,10 @@ impl Findings<'_> {
         // Where a file has that very name the word may be quoted, and be it;
         // `[` and `[[` are sh's own.
         if !how.literal && word.contains(['$', '`', '*', '?', '[', '~']) {
-            if !matches!(word, "[" | "[[") && self.named_so(at, path, word, how) {
+            if !matches!(word, "[" | "[[")
+                && self.step(path.dirs.len())
+                && self.named_so(at, path, word, how)
+            {
                 self.unknown(
                     format!(
                         "{} may run btrbk through {word}: a file has that name, which sh \
@@ -5146,6 +5281,9 @@ impl Findings<'_> {
             );
             return Vec::new();
         } else {
+            if !self.step(path.dirs.len()) {
+                return Vec::new();
+            }
             let lookup = self.bare(at, path, word, how);
             if let Some(why) = lookup.unknown {
                 self.unknown(format!("{} may run btrbk: {why}", at.who), None);
@@ -5444,6 +5582,9 @@ impl Findings<'_> {
         };
         let mut runs = Vec::new();
         for named in absolute_paths(text) {
+            if !self.step(1) {
+                break;
+            }
             if let Program::Script(body) =
                 program_at(self.root, self.mounts, self.probe, &named, Role::Program)
             {
@@ -6042,7 +6183,7 @@ pub(super) struct Reading {
 /// reading a link only where `probe` says that records nothing.
 #[cfg(test)]
 pub(super) fn read_with(root: &Path, probe: MountFlags) -> Reading {
-    read_core(root, probe, MAX_PULLS, None)
+    read_core(root, probe, MAX_PULLS, MAX_STEPS, None)
 }
 
 /// Read what this OS starts at boot and whether any of it runs btrbk,
@@ -6051,16 +6192,28 @@ pub(super) fn read_with(root: &Path, probe: MountFlags) -> Reading {
 /// (`None`: the root alone is read): what its fstab mounts from that same
 /// filesystem is read there ([`Mounts::sibling`]).
 pub(super) fn read_with_fs(root: &Path, probe: MountFlags, fs_uuid: Option<&str>) -> Reading {
-    read_core(root, probe, MAX_PULLS, fs_uuid)
+    read_core(root, probe, MAX_PULLS, MAX_STEPS, fs_uuid)
 }
 
 /// [`read_with`], following at most `pulls` starts.
 #[cfg(test)]
 fn read_within(root: &Path, probe: MountFlags, pulls: usize) -> Reading {
-    read_core(root, probe, pulls, None)
+    read_core(root, probe, pulls, MAX_STEPS, None)
 }
 
-fn read_core(root: &Path, probe: MountFlags, pulls: usize, fs_uuid: Option<&str>) -> Reading {
+/// [`read_with`], taking at most `steps` steps over its commands.
+#[cfg(test)]
+fn read_steps(root: &Path, steps: usize) -> Reading {
+    read_core(root, |_| Some(libc::ST_NOATIME), MAX_PULLS, steps, None)
+}
+
+fn read_core(
+    root: &Path,
+    probe: MountFlags,
+    pulls: usize,
+    steps: usize,
+    fs_uuid: Option<&str>,
+) -> Reading {
     let trees: Vec<Tree> = UNIT_TREES
         .iter()
         .map(|rel| Tree {
@@ -6090,6 +6243,10 @@ fn read_core(root: &Path, probe: MountFlags, pulls: usize, fs_uuid: Option<&str>
         scripts: BTreeMap::new(),
         capped: false,
         pulls: 0..pulls,
+        steps: Steps {
+            most: steps,
+            taken: 0,
+        },
         runners: Vec::new(),
         unknowns: Vec::new(),
         problems: Vec::new(),
@@ -6117,7 +6274,7 @@ fn read_core(root: &Path, probe: MountFlags, pulls: usize, fs_uuid: Option<&str>
         }
     }
     Reading {
-        units,
+        units: by_real_name(root, &trees, &units, probe, &mounts),
         config,
         at_boot,
         problems,
@@ -6643,6 +6800,92 @@ mod tests {
         // No unit file is there (dangling enablements): nothing runs btrbk.
         assert_eq!(r.at_boot, nothing());
         assert!(r.problems.is_empty(), "{:?}", r.problems);
+    }
+
+    /// A display manager is enabled by its `Alias=` link alone (bd
+    /// DAS-Backup-Manager-7a3p).
+    #[test]
+    fn a_unit_enabled_through_an_alias_link_is_named_by_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let service = "[Service]\nExecStart=/usr/bin/x\n";
+        for name in [
+            "sddm.service",
+            "getty@.service",
+            "dbus-broker.service",
+            "idle.service",
+        ] {
+            unit(root, VENDOR, name, service);
+        }
+        unit(
+            root,
+            VENDOR,
+            "graphical.target",
+            "[Unit]\nWants=display-manager.service\n",
+        );
+        let alias = |tree: &str, name: &str, real: &str| {
+            link(
+                root,
+                &format!("{tree}/{name}"),
+                &format!("/{VENDOR}/{real}"),
+            );
+        };
+        alias(ETC, "display-manager.service", "sddm.service");
+        // Wanted by a package's alias, whose link is the vendor's.
+        alias(VENDOR, "dbus.service", "dbus-broker.service");
+        enable(root, VENDOR, "multi-user.target.wants", "dbus.service");
+        enable(root, ETC, "sysinit.target.wants", "dbus-broker.service");
+        // None of these enables a unit: the default target, a template with
+        // no instance, a vendor's own alias, a mask, a link to nothing.
+        alias(ETC, "default.target", "graphical.target");
+        alias(ETC, "autovt@.service", "getty@.service");
+        alias(VENDOR, "dbus-org.example.service", "idle.service");
+        link(root, &format!("{ETC}/idle.service"), "/dev/null");
+        alias(ETC, "dbus-org.masked.service", "idle.service");
+        alias(ETC, "dbus-org.gone.service", "gone.service");
+        let r = read(root);
+        let EnabledUnits::Listed { units } = &r.units else {
+            panic!("{:?}", r.units);
+        };
+        let listed: Vec<(&str, Vec<&str>)> = units
+            .iter()
+            .map(|u| (u.name.as_str(), u.dirs.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (
+                    "dbus-broker.service",
+                    vec![
+                        "etc/systemd/system/sysinit.target.wants",
+                        "usr/lib/systemd/system/multi-user.target.wants"
+                    ]
+                ),
+                ("sddm.service", vec!["etc/systemd/system"]),
+            ]
+        );
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        // Links not read: the names as they are, and nothing made up.
+        let EnabledUnits::Listed { units } = read_refusing(root).units else {
+            panic!("not listed");
+        };
+        let names: Vec<&str> = units.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, ["dbus-broker.service", "dbus.service"]);
+    }
+
+    /// An alias link names a unit; only a dependency directory starts one.
+    #[test]
+    fn a_unit_an_alias_link_alone_names_is_not_taken_as_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        configure(root);
+        package_btrbk(root);
+        link(
+            root,
+            &format!("{ETC}/dbus-org.example.service"),
+            &format!("/{VENDOR}/btrbk.service"),
+        );
+        assert_eq!(at_boot(root), nothing());
     }
 
     #[test]
@@ -8996,6 +9239,71 @@ mod tests {
             b.reasons,
             ["more than 4096 units start at boot: the rest were not read"]
         );
+    }
+
+    /// `a.service`, started at boot, runs `line`; `/usr/local/bin/e` is a
+    /// link to env.
+    fn runs_line(root: &Path, line: &str) {
+        unit(root, ETC, "default.target", "[Unit]\nWants=a.service\n");
+        unit(
+            root,
+            ETC,
+            "a.service",
+            "[Service]\nExecStart=/usr/local/bin/job\n",
+        );
+        script(root, "usr/local/bin/job", &format!("{line}\n"));
+        binary(root, "usr/bin/env");
+        binary(root, "usr/bin/true");
+        link(root, "usr/local/bin/e", "/usr/bin/env");
+    }
+
+    /// What every bound on one line, script or word leaves to grow in
+    /// between them (bd DAS-Backup-Manager-eg4j.36).
+    #[test]
+    fn the_reading_reads_a_bounded_number_of_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let capped = |n: usize| {
+            format!(
+                "the commands it runs at boot take more than {n} steps to read: the rest were \
+                 not read"
+            )
+        };
+        // Each link to env runs what follows: two ways, four deep.
+        runs_line(root, &format!("{}true", "/usr/local/bin/{e,e} ".repeat(4)));
+        assert_eq!(read_with(root, FOLLOW).at_boot, nothing());
+        let short = read_steps(root, 20).at_boot;
+        assert_eq!(
+            (short.verdict, short.reasons),
+            (BootVerdict::May, vec![capped(20)])
+        );
+        // btrbk named in a command past the bound still runs.
+        script(
+            root,
+            "usr/local/bin/job",
+            "true a b c d e f g h\nbtrbk run\n",
+        );
+        write(root, "etc/btrbk/btrbk.conf", "x\n");
+        assert_eq!(read_steps(root, 3).at_boot.verdict, BootVerdict::Will);
+        // Sixteen ways eight deep, and many names each searched for in many
+        // directories: hours of reading, were they not bounded.
+        let wide = format!("/usr/local/bin/{{{}}} ", ["e"; 16].join(","));
+        let dirs: Vec<String> = (0..4000).map(|i| format!("/d{i}")).collect();
+        let names: Vec<String> = (0..4000).map(|i| format!("n{i}")).collect();
+        for (line, steps) in [
+            (format!("{}true", wide.repeat(8)), MAX_STEPS),
+            (
+                format!("PATH={}\n{}", dirs.join(":"), names.join("\n")),
+                50_000,
+            ),
+        ] {
+            script(root, "usr/local/bin/job", &format!("{line}\n"));
+            let long = read_steps(root, steps).at_boot;
+            assert_eq!(
+                (long.verdict, long.reasons),
+                (BootVerdict::May, vec![capped(steps)])
+            );
+        }
     }
 
     #[test]
@@ -13844,6 +14152,57 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "read as no: {wrong:?}");
+    }
+
+    /// `C` copies a tree with its links (bd DAS-Backup-Manager-eg4j.35).
+    #[test]
+    fn a_line_below_a_copied_tree_that_may_hold_a_link_leaves_everything_to_that_os() {
+        let append = "- - - - btrbk snapshot\\n";
+        let verdicts = |lines: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            declared_job_and(root, lines);
+            write(root, "usr/share/plain/sub/conf", "x\n");
+            write(root, "usr/share/factory/etc/pam.d/other", "x\n");
+            write(root, "usr/share/linked/conf", "x\n");
+            write(root, "run/plain/conf", "x\n");
+            link(root, "usr/share/linked/sub", "/run");
+            link(root, "usr/share/factory/etc/linked", "/run");
+            link(root, "usr/share/file", "/run/job");
+            verdict_of(root).0
+        };
+        let wrong: Vec<String> = [
+            format!("C /etc/d - - - - /usr/share/linked\nw+ /etc/d/sub/job {append}"),
+            format!("C+ /etc/d - - - - /usr/share/linked\nw+ /etc/d/*/job {append}"),
+            // The factory's tree, when the line names none; it is a link.
+            format!("C /etc/linked\nw+ /etc/linked/job {append}"),
+            format!("C /etc/linked - - - - -\nw+ /etc/linked/job {append}"),
+            // The copy itself is a link, written through.
+            format!("C /etc/f - - - - /usr/share/file\nw+ /etc/f {append}"),
+            // A tree that cannot be told: not here, a specifier, under /run.
+            format!("C /etc/d - - - - /usr/share/gone\nw+ /etc/d/sub/job {append}"),
+            format!("C /etc/d - - - - /usr/share/%m\nw+ /etc/d/sub/job {append}"),
+            format!("C /etc/d - - - - /run/plain\nw+ /etc/d/sub/job {append}"),
+            // `..`, which a link before it may take anywhere.
+            format!("C /etc/d - - - - /usr/share/plain/../linked\nw+ /etc/d/sub/job {append}"),
+            format!("C /etc/d - - - - /usr/share/linked/sub/../plain\nw+ /etc/d/sub/job {append}"),
+            format!("C /etc/d - - - - /../usr/share/plain\nw+ /etc/d/sub/job {append}"),
+            // Whichever line comes first.
+            format!("w+ /etc/d/sub/job {append}\nC /etc/d - - - - /usr/share/linked"),
+        ]
+        .into_iter()
+        .filter(|lines| verdicts(lines) != BootVerdict::May)
+        .collect();
+        assert!(wrong.is_empty(), "read as no: {wrong:#?}");
+        // A tree with no link in it, as every stock one is, and a linked one
+        // with nothing below it: declared as before.
+        for lines in [
+            "C! /etc/pam.d\nC /etc/pam.d/sshd\nC! /etc/pam.d/other - - - - /usr/share/plain/sub/conf",
+            "C /etc/d - - - - /usr/share/plain\nd /etc/d/sub/more 0755",
+            "C /etc/d - - - - /usr/share/linked\nd /etc/dd 0755",
+        ] {
+            assert_eq!(verdicts(lines), BootVerdict::No, "{lines}");
+        }
     }
 
     #[test]

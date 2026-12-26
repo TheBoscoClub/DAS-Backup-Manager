@@ -2264,6 +2264,7 @@ fn run_recovery_os(action: RecoveryOsAction, json: bool) -> i32 {
                 print!("{}", ros::format_section(&run.entries, &host));
             }
             if let Some(e) = &run.state_error {
+                let e = buttered_dasd::holders::safe(e);
                 eprintln!("Error: could not record the result: {e}");
             }
             run.code
