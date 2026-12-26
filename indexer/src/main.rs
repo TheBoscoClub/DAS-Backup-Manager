@@ -151,8 +151,8 @@ where
     let locks = match reconcile::try_acquire_locks(&format!("btrdasd {verb}"))? {
         reconcile::LockAttempt::Acquired(locks) => locks,
         reconcile::LockAttempt::Deferred(why) => {
-            println!("Deferred — {why}");
-            return Ok(Ran::Done);
+            println!("{}", forget::format_deferred(&why, json));
+            return Ok(Ran::Deferred);
         }
     };
 
@@ -216,6 +216,7 @@ where
                 "copies": done.copies,
                 "next_backup": done.resend,
                 "index_errors": done.index_errors,
+                "not_looked_at": done.not_looked_at,
             })
         );
     } else {
@@ -2333,7 +2334,8 @@ struct Interactive<'a> {
 #[derive(Debug, PartialEq, Eq)]
 enum Ran {
     Done,
-    /// `--no-wait` and the lock was held: nothing was mounted.
+    /// The lock was held (`walk` and `restore`: with `--no-wait`): nothing
+    /// was mounted.
     Deferred,
     /// A restore began and some member or step failed (bd hlj4), or a
     /// `forget`/`purge` left a copy behind (bd eg4j.27); what went wrong was

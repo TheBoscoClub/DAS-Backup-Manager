@@ -305,6 +305,9 @@ pub struct DeletionOutcome {
     pub index_errors: Vec<String>,
     /// What the next backup of each affected live series will cost.
     pub resend: Vec<String>,
+    /// Each configured target that could not be looked at, where the index
+    /// records no copy of some snapshot: nothing says whether one is there.
+    pub not_looked_at: Vec<String>,
 }
 
 impl DeletionOutcome {
@@ -346,8 +349,9 @@ pub fn delete_copies(
     // cannot be read stops the command with nothing touched.
     let mut copies = Vec::new();
     for c in &plan.candidates {
-        copies.extend(source_copies(job, c));
-        copies.extend(target_copies(job, c)?);
+        let (on_source, judged) = source_copies(job, c)?;
+        copies.extend(on_source);
+        copies.extend(target_copies(job, c, &judged)?);
     }
     if !job.dry_run {
         for copy in &mut copies {
@@ -370,11 +374,59 @@ pub fn delete_copies(
     } else {
         Vec::new()
     };
+    let not_looked_at = targets_not_looked_at(job, plan, &copies);
     Ok(DeletionOutcome {
         copies,
         index_errors,
         resend,
+        not_looked_at,
     })
+}
+
+/// Why the configured target at `root` cannot be looked at, `None` when it can.
+fn unreadable_target(job: &DeletionJob<'_>, root: &str) -> Option<String> {
+    if job.verified.roots.iter().any(|r| r == root) {
+        return None;
+    }
+    let refused = job.verified.refused.iter().find(|(m, _)| m == root);
+    Some(refused.map_or_else(
+        || "the target is not mounted".into(),
+        |(_, why)| why.clone(),
+    ))
+}
+
+/// The targets that could not be looked at, unless each snapshot has a copy
+/// reported there already. No copy is recorded, so this holds nothing up; but
+/// the index may lack one (a walk that failed, a rebuild without that target).
+fn targets_not_looked_at(
+    job: &DeletionJob<'_>,
+    plan: &ForgetPlan,
+    copies: &[SnapshotCopy],
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for target in &job.config.targets {
+        let Some(why) = unreadable_target(job, &target.mount) else {
+            continue;
+        };
+        let place = format!("target {}", target.label);
+        let unrecorded = plan
+            .candidates
+            .iter()
+            .filter(|c| {
+                !copies
+                    .iter()
+                    .any(|x| x.snapshot_id == c.id && x.place == place)
+            })
+            .count();
+        if unrecorded > 0 {
+            notes.push(format!(
+                "{place}: {why}; the index records no copy there of {unrecorded} of the {} \
+                 snapshot(s)",
+                plan.candidates.len()
+            ));
+        }
+    }
+    notes
 }
 
 /// Whether `name` is one plain path component.
@@ -404,10 +456,12 @@ fn look(dir: &Path, dirname: &str) -> CopyResult {
 
 /// The copies of `c` on the targets: every path the index records, and the
 /// place it would have on each target that can be looked at, so a copy the
-/// index never recorded goes as well.
+/// index never recorded goes as well. The paths in `judged` are left out:
+/// [`source_copies`] answered for them. No other recorded path is dropped.
 fn target_copies(
     job: &DeletionJob<'_>,
     c: &ForgetCandidate,
+    judged: &[PathBuf],
 ) -> rusqlite::Result<Vec<SnapshotCopy>> {
     let dirname = c.dirname();
     let mut copies: Vec<SnapshotCopy> = Vec::new();
@@ -427,15 +481,8 @@ fn target_copies(
                 .filter(|path| path.symlink_metadata().is_ok()),
         );
     }
-    // A row whose targets are done is named by its source copy, which
-    // `source_copies` judges (`update_index`).
-    let on_source = |path: &Path| {
-        job.config
-            .sources
-            .iter()
-            .any(|s| path == Path::new(&s.volume).join(&s.snapshot_dir).join(&dirname))
-    };
-    for path in recorded.into_iter().filter(|p| !on_source(p)) {
+    // A row whose targets are done is named by its source copy (`update_index`).
+    for path in recorded.into_iter().filter(|p| !judged.contains(p)) {
         if copies.iter().any(|x| x.path == path) {
             continue;
         }
@@ -480,16 +527,7 @@ fn judge_target_path(
         .iter()
         .find(|t| t.mount == root)
         .map_or_else(|| root.to_string(), |t| format!("target {}", t.label));
-    if !job.verified.roots.iter().any(|r| r == root) {
-        let why = job
-            .verified
-            .refused
-            .iter()
-            .find(|(mount, _)| mount == root)
-            .map_or_else(
-                || "the target is not mounted".into(),
-                |(_, why)| why.clone(),
-            );
+    if let Some(why) = unreadable_target(job, root) {
         return (place, CopyResult::Skipped(why));
     }
     let dirname = c.dirname();
@@ -510,31 +548,52 @@ fn lists_series(source: &Source, series: &str) -> bool {
         .any(|n| n == series)
 }
 
-/// The copies of `c` on the source side, found through the config: the index
-/// does not cover them. Only a source with an entry for the series says for
-/// certain that the snapshot in its directory is this one.
-fn source_copies(job: &DeletionJob<'_>, c: &ForgetCandidate) -> Vec<SnapshotCopy> {
+/// The copies of `c` on the source side, found through the config (the index
+/// does not cover them), and every path judged here, present or not.
+///
+/// Only a source that sends the series to the snapshot's own directory says
+/// for certain that the snapshot of that name is this one; from no other is
+/// anything deleted. When no source does, its label, `target_subdirs` or
+/// entries changed since the snapshot was indexed, and the copy may be with
+/// any of them: each is looked at and what it holds is reported, unless the
+/// index has a snapshot of its own for it. So is the source copy the row
+/// itself is named by (bd DAS-Backup-Manager-eg4j.28).
+fn source_copies(
+    job: &DeletionJob<'_>,
+    c: &ForgetCandidate,
+) -> rusqlite::Result<(Vec<SnapshotCopy>, Vec<PathBuf>)> {
     let dirname = c.dirname();
-    if !one_component(&dirname) {
-        return Vec::new();
-    }
-    let sending: Vec<&Source> = job
-        .config
-        .sources
-        .iter()
-        .filter(|s| normalise_dir(source_subdir(s)) == normalise_dir(&c.source))
-        .collect();
-    let listed = sending.iter().any(|s| lists_series(s, &c.series));
     let mut copies: Vec<SnapshotCopy> = Vec::new();
-    for source in sending {
-        if listed && !lists_series(source, &c.series) {
-            continue;
-        }
+    let mut judged: Vec<PathBuf> = Vec::new();
+    if !one_component(&dirname) {
+        return Ok((copies, judged));
+    }
+    let sends_here = |s: &Source| normalise_dir(source_subdir(s)) == normalise_dir(&c.source);
+    let certain = |s: &Source| sends_here(s) && lists_series(s, &c.series);
+    let any_certain = job.config.sources.iter().any(certain);
+    // Certain ones first: of two sources with one directory, theirs counts.
+    let mut sources: Vec<&Source> = job.config.sources.iter().collect();
+    sources.sort_by_key(|s| !certain(s));
+    for source in sources {
         let dir = Path::new(&source.volume).join(&source.snapshot_dir);
         let path = dir.join(&dirname);
-        if copies.iter().any(|x| x.path == path) {
+        if judged.contains(&path) {
             continue;
         }
+        if !certain(source) && path != c.path {
+            if any_certain {
+                continue;
+            }
+            let subdir = normalise_dir(source_subdir(source));
+            let own_row = job
+                .database
+                .snapshot_id_by_key(&subdir, &c.series, &c.ts)?
+                .is_some_and(|id| id != c.id);
+            if own_row && !sends_here(source) {
+                continue;
+            }
+        }
+        judged.push(path.clone());
         let found = if (job.is_mountpoint)(Path::new(&source.volume)) {
             look(&dir, &dirname)
         } else {
@@ -549,7 +608,13 @@ fn source_copies(job: &DeletionJob<'_>, c: &ForgetCandidate) -> Vec<SnapshotCopy
             CopyResult::WouldDelete if !job.delete_on_source => {
                 CopyResult::Kept("forget deletes on the targets only".into())
             }
-            CopyResult::WouldDelete if !listed => CopyResult::Skipped(format!(
+            CopyResult::WouldDelete if !sends_here(source) => CopyResult::Skipped(format!(
+                "source {} sends to {} now, not to {}: check it and delete it by hand",
+                source.label,
+                source_subdir(source),
+                c.source
+            )),
+            CopyResult::WouldDelete if !certain(source) => CopyResult::Skipped(format!(
                 "source {} has no entry for this series: check it and delete it by hand",
                 source.label
             )),
@@ -565,7 +630,7 @@ fn source_copies(job: &DeletionJob<'_>, c: &ForgetCandidate) -> Vec<SnapshotCopy
             result,
         });
     }
-    copies
+    Ok((copies, judged))
 }
 
 /// Prune the snapshots with no copy left behind; for the others drop only the
@@ -718,6 +783,12 @@ pub fn format_deletion(plan: &ForgetPlan, outcome: &DeletionOutcome, dry_run: bo
             r.push_str(&format!("  {note}\n"));
         }
     }
+    if !outcome.not_looked_at.is_empty() {
+        r.push_str("\nNot looked at, may hold a copy the index does not know:\n");
+        for note in &outcome.not_looked_at {
+            r.push_str(&format!("  {note}\n"));
+        }
+    }
     let left = outcome.left_behind();
     if dry_run {
         r.push_str(&format!(
@@ -739,6 +810,15 @@ pub fn format_deletion(plan: &ForgetPlan, outcome: &DeletionOutcome, dry_run: bo
         r.push_str(&format!("INDEX NOT UPDATED: {e}\n"));
     }
     r
+}
+
+/// What a `forget`/`purge` that found a lock held prints.
+pub fn format_deferred(why: &str, json: bool) -> String {
+    if json {
+        serde_json::json!({ "deferred": true, "reason": why }).to_string()
+    } else {
+        format!("Deferred — {why}; nothing was deleted")
+    }
 }
 
 /// The exact command that deletes one copy: `btrfs subvolume delete` only,
@@ -1486,8 +1566,10 @@ volume /.btrfs-hdd
             CopyResult::Skipped(_)
         ));
         // The three recorded paths; none was made up from the bad directory.
-        assert_eq!(out.copies.len(), 3, "{:?}", out.copies);
-        assert_eq!(out.left_behind(), 3);
+        let on_targets = out.copies.iter().filter(|x| !x.on_source).count();
+        assert_eq!(on_targets, 3, "{:?}", out.copies);
+        // No source sends to `..`, so the one on the source is only named.
+        assert_eq!(out.left_behind(), 4);
         assert!(rig.path(NEW).exists());
     }
 
@@ -1629,5 +1711,145 @@ volume /.btrfs-hdd
             assert_eq!(text.contains("Next backup:"), notes, "{text}");
             assert_eq!(text.contains(AGAIN), again, "{text}");
         }
+    }
+
+    // --- the gaps the review of eg4j.27 left (bd DAS-Backup-Manager-eg4j.28) ---
+
+    impl Rig {
+        /// A second source on `src2`, listing `home`, sent to `subdir`, with
+        /// its own snapshot of the same name.
+        fn add_source(&mut self, label: &str, subdir: &str) -> PathBuf {
+            let mut source = self.config.sources[0].clone();
+            source.label = label.into();
+            source.volume = self.path("src2").display().to_string();
+            source.target_subdirs = vec![subdir.into()];
+            self.config.sources.push(source);
+            let copy = self.path("src2/.btrbk-snapshots").join(NEW);
+            std::fs::create_dir_all(&copy).unwrap();
+            copy
+        }
+    }
+
+    const ALL: [&str; 3] = ["a", "b", "c"];
+
+    #[test]
+    fn a_source_sending_elsewhere_since_the_snapshot_was_indexed_is_named() {
+        let label = |s: &mut Source| s.label = "renamed".into();
+        let subdir = |s: &mut Source| s.target_subdirs = vec!["moved".into()];
+        for change in [label as fn(&mut Source), subdir] {
+            let mut rig = Rig::new();
+            change(&mut rig.config.sources[0]);
+            let copy = rig.path("src/.btrbk-snapshots").join(NEW);
+            let runner = Deleter::default();
+            let out = rig.run(&ALL, &runner, true, false);
+            assert!(!out.complete(), "{:?}", out.copies);
+            assert!(matches!(result_at(&out, &copy), CopyResult::Skipped(_)));
+            assert!(!runner.asked.borrow().contains(&copy));
+            assert!(rig.indexed());
+            // Deleted by hand, as the report says: the next run finishes.
+            std::fs::remove_dir(&copy).unwrap();
+            let out = rig.run(&ALL, &runner, true, false);
+            assert!(out.complete(), "{:?}", out.copies);
+            assert!(!rig.indexed());
+        }
+    }
+
+    #[test]
+    fn forget_names_the_copy_of_a_source_sending_elsewhere_and_is_complete() {
+        let mut rig = Rig::new();
+        rig.config.sources[0].label = "renamed".into();
+        let copy = rig.path("src/.btrbk-snapshots").join(NEW);
+        let out = rig.run(&ALL, &Deleter::default(), false, false);
+        assert!(matches!(result_at(&out, &copy), CopyResult::Kept(_)));
+        assert!(out.complete());
+        assert!(copy.exists());
+    }
+
+    #[test]
+    fn a_source_copy_a_failed_purge_recorded_is_not_lost_to_a_config_change() {
+        let mut rig = Rig::new();
+        let copy = rig.path("src/.btrbk-snapshots").join(NEW);
+        let runner = Deleter {
+            refuse: Some("/src/"),
+            ..Default::default()
+        };
+        assert!(!rig.run(&ALL, &runner, true, false).complete());
+        // The source is renamed, and another now sends the series where it did.
+        rig.config.sources[0].label = "renamed".into();
+        rig.add_source("other", "nvme");
+        let runner = Deleter::default();
+        let out = rig.run(&ALL, &runner, true, false);
+        assert!(!out.complete(), "{:?}", out.copies);
+        assert!(matches!(result_at(&out, &copy), CopyResult::Skipped(_)));
+        assert!(!runner.asked.borrow().contains(&copy));
+        assert!(rig.indexed());
+    }
+
+    #[test]
+    fn another_sources_snapshot_of_the_same_name_does_not_hold_up_a_purge() {
+        // Both sources list `home` and were snapshotted in the same run.
+        let mut rig = Rig::new();
+        let other = rig.add_source("other", "hdd");
+        let out = rig.run(&ALL, &Deleter::default(), true, false);
+        assert!(out.complete(), "{:?}", out.copies);
+        assert!(other.exists());
+
+        // The same when no source lists the series for the directory any
+        // more, as long as the index knows the other snapshot by itself.
+        let mut rig = Rig::new();
+        let other = rig.add_source("other", "hdd");
+        let ts = NEW.strip_prefix("home.").unwrap();
+        let path = rig.path("a/hdd").join(NEW).display().to_string();
+        rig.db.insert_snapshot("home", ts, "hdd", &path).unwrap();
+        rig.config.sources[0].subvolumes[0].name = "@else".into();
+        std::fs::remove_dir(rig.path("src/.btrbk-snapshots").join(NEW)).unwrap();
+        let out = rig.run(&ALL, &Deleter::default(), true, false);
+        assert!(out.complete(), "{:?}", out.copies);
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn a_second_source_on_the_same_directory_does_not_stop_the_deletion() {
+        let mut rig = Rig::new();
+        let mut twin = rig.config.sources[0].clone();
+        twin.label = "twin".into();
+        rig.config.sources.insert(0, twin);
+        let copy = rig.path("src/.btrbk-snapshots").join(NEW);
+        let refusing = Deleter {
+            refuse: Some("/src/"),
+            ..Default::default()
+        };
+        assert!(!rig.run(&ALL, &refusing, true, false).complete());
+        // The row is named by that path now, which both sources have.
+        let out = rig.run(&ALL, &Deleter::default(), true, false);
+        assert_eq!(result_at(&out, &copy), &CopyResult::Deleted);
+        assert!(out.complete());
+    }
+
+    #[test]
+    fn a_target_not_looked_at_is_named_when_the_index_records_no_copy_there() {
+        let rig = Rig::new();
+        let plan = rig.plan();
+        let recorded = rig.path("c/nvme").join(NEW).display().to_string();
+        const SAID: &str = "target c: the target is not mounted";
+        // Its recorded copy is listed as SKIPPED: nothing more to say.
+        let out = rig.run(&["a", "b"], &Deleter::default(), true, true);
+        assert!(!format_deletion(&plan, &out, true).contains(SAID));
+        rig.db
+            .drop_snapshot_copies(rig.ids[1], &[recorded], None)
+            .unwrap();
+        let out = rig.run(&["a", "b"], &Deleter::default(), true, true);
+        let text = format_deletion(&plan, &out, true);
+        assert!(text.contains(SAID), "{text}");
+        assert!(!text.contains("target b: "), "{text}");
+    }
+
+    #[test]
+    fn a_deferral_says_nothing_was_deleted_and_is_json_under_json() {
+        let why = "lock held by \"x\" pid 1";
+        let text = format_deferred(why, false);
+        assert!(text.contains(why) && text.contains("nothing was deleted"));
+        let json: serde_json::Value = serde_json::from_str(&format_deferred(why, true)).unwrap();
+        assert_eq!(json, serde_json::json!({ "deferred": true, "reason": why }));
     }
 }

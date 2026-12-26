@@ -303,10 +303,16 @@ and never deleted. A snapshot leaves the index only when no copy was skipped
 or failed; otherwise the records of the remaining copies stay and the command
 exits 3, so running it again finishes the job.
 .PP
+A configured target that could not be looked at, and where the index records no
+copy, is named under
+.BR "Not looked at" :
+it may hold a copy the index does not know. This alone does not change the exit
+status.
+.PP
 The targets and the source volumes are mounted for the duration, and the
 command defers (prints
 .BR Deferred ,
-exits 0) while the maintenance interlock is held.
+deletes nothing and exits 75) while the maintenance interlock is held.
 .PP
 .B btrdasd forget
 .I PATTERN
@@ -360,9 +366,14 @@ Every copy goes, as for
 .BR forget ,
 and the one on the source as well: btrbk sends each source snapshot a target
 lacks, so one left there would put the content back on the next backup. A
-source copy is deleted only from a source with an entry for that series;
-otherwise it is
-.BR SKIPPED .
+source copy is deleted only from a source with an entry for that series that
+sends to the directory the snapshot was indexed in; otherwise (the source's
+.I label
+or
+.I target_subdirs
+changed since, for example) it is
+.BR SKIPPED :
+check it and delete it by hand, then run purge again.
 The report ends with what the next backup of each affected series will cost per
 target: incremental while the source and the target still hold one snapshot in
 common, in full when they do not.
@@ -4002,8 +4013,6 @@ declined
 .RB ( backup ,
 .BR reconcile ,
 .BR reindex ,
-.BR forget ,
-.BR purge ,
 .BR doctor ,
 .BR "scrub run" ),
 and a scrub pass that ran, whatever it found.
@@ -4055,6 +4064,10 @@ command run with
 .B \-\-no\-wait
 found the DAS maintenance lock held and deferred: nothing was mounted or
 changed.
+.BR forget " or " purge
+found that lock or
+.I /run/das\-reconcile.lock
+held and deferred: nothing was mounted or deleted.
 .B "btrdasd setup"
 in any mode that writes or removes installed files found
 .I /run/das\-backup.lock
