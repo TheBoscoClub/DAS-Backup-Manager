@@ -3070,6 +3070,19 @@ mod tests {
         config
     }
 
+    /// bd DAS-Backup-Manager-su1b.9: a rule file that is there but cannot be
+    /// read (a directory in its place) is an error, not an absent file.
+    #[test]
+    fn an_unreadable_installed_io_rule_is_an_error_not_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = read_installed_io_rule(dir.path());
+        assert!(
+            matches!(&got, Err(e) if e.starts_with(&dir.path().display().to_string())),
+            "{got:?}"
+        );
+        assert_eq!(read_installed_io_rule(&dir.path().join("absent")), Ok(None));
+    }
+
     #[test]
     fn io_scheduler_rule_report_says_current_stale_or_missing() {
         let config = scheduler_config();

@@ -5771,6 +5771,29 @@ mod tests {
         root
     }
 
+    /// bd DAS-Backup-Manager-su1b.9: a `prio_aging_expire` that is there but
+    /// cannot be read (a directory in its place) says so, not "without".
+    #[test]
+    fn an_unreadable_prio_aging_expire_is_said_to_be_unreadable() {
+        let root = fake_sysfs(&[member("sdi1", "sdi", Some(MQ), None)]);
+        let devices = root.path().join("fs/btrfs").join(FS).join("devices");
+        let part = fs::canonicalize(devices.join("sdi1")).unwrap();
+        fs::create_dir(
+            part.parent()
+                .unwrap()
+                .join("queue/iosched/prio_aging_expire"),
+        )
+        .unwrap();
+        let choice = choose_scrub_io_class(root.path(), FS);
+        assert!(
+            choice
+                .why
+                .starts_with("sdi: cannot read prio_aging_expire: "),
+            "{}",
+            choice.why
+        );
+    }
+
     #[test]
     fn every_member_on_mq_deadline_with_aging_runs_realtime() {
         let root = fake_sysfs(&[
