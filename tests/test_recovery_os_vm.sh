@@ -5506,7 +5506,7 @@ judge() {
     esac
     JUDGED="$(bash -c 'source "$1" && pair_judge_causes "$2" && printf "STOP=%s|GO=%s" "$PAIR_STOP" "$PAIR_GO"' _ "$DRIVER" "$cf" 2>&1)" || JUDGED="error: $JUDGED"
 }
-for c in guard-unconfirmed-no report-lines-lost guard-left egress-not-removed dry-run-override; do
+for c in guard-unconfirmed-no report-lines-lost guard-left egress-not-removed dry-run-override package-cdrom-left; do
     judge "$c"$'\n'
     matches "decision 9, $c alone: goes on" "$JUDGED" "^STOP=\|GO=.+"
     judge "$c"$'\n'"scan-failed"$'\n'
@@ -6495,6 +6495,78 @@ package_fixture
 run_driver_env "${PSESS[@]}" --dry-run
 check "package, dry run: exit 0" "$RC" "0"
 check "package, dry run: no cdrom built" "$(file "$S/xorriso.log")" ""
+
+echo "--- [recovery_os].package: what every unattended session installs (bd eg4j.32)"
+# $1 the file, @ for the case's own directory (default: the package); $2 its
+# sha256 (default: the right one). An empty one is not configured.
+configured_fixture() {
+    local file=${1-"@/das-backup-manager-0.7.23.0-1-x86_64.pkg.tar.zst"}
+    package_fixture
+    [[ -z "$file" ]] || printf "DAS_RECOVERY_OS_PACKAGE='%s'\n" "${file/@/"$T"}" >>"$S/dump-env"
+    [[ -z "${2-$PKG_SHA}" ]] || printf "DAS_RECOVERY_OS_PACKAGE_SHA256='%s'\n" "${2-$PKG_SHA}" >>"$S/dump-env"
+}
+configured_fixture
+run_driver_env session A --unattended
+check "configured package: exit 0" "$RC" "0"
+check "configured package: the package's steps ran" "$(tr '\n' ' ' <"$S/stages.log")" "$PKG_STEPS "
+has "configured package: the file and its hash go into the step" "$(file "$S/stage.payload.sh")" "file=${PKG##*/}"$'\n'"sha=$PKG_SHA"
+no_cdrom_left "configured package"
+for mode in sequential parallel; do
+    configured_fixture
+    run_driver_env session A B --unattended --mode "$mode"
+    check "configured package, both drives, $mode: exit 0" "$RC" "0"
+    check "configured package, both drives, $mode: both got it" "$(grep -c '^das-package$' "$S/stages.log")" "2"
+    matches "configured package, both drives, $mode: A's own cdrom" "$(file "$S/xorriso.log")" "das-package-system-recovery-A-2tb-"
+    matches "configured package, both drives, $mode: B's own cdrom" "$(file "$S/xorriso.log")" "das-package-system-recovery-B-2tb-"
+    no_cdrom_left "configured package, both drives, $mode"
+done
+# --package on the command line wins, whatever is configured.
+configured_fixture "@/gone.pkg.tar.zst"
+run_driver_env "${PSESS[@]}"
+check "configured package, --package given: exit 0" "$RC" "0"
+has "configured package, --package given: that one is installed" "$(file "$S/stage.payload.sh")" "file=${PKG##*/}"
+# An attended session never uses it, nor looks at it.
+configured_fixture "@/gone.pkg.tar.zst"
+printf 'running\nshut off\n' >"$S/states.running"
+run_driver_env session A
+check "configured package, attended: exit 0" "$RC" "0"
+check "configured package, attended: no cdrom made" "$(file "$S/xorriso.log")" ""
+# None configured: said once, and an inherited variable is not a configuration.
+package_fixture
+DAS_RECOVERY_OS_PACKAGE="$PKG" DAS_RECOVERY_OS_PACKAGE_SHA256="$PKG_SHA" run_driver_env session A --unattended
+check "no package configured, one inherited: exit 0" "$RC" "0"
+check "no package configured, one inherited: no cdrom made" "$(file "$S/xorriso.log")" ""
+check "no package configured: said, in one line" "$(grep -c 'none configured (\[recovery_os\].package)' <<<"$OUT")" "1"
+# What is configured but cannot be installed is refused, before anything is
+# taken -- by a two-drive run too, whose lock its drives would find held.
+for words in "A" "A B"; do
+    read -ra drives <<<"$words"
+    configured_fixture "@/gone.pkg.tar.zst"
+    run_driver_env session "${drives[@]}" --unattended
+    package_refused "configured, $words, missing" 1 "[recovery_os].package in $T/config.toml: $T/gone.pkg.tar.zst is not a readable file"
+    configured_fixture "@/unreadable.pkg.tar.zst"
+    printf 'pkg' >"$T/unreadable.pkg.tar.zst"
+    chmod 000 "$T/unreadable.pkg.tar.zst"
+    run_driver_env session "${drives[@]}" --unattended
+    package_refused "configured, $words, unreadable" 1 "[recovery_os].package in $T/config.toml: $T/unreadable.pkg.tar.zst is not a readable file"
+    configured_fixture "@/${PKG##*/}" "${PKG_SHA//[0-9]/0}"
+    run_driver_env session "${drives[@]}" --unattended
+    package_refused "configured, $words, another sha256" 1 "[recovery_os].package_sha256 in $T/config.toml"
+    configured_fixture "@/${PKG##*/}" ""
+    run_driver_env session "${drives[@]}" --unattended
+    package_refused "configured, $words, without its sha256" 1 "[recovery_os].package and [recovery_os].package_sha256 in $T/config.toml"
+    configured_fixture "${PKG##*/}"
+    run_driver_env session "${drives[@]}" --unattended
+    package_refused "configured, $words, not an absolute path" 1 "[recovery_os].package and [recovery_os].package_sha256 in $T/config.toml"
+done
+# The first drive's cdrom left in its own VM's definition: the second goes on.
+configured_fixture
+: >"$S/detach_cdrom_fail"
+run_driver_env session A B --unattended
+check "configured package, A's cdrom will not come out: exit 5" "$RC" "5"
+has "configured package, A's cdrom will not come out: B is started" "$OUT" "went on past: the package's cdrom could not be taken out again"
+check "configured package, A's cdrom will not come out: B got it" "$(grep -c '^das-package$' "$S/stages.log")" "2"
+rm -f -- "${S:?}/detach_cdrom_fail"
 
 # The steps themselves, against files of the test's own.
 mkdir -p "$T/pk/bin" "$T/pk/disc" "$T/pk/usr" "$T/pk/etc"

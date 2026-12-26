@@ -1,6 +1,6 @@
 #!/bin/bash
 # recovery-os-vm.sh - update a recovery drive's own OS by booting it in a VM
-# Version: 2.8.1
+# Version: 2.9.0
 # Date: 2026-12-26
 #
 # Each role = "mirror" target (a 2 TB recovery drive) carries a fully
@@ -167,7 +167,10 @@
 #     bd 54f0); guard-lift (systemctl stop das-vm-guard); keyrings;
 #     upgrade (pacman -Syu --noconfirm); packages (qemu-guest-agent and the
 #     rescue tools git partclone zip gvfs gvfs-smb gvfs-mtp, and amd-ucode
-#     intel-ucode reinstalled); initramfs (the fallback image added
+#     intel-ucode reinstalled); with a package of our own (--package, else
+#     [recovery_os].package in config.toml, which only an unattended session
+#     uses) das-backup-manager too, which no repository carries (bd eg4j.31,
+#     eg4j.32); initramfs (the fallback image added
 #     to a preset that lacks it, then mkinitcpio -P); verify-btrbk
 #     (pacman -Qkk btrbk: 0 altered files); verify-boot (every file the loader
 #     entries name is on the ESP, every LABEL=/UUID= of /etc/fstab
@@ -205,6 +208,7 @@
 #   recovery-os-vm.sh session <A|B|label> [--unattended] [--dry-run]
 #                             [--timeout <minutes>] [--wait-lock <minutes>]
 #                             [--accept-boot-record-risk]
+#                             [--package <path> --package-sha256 <hex>]
 #   recovery-os-vm.sh session <A|B|label> <A|B|label>
 #                             [--mode sequential|parallel] [--unattended]
 #                             [--dry-run] [--timeout <minutes>]
@@ -667,11 +671,14 @@ LOCAL_DOCS_DIR=""     # provision: where they are, [recovery_os].local_docs_dir 
 LOCAL_DOCS_ERROR=""   # ...or why dump-env could not resolve it
 PROVISION_STAMP=""    # provision: the stamp of every *.replaced.<stamp> name
 PROVISION_NEW_STARTED=false # provision: the new OS was started (its first boot)
-PAYLOAD_ISO=""        # provision, session --package: the payload cdrom image, removed at the end
-PACKAGE_FILE=""       # session --package: the das-backup-manager package to install
+PAYLOAD_ISO=""        # provision, a session with a package: the payload cdrom image, removed at the end
+PACKAGE_FILE=""       # an unattended session: the das-backup-manager package to install
 PACKAGE_SHA=""        # ...and the sha256 it must have
 PACKAGE_ISO=""        # ...and its cdrom while it may be in the domain's definition
 PACKAGE_LEFT=""       # ...and why it could not be taken out again
+PACKAGE_CONFIGURED=false # ...and whether the two came from config.toml, not --package
+CONFIG_PACKAGE=""     # [recovery_os].package and .package_sha256 (load_targets):
+CONFIG_PACKAGE_SHA="" # what an unattended session given no --package installs
 SERIES_SUBDIR=""      # the marker's target_subdir=, root_series= and state_series=
 SERIES_ROOT=""        # as btrdasd reads them from config.toml (load_targets)
 SERIES_STATE=""
@@ -843,7 +850,10 @@ without rebooting the workstation.
                          agent runs at boot; never on "will")
                          --package: with --unattended, one drive: also install
                          this das-backup-manager package (an absolute path),
-                         which no repository carries; never an older version
+                         which no repository carries; never an older version.
+                         Without it, an unattended session -- of both drives
+                         too -- installs the one [recovery_os].package and
+                         .package_sha256 name in config.toml, if they do
                          --wait-lock: wait up to that many minutes for a
                          running backup or scrub to finish, instead of
                          refusing at once
@@ -1137,10 +1147,15 @@ load_targets() {
     # dump-env leaves a key out when it is unset: clear the names first, so an inherited
     # variable of the same name can never stand in for config.toml (review L2).
     unset DAS_RECOVERY_OS_EGRESS_ORG DAS_RECOVERY_OS_INSTALL_USER DAS_RECOVERY_OS_LOCAL_DOCS_DIR DAS_RECOVERY_OS_LOCAL_DOCS_ERROR DAS_RECOVERY_OS_REPO_LEVEL DAS_RECOVERY_OS_TIMEZONE \
+        DAS_RECOVERY_OS_PACKAGE DAS_RECOVERY_OS_PACKAGE_SHA256 \
         DAS_RECOVERY_SUBDIR DAS_RECOVERY_ROOT_SERIES DAS_RECOVERY_STATE_SERIES
     eval "$env_text"
-    # What a drive's marker says of the backups; only session --package reads
-    # them (package_preflight checks them).
+    # Checked where they are used (use_configured_package), not here: a
+    # mistake in them must not keep session-end from giving a drive back.
+    CONFIG_PACKAGE="${DAS_RECOVERY_OS_PACKAGE:-}"
+    CONFIG_PACKAGE_SHA="${DAS_RECOVERY_OS_PACKAGE_SHA256:-}"
+    # What a drive's marker says of the backups; only a session given a
+    # package reads them (package_preflight checks them).
     SERIES_SUBDIR="${DAS_RECOVERY_SUBDIR:-}"
     SERIES_ROOT="${DAS_RECOVERY_ROOT_SERIES:-}"
     SERIES_STATE="${DAS_RECOVERY_STATE_SERIES:-}"
@@ -5568,7 +5583,7 @@ pair_judge_causes() {
     fi
     for line in "${causes[@]}"; do
         case "$line" in
-            guard-unconfirmed-no | report-lines-lost | guard-left | egress-not-removed | dry-run-override | slot-not-refreshed)
+            guard-unconfirmed-no | report-lines-lost | guard-left | egress-not-removed | dry-run-override | slot-not-refreshed | package-cdrom-left)
                 go+=("$(cause_text "$line")")
                 ;;
             claim-lost | reenumerated | mounted-after | mount-unknown | scan-failed | clock-gap | reset-watch-stopped)
@@ -5624,6 +5639,10 @@ cmd_session_pair() {
     if [[ "${labels[0]}" == "${labels[1]}" ]]; then
         refuse "'$first' and '$second' are the same drive (${labels[0]})"
     fi
+    # Checked here too, before the lock and the egress rule are taken; each
+    # drive's session reads the configuration, and checks it, for itself.
+    use_configured_package
+    [[ -z "$PACKAGE_FILE" ]] || package_preflight
     LABEL="${labels[0]}+${labels[1]}"
     section "recovery-OS update: both drives, $PAIR_MODE: ${labels[0]}, then ${labels[1]}$([[ "$DRY_RUN" == true ]] && printf ' (dry run)') -- $(local_time "$(date +%s)")"
     for l in "${labels[@]}"; do
@@ -6146,7 +6165,7 @@ exit5_causes() {
     ((G_GAP_SECS == 0)) || echo clock-gap
     [[ "$EGRESS_RESULT" != "NOT taken out"* ]] || echo egress-not-removed
     [[ -z "$SLOT_WARNING" ]] || echo slot-not-refreshed
-    # Never in a two-drive run (--package is for one drive), so not classified.
+    # In this drive's own VM definition: a two-drive run goes on past it.
     [[ -z "$PACKAGE_LEFT" ]] || echo package-cdrom-left
     [[ "$SCAN_RESULT" != FAILED* ]] || echo scan-failed
     # A drive that re-enumerated is looked at under both names.
@@ -6297,7 +6316,12 @@ cmd_session() {
     if [[ "$UNATTENDED" == true ]] && ! command -v base64 >/dev/null; then
         refuse "base64 is not installed: an unattended session reads the guest agent's answers with it"
     fi
-    [[ -z "$PACKAGE_FILE" ]] || package_preflight
+    use_configured_package
+    if [[ -n "$PACKAGE_FILE" ]]; then
+        package_preflight
+    elif [[ "$UNATTENDED" == true ]]; then
+        row package "none configured ([recovery_os].package): the drive's das-backup-manager stays as it is"
+    fi
     # Wait (--wait-lock) BEFORE the record is read: what a scheduled session
     # waits for is usually the backup, and that run rewrites the record, the
     # mount and the units the guard masks. As in the two-drive run, every
@@ -6475,7 +6499,23 @@ EOF
     session_exit "$(session_status)"
 }
 
-# session --package, before anything is taken: the file, its hash, and what
+# An unattended session given no --package installs the one config.toml names
+# (bd DAS-Backup-Manager-eg4j.32): nobody is there to give one to a scheduled
+# session or to the GUI's. What cannot be used is refused, naming the key: a
+# drive silently not upgraded is what the key is there to prevent. An attended
+# session never uses it.
+use_configured_package() {
+    [[ "$UNATTENDED" == true && -z "$PACKAGE_FILE" && -n "$CONFIG_PACKAGE$CONFIG_PACKAGE_SHA" ]] || return 0
+    [[ "$CONFIG_PACKAGE" == /* && "$CONFIG_PACKAGE_SHA" =~ ^[0123456789abcdef]{64}$ ]] ||
+        refuse "[recovery_os].package and [recovery_os].package_sha256 in $DAS_CONFIG go together: an absolute path, and the file's sha256 (64 lower-case hex digits)"
+    [[ -f "$CONFIG_PACKAGE" && -r "$CONFIG_PACKAGE" ]] ||
+        refuse "[recovery_os].package in $DAS_CONFIG: $CONFIG_PACKAGE is not a readable file"
+    PACKAGE_FILE=$CONFIG_PACKAGE
+    PACKAGE_SHA=$CONFIG_PACKAGE_SHA
+    PACKAGE_CONFIGURED=true
+}
+
+# A session's package, before anything is taken: the file, its hash, and what
 # the drive's marker must say, checked as the installer checks it.
 package_preflight() {
     local got k v
@@ -6483,7 +6523,11 @@ package_preflight() {
     [[ "$(basename -- "$PACKAGE_FILE")" =~ ^[${ASCII_LETTERS}[:digit:]._+-]+$ ]] ||
         refuse "the package's file name '$(basename -- "$PACKAGE_FILE")' is not one word (letters, digits, . _ + -): the step scripts name it unquoted"
     got="$(sha256_of "$PACKAGE_FILE")"
-    [[ "$got" == "$PACKAGE_SHA" ]] || refuse "package sha256 is $got, not $PACKAGE_SHA"
+    if [[ "$got" != "$PACKAGE_SHA" ]]; then
+        [[ "$PACKAGE_CONFIGURED" != true ]] ||
+            refuse "[recovery_os].package_sha256 in $DAS_CONFIG is $PACKAGE_SHA, but the sha256 of $PACKAGE_FILE is $got"
+        refuse "package sha256 is $got, not $PACKAGE_SHA"
+    fi
     for k in SUBDIR ROOT STATE; do
         v="SERIES_$k"
         v=${!v}
@@ -6491,7 +6535,7 @@ package_preflight() {
         [[ "$v" =~ ^[${ASCII_LETTERS}[:digit:]._-]+(/[${ASCII_LETTERS}[:digit:]._-]+)*$ && ! "$v" =~ (^|/)\.\.?(/|$) && ("$k" == SUBDIR || "$v" != */*) ]] ||
             refuse "the $k series '$v' from $DAS_CONFIG is not a plain name"
     done
-    row package "$(basename -- "$PACKAGE_FILE"), sha256 as given"
+    row package "$(basename -- "$PACKAGE_FILE"), sha256 as $([[ "$PACKAGE_CONFIGURED" == true ]] && printf 'configured' || printf 'given')"
 }
 
 # The package on a cdrom of its own, into the domain's definition.

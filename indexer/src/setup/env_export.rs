@@ -117,6 +117,14 @@ pub fn dump_env(config: &Config) -> String {
     if let Some(level) = &config.recovery_os.repo_level {
         out.push_str(&kv("DAS_RECOVERY_OS_REPO_LEVEL", level));
     }
+    // The package an unattended session also installs, and its sha256; absent
+    // when unset (bd DAS-Backup-Manager-eg4j.32).
+    if let Some(package) = &config.recovery_os.package {
+        out.push_str(&kv("DAS_RECOVERY_OS_PACKAGE", package));
+    }
+    if let Some(sha) = &config.recovery_os.package_sha256 {
+        out.push_str(&kv("DAS_RECOVERY_OS_PACKAGE_SHA256", sha));
+    }
 
     // Where a recovery drive finds the host's newest root and state snapshots:
     // absent when the configuration does not name exactly one of each, so
@@ -480,6 +488,26 @@ mod tests {
         assert!(!dump_env(&config).contains("DAS_RECOVERY_OS_REPO_LEVEL"));
         config.recovery_os.repo_level = Some("v3".into());
         assert!(dump_env(&config).contains("DAS_RECOVERY_OS_REPO_LEVEL='v3'\n"));
+    }
+
+    /// The package an unattended session also installs: exported only when set
+    /// (bd DAS-Backup-Manager-eg4j.32).
+    #[test]
+    fn dump_env_exports_the_recovery_os_package_only_when_set() {
+        assert!(!dump_env(&test_config()).contains("DAS_RECOVERY_OS_PACKAGE"));
+        let text = test_config().to_toml().unwrap().replace(
+            "[recovery_os]\n",
+            "[recovery_os]\npackage = \"/srv/p.pkg.tar.zst\"\npackage_sha256 = \"00ff\"\n",
+        );
+        let env = dump_env(&Config::from_toml(&text).unwrap());
+        assert!(
+            env.contains("DAS_RECOVERY_OS_PACKAGE='/srv/p.pkg.tar.zst'\n"),
+            "{env}"
+        );
+        assert!(
+            env.contains("DAS_RECOVERY_OS_PACKAGE_SHA256='00ff'\n"),
+            "{env}"
+        );
     }
 
     /// The local recovery documents' directory, resolved once here for the

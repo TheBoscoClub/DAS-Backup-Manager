@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The lines the state sync needs are added to a drive provisioned before them, ahead of the package
   - An older version, another package or another sha256 is refused; `session-end` takes out a cdrom an interrupted session left
 
+- **Scheduled and GUI recovery-drive updates upgrade das-backup-manager too** (`recovery-os-vm.sh` 2.9.0, bd `DAS-Backup-Manager-eg4j.32`): `[recovery_os].package` and `package_sha256` name the package every `--unattended` session installs when it is given no `--package`, on both drives of a two-drive run
+  - Both unset by default; one without the other, a path that is not absolute or a sha256 that is not 64 lower-case hex digits fails `config validate`; `config dump-env` exports `DAS_RECOVERY_OS_PACKAGE` and `DAS_RECOVERY_OS_PACKAGE_SHA256` only when set
+  - A configured file that is missing, unreadable or of another sha256 refuses the session before anything is taken, naming the key; an attended session never uses it, and an unattended one with none configured says so
+  - `package-cdrom-left` on the first drive no longer stops a sequential run before the second: it concerns only that drive's own VM definition
+  - The `RECOVERY OS` section has a `WARNING` row when a drive's das-backup-manager is older than the configured package's by pacman's `vercmp`, naming both versions, or when the two cannot be compared
+
 - **A backup target's filesystem block in the local recovery documents** (bd `DAS-Backup-Manager-riwa.2`): `btrdasd:filesystem target=<label>` holds a target's devices, UUID, profiles and usage, as `volume=` does for a source volume
   - `btrdasd docs refresh` never mounts, unmounts or scans for it: the target is read only while already mounted at its mount point with its `mount_uuid`; otherwise the block is left as it is (a `not read` line says so), and a block never read holds a `[FILL IN: …]` blank
   - `backup-run.sh` (4.29.0) refreshes once its targets are mounted and verified, still before btrbk, so every scheduled run fills these blocks; a run that aborts at the targets refreshes no document

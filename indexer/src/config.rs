@@ -116,6 +116,18 @@ pub struct RecoveryOs {
     /// An installation's choice, never a project default (bd 54f0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_level: Option<String>,
+    /// The das-backup-manager package (an absolute path) that every unattended
+    /// session given no `--package` also installs on the drive: no repository
+    /// carries it, so an upgrade never reaches a drive's copy. The recovery OS
+    /// reading warns when a drive's copy is older. Only together with
+    /// `package_sha256`; unset, such a session leaves the drive's copy as it
+    /// is (bd DAS-Backup-Manager-eg4j.32).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// The sha256 `package` must have, 64 lower-case hex digits: another file
+    /// at that path is refused before a session takes anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_sha256: Option<String>,
 }
 
 /// The values `recovery_os.repo_level` takes: the levels the unattended
@@ -218,6 +230,8 @@ impl Default for RecoveryOs {
             timezone: None,
             local_docs_dir: None,
             repo_level: None,
+            package: None,
+            package_sha256: None,
         }
     }
 }
@@ -233,6 +247,30 @@ pub fn local_docs_dir_is_valid(dir: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
         && parts.all(|p| p != "." && p != "..")
+}
+
+/// `recovery_os.package` is an absolute path to a file, printed for a shell's
+/// `eval`; its last component goes into the session's step scripts as one word,
+/// so it takes what `recovery-os-vm.sh` accepts there: ASCII letters, digits,
+/// `.`, `_`, `-` and `+`, with no `.` or `..` component. The file itself is not
+/// looked at.
+pub fn recovery_package_path_is_valid(path: &str) -> bool {
+    path.strip_prefix('/').is_some_and(|rest| {
+        rest.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        })
+    })
+}
+
+/// 64 lower-case hex digits, as `sha256sum` prints them.
+pub fn sha256_is_valid(sha: &str) -> bool {
+    sha.len() == 64
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Where the installation's own recovery documents live for the config at
@@ -1005,6 +1043,8 @@ fn key_schema() -> toml::Table {
     c.recovery_os.timezone = Some(String::new());
     c.recovery_os.local_docs_dir = Some(String::new());
     c.recovery_os.repo_level = Some(String::new());
+    c.recovery_os.package = Some(String::new());
+    c.recovery_os.package_sha256 = Some(String::new());
     c.sources.push(Source {
         label: String::new(),
         volume: String::new(),
@@ -3570,6 +3610,37 @@ impl Config {
                 RECOVERY_OS_REPO_LEVELS.join(", ")
             ));
         }
+        // The shape only: a file missing from its path must not fail every
+        // command that validates (the nightly sync does). The session and the
+        // reading say so (bd DAS-Backup-Manager-eg4j.32).
+        match (
+            &self.recovery_os.package,
+            &self.recovery_os.package_sha256,
+        ) {
+            (Some(_), None) => errors.push(
+                "recovery_os.package needs recovery_os.package_sha256: a session installs only the file whose sha256 is given"
+                    .into(),
+            ),
+            (None, Some(_)) => errors.push(
+                "recovery_os.package_sha256 is the sha256 of recovery_os.package, which is not set"
+                    .into(),
+            ),
+            _ => {}
+        }
+        if let Some(path) = &self.recovery_os.package
+            && !recovery_package_path_is_valid(path)
+        {
+            errors.push(format!(
+                "recovery_os.package {path:?} must be the absolute path of a file: letters, digits, . _ - + and /, with no empty, . or .. component"
+            ));
+        }
+        if let Some(sha) = &self.recovery_os.package_sha256
+            && !sha256_is_valid(sha)
+        {
+            errors.push(format!(
+                "recovery_os.package_sha256 {sha:?} must be 64 lower-case hex digits, as sha256sum prints them"
+            ));
+        }
 
         // One volume under two spellings ('/vol' and '/vol/', '/vol/./x') is
         // two volumes to sync, which groups by the string: every subvolume was
@@ -5018,6 +5089,74 @@ mod tests {
                     .any(|e| e.contains("recovery_os.repo_level")),
                 "{bad:?} was accepted"
             );
+        }
+    }
+
+    /// bd DAS-Backup-Manager-eg4j.32: the package an unattended session also
+    /// installs, unset by default and named with its sha256 or not at all.
+    #[test]
+    fn recovery_os_package_is_unset_by_default_and_round_trips() {
+        let none = Config::from_toml(&minimal_toml("")).unwrap();
+        assert!(!none.to_toml().unwrap().contains("package"));
+        let sha = "0123456789abcdef".repeat(4);
+        let keys = format!(
+            "package = \"/srv/pkg/das-backup-manager-1.2.3-1-x86_64.pkg.tar.zst\"\npackage_sha256 = \"{sha}\"\n"
+        );
+        let cfg = Config::from_toml(&minimal_toml(&format!("[recovery_os]\n{keys}"))).unwrap();
+        let text = cfg.to_toml().unwrap();
+        assert!(text.contains(&keys), "{text}");
+        let errors = cfg.validate();
+        assert!(!errors.iter().any(|e| e.contains("package")), "{errors:?}");
+    }
+
+    #[test]
+    fn validate_takes_a_recovery_os_package_only_with_its_sha256_and_in_shape() {
+        let good = "/srv/pkg/das-backup-manager-1.2.3-1-x86_64.pkg.tar.zst";
+        let sha = "0123456789abcdef".repeat(4);
+        let errors = |package: Option<&str>, sha: Option<&str>| {
+            let mut keys = String::from("[recovery_os]\n");
+            for (key, value) in [("package", package), ("package_sha256", sha)] {
+                if let Some(v) = value {
+                    keys.push_str(&format!("{key} = {v:?}\n"));
+                }
+            }
+            Config::from_toml(&minimal_toml(&keys)).unwrap().validate()
+        };
+        let named = |errors: &[String], key: &str| {
+            errors
+                .iter()
+                .any(|e| e.starts_with(&format!("recovery_os.{key} ")))
+        };
+        let e = errors(Some(good), None);
+        assert!(named(&e, "package"), "a package without its sha256: {e:?}");
+        let e = errors(None, Some(&sha));
+        assert!(
+            named(&e, "package_sha256"),
+            "a sha256 without a package: {e:?}"
+        );
+        for bad in [
+            "",
+            "das-backup-manager-1.2.3-1-x86_64.pkg.tar.zst",
+            "/",
+            "/srv/pkg/",
+            "/srv/../pkg.tar.zst",
+            "/srv/a b.pkg.tar.zst",
+            "/srv/x;reboot",
+            "/srv/$(id)",
+        ] {
+            let e = errors(Some(bad), Some(&sha));
+            assert!(named(&e, "package"), "{bad:?} was accepted: {e:?}");
+        }
+        for bad in [
+            "",
+            "abc",
+            &sha[1..],
+            &format!("{sha}0"),
+            &sha.to_uppercase(),
+            &sha.replace('0', "g"),
+        ] {
+            let e = errors(Some(good), Some(bad));
+            assert!(named(&e, "package_sha256"), "{bad:?} was accepted: {e:?}");
         }
     }
 
@@ -6973,7 +7112,8 @@ enabled = false
     fn every_recovery_os_key_is_one_this_version_reads() {
         let text = minimal_toml(
             "[recovery_os]\nmax_age_days = 60\negress_org = \"AS64500\"\ninstall_user = \"recovery\"\ntimezone = \"Europe/Berlin\"\n\
-             local_docs_dir = \"/srv/recovery-docs\"\nrepo_level = \"v3\"\n",
+             local_docs_dir = \"/srv/recovery-docs\"\nrepo_level = \"v3\"\n\
+             package = \"/srv/p.pkg.tar.zst\"\npackage_sha256 = \"00\"\n",
         );
         assert_eq!(unknown_key_warnings(&text).unwrap(), Vec::<String>::new());
     }

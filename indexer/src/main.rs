@@ -945,7 +945,7 @@ enum RecoveryOsAction {
         /// Name to print for the drive
         #[arg(long)]
         label: String,
-        /// Path to config.toml (for [recovery_os] max_age_days)
+        /// Path to config.toml (for [recovery_os] max_age_days and package)
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
     },
@@ -2224,7 +2224,8 @@ fn run_recovery_os(action: RecoveryOsAction, json: bool) -> i32 {
             let Ok(cfg) = load(&config) else { return 2 };
             let host = ros::host_versions();
             let max = cfg.recovery_os.max_age_days;
-            let entry = ros::inspect_drive(&label, &root, &host, &today, max);
+            let mut entry = ros::inspect_drive(&label, &root, &host, &today, max);
+            ros::warn_of_older_package(&cfg, &mut entry);
             if json {
                 println!("{}", ros::entry_json(&entry));
             } else {

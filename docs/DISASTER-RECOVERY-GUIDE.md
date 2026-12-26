@@ -1499,7 +1499,21 @@ Run it with `--dry-run` first: that checks the file, its hash and the configurat
 - **das-package**, after `packages` — whichever of those three lines the drive's `recovery-drive` file lacks is added **before** `pacman -U`, since `das-recovery-state-sync.sh` 2.1.0 and later refuses to sync a drive's state without them; then the package, whose version is read back, and the sync unit's copy in `/etc/systemd/system`. The same version again changes nothing.
 - **state-sync**, after the reboot — `das-recovery-state-sync` must report that it took the newest complete state snapshot the drive holds. Anything else ends the session with exit 7.
 
-Do the second drive only once the first has ended with exit 0. A session killed before it gave the disk back can leave the cdrom in the VM's definition; `session-end` takes it out.
+Do the second drive only once the first has ended with exit 0.
+
+**For scheduled sessions and the GUI's**, name the package in `/etc/das-backup/config.toml` instead: nobody is there to give one on a command line.
+
+```toml
+[recovery_os]
+package = "/absolute/path/das-backup-manager-<version>-x86_64.pkg.tar.zst"
+package_sha256 = "<64 lower-case hex digits>"
+```
+
+Every `--unattended` session given no `--package` then installs it with the same three steps — in a run of both drives, on both. `--package` on the command line wins; an attended session never uses the configured one. Change both keys together when you build a newer package, and keep the file there: missing, unreadable or of another sha256, the session refuses before it takes anything and names the key. A drive that already has a **newer** version than the configured one stops at `payload`, before its upgrade, until you update the keys. With no package configured an unattended session says so in one line (`none configured`) and leaves the drive's copy as it is.
+
+While a package is configured, the nightly report's `RECOVERY OS` section (and `btrdasd recovery-os status`, `inspect` and `record`) has a `WARNING` row for a drive whose copy is older than the version in the package's file name, or that cannot be compared with it. `btrdasd health` and `doctor`, which judge the stored reading, do not repeat it.
+
+A session killed before it gave the disk back can leave the cdrom in the VM's definition; `session-end` takes it out.
 
 #### Both drives in one run
 
@@ -1508,7 +1522,7 @@ sudo /usr/lib/das-backup/recovery-os-vm.sh session A B --unattended             
 sudo /usr/lib/das-backup/recovery-os-vm.sh session A B --unattended --mode parallel    # both at once
 ```
 
-One process holds the maintenance lock, once, for the whole run — backups wait for the run, not for each drive — and the egress rule, and runs each drive's session with that lock (each drive's lines begin `[<label>]`; its end is a `DRIVE <label> <exit>` line). **Sequential** (the default) runs the second drive only after a first that exited 0: a bad update must not reach both, so a known-good recovery OS remains. A first drive's exit 5 goes on to the second only when every cause stayed inside that drive's own session — the guard unconfirmed on a `no` record, the reporter's lost lines, the guard left in the domain's definition, the egress rule not taken out, a dry run with `--accept-boot-record-risk`; a cause in the host, the enclosure or the mechanism (the claim lost, the drive re-enumerated, a partition mounted afterwards, a failed device scan, skipped time, the reset watch stopped), no cause recorded, or one the run does not know stops it, since it may meet the next drive too. Either way the warning and the run's closing lines name the cause. **Parallel** runs both at once, halving the time backups wait, and loses that: both drives take the same update. Each drive still keeps its `@.pre-update` snapshots. The run exits with the gravest of its drives' statuses — 4, 3, 6, 7, 5, then 1 (a drive skipped is not one) — and 5 when its egress rule could not be taken out. A drive left in place (3 or 4) keeps the lock through its own holder, and the rule stays for `session-end`. Without `--unattended` both VMs boot for you at their consoles.
+One process holds the maintenance lock, once, for the whole run — backups wait for the run, not for each drive — and the egress rule, and runs each drive's session with that lock (each drive's lines begin `[<label>]`; its end is a `DRIVE <label> <exit>` line). **Sequential** (the default) runs the second drive only after a first that exited 0: a bad update must not reach both, so a known-good recovery OS remains. A first drive's exit 5 goes on to the second only when every cause stayed inside that drive's own session — the guard unconfirmed on a `no` record, the reporter's lost lines, the guard left in the domain's definition, the egress rule not taken out, slot B not refreshed, the package's cdrom left in the drive's own VM definition, a dry run with `--accept-boot-record-risk`; a cause in the host, the enclosure or the mechanism (the claim lost, the drive re-enumerated, a partition mounted afterwards, a failed device scan, skipped time, the reset watch stopped), no cause recorded, or one the run does not know stops it, since it may meet the next drive too. Either way the warning and the run's closing lines name the cause. **Parallel** runs both at once, halving the time backups wait, and loses that: both drives take the same update. Each drive still keeps its `@.pre-update` snapshots. The run exits with the gravest of its drives' statuses — 4, 3, 6, 7, 5, then 1 (a drive skipped is not one) — and 5 when its egress rule could not be taken out. A drive left in place (3 or 4) keeps the lock through its own holder, and the rule stays for `session-end`. Without `--unattended` both VMs boot for you at their consoles.
 
 #### The session history
 

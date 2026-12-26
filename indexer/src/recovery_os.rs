@@ -1044,6 +1044,95 @@ fn btrfs_progs_older(recovery: Option<&str>, host: Option<&str>) -> Option<bool>
     Some(r < h)
 }
 
+/// This project's own package: in no repository, so no upgrade of a drive's OS
+/// reaches the drive's copy of it (bd DAS-Backup-Manager-eg4j.31).
+const OWN_PACKAGE: &str = "das-backup-manager";
+
+/// Whether `version` is a full pacman version, `[epoch:]pkgver-pkgrel`: one
+/// hyphen, both parts there, and starting as none of `vercmp`'s options does.
+fn is_full_version(version: &str) -> bool {
+    version.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && version
+            .split_once('-')
+            .is_some_and(|(ver, rel)| !ver.is_empty() && !rel.is_empty() && !rel.contains('-'))
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | ':' | '~' | '-'))
+}
+
+/// The version in the file name of a das-backup-manager package,
+/// `das-backup-manager-<pkgver>-<pkgrel>-<arch>.pkg.tar.<suffix>`; `None` for
+/// any other name (another package, a split package, a signature).
+fn package_file_version(path: &str) -> Option<&str> {
+    let name = path.rsplit('/').next()?;
+    let (stem, suffix) = name.split_once(".pkg.tar.")?;
+    let (version, arch) = stem
+        .strip_prefix(OWN_PACKAGE)?
+        .strip_prefix('-')?
+        .rsplit_once('-')?;
+    let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    (word(suffix) && word(arch) && is_full_version(version)).then_some(version)
+}
+
+/// Whether version `a` is older than `b` by pacman's own rule, the `vercmp`
+/// program through `runner`; an error says why there is no answer.
+fn older_by_vercmp(runner: &dyn CommandRunner, a: &str, b: &str) -> Result<bool, String> {
+    let out = runner
+        .output(Command::new("vercmp").args([a, b]))
+        .map_err(|e| format!("vercmp: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("vercmp failed ({})", out.status));
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<i64>()
+        .map(|order| order < 0)
+        .map_err(|_| "vercmp gave no answer".to_string())
+}
+
+/// The warning that a drive's das-backup-manager is older than `package`
+/// (`[recovery_os].package`), or that the two cannot be compared — said, never
+/// taken for current. `None` when the drive's is that version or a newer one
+/// (bd DAS-Backup-Manager-eg4j.32).
+fn package_warning(runner: &dyn CommandRunner, os: &RecoveryOs, package: &str) -> Option<String> {
+    let have = package_text(os, OWN_PACKAGE);
+    let want = package_file_version(package);
+    let compared = match want {
+        None => Err(format!(
+            "its file name is not {OWN_PACKAGE}-<version>-<arch>.pkg.tar.*"
+        )),
+        Some(_) if !is_full_version(&have) => {
+            Err("the drive's is not a version pacman gives".to_string())
+        }
+        Some(want) => older_by_vercmp(runner, &have, want),
+    };
+    let configured = want.unwrap_or(package);
+    match compared {
+        Ok(false) => None,
+        Ok(true) => Some(format!(
+            "{OWN_PACKAGE} {have} on this drive is older than the configured package's {configured}: \
+             an unattended update session installs it"
+        )),
+        Err(why) => Some(format!(
+            "{OWN_PACKAGE} {have} on this drive cannot be compared with the configured package's \
+             {configured}: {why}"
+        )),
+    }
+}
+
+/// Add [`package_warning`] to a drive's reading when `cfg` names a package.
+/// Part of a reading, not of [`assess`]: it runs a program, and `assess` is
+/// run again on stored facts by `health`, the doctor and the GUI's panel.
+pub fn warn_of_older_package(cfg: &Config, entry: &mut DriveEntry) {
+    if let Some(package) = &cfg.recovery_os.package
+        && let DriveReport::Inspected { os, assessment } = &mut entry.report
+    {
+        assessment
+            .warnings
+            .extend(package_warning(&crate::fsutil::SystemRunner, os, package));
+    }
+}
+
 /// What an age is counted from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1065,8 +1154,10 @@ pub struct Assessment {
     pub stale: bool,
     /// Why it is stale; empty exactly when it is current.
     pub reasons: Vec<String>,
-    /// What to look at whatever its age: a [`boot_warning`], and that its ESP
-    /// was not read because another program holds it. A warning does not make
+    /// What to look at whatever its age: a [`boot_warning`]; that its ESP was
+    /// not read because another program holds it; and, from a reading with a
+    /// package configured, that its das-backup-manager is older than that or
+    /// cannot be compared ([`warn_of_older_package`]). A warning does not make
     /// it stale.
     pub warnings: Vec<String>,
     /// What would stop that OS's boot: an `etc/fstab` entry naming a
@@ -1629,6 +1720,7 @@ pub fn status_noting_until(
                 let before = fs_uuid(mount);
                 let mut entry =
                     inspect_drive_on(&t.label, &root, before.as_deref(), host, today, max);
+                warn_of_older_package(cfg, &mut entry);
                 if let DriveReport::Inspected { assessment, .. } = &mut entry.report
                     && let Some(ids) = drive_ids(mount)
                 {
@@ -2678,7 +2770,8 @@ pub fn record(cfg: &Config, state_file: &Path, note: &mut dyn FnMut(String)) -> 
 /// One drive as JSON: `status` is `current`, `stale`, `unreadable` or
 /// `not_mounted`; `mount_uuid` is [`DriveEntry::mount_uuid`]; `os` and
 /// `assessment` are null unless it was inspected. A
-/// warning (a [`boot_warning`], or that the ESP was not read) is in
+/// warning (a [`boot_warning`], that the ESP was not read, or an older
+/// das-backup-manager than the configured package's) is in
 /// `assessment.warnings` and leaves `status` as it is.
 pub fn entry_json(entry: &DriveEntry) -> serde_json::Value {
     let (status, os, assessment, error) = match &entry.report {
@@ -6823,6 +6916,144 @@ mod tests {
         old.as_object_mut().unwrap().remove("systemd_version");
         let without: RecoveryOs = serde_json::from_value(old).unwrap();
         assert_eq!(without.systemd_version, None);
+    }
+
+    /// The version in a package's file name, or none: never a guess at which
+    /// part it is (bd DAS-Backup-Manager-eg4j.32).
+    #[test]
+    fn a_package_file_name_gives_its_version_or_nothing() {
+        for (name, want) in [
+            (
+                "das-backup-manager-0.7.24.0.r318.gc028144f-1-x86_64.pkg.tar.zst",
+                Some("0.7.24.0.r318.gc028144f-1"),
+            ),
+            ("das-backup-manager-1.2-1.1-any.pkg.tar.xz", Some("1.2-1.1")),
+            ("das-backup-manager-debug-1.2-1-x86_64.pkg.tar.zst", None),
+            ("das-backup-manager-1.2-1-x86_64.pkg.tar.zst.sig", None),
+            ("das-backup-manager-1.2-x86_64.pkg.tar.zst", None),
+            ("das-backup-manager--1.2-1-x86_64.pkg.tar.zst", None),
+            ("das-backup-manager-1.2-1-x86_64.pkg.tar.", None),
+            ("das-backup-manager-1.2-1-.pkg.tar.zst", None),
+            ("btrbk-1.2-1-any.pkg.tar.zst", None),
+            ("das-backup-manager.deb", None),
+        ] {
+            assert_eq!(
+                package_file_version(&format!("/srv/p/{name}")),
+                want,
+                "{name}"
+            );
+        }
+    }
+
+    /// The configured package against the drive's copy: vercmp decides, never
+    /// the text (r99 is newer as text than r318), and what it did not answer
+    /// is said, never read as current (bd DAS-Backup-Manager-eg4j.32).
+    #[test]
+    fn a_drive_s_older_package_is_a_warning_and_an_unanswered_comparison_is_said() {
+        let package = "/srv/p/das-backup-manager-0.7.r318-1-x86_64.pkg.tar.zst";
+        let os_at = |version: Option<&str>| {
+            let mut os = RecoveryOs {
+                packages_read: true,
+                ..RecoveryOs::default()
+            };
+            if let Some(v) = version {
+                os.packages.insert("das-backup-manager".into(), v.into());
+            }
+            os
+        };
+        let argv = "vercmp 0.7.r99-1 0.7.r318-1";
+        let old = os_at(Some("0.7.r99-1"));
+        let asked = |code: i32, out: &str| {
+            package_warning(&Scripted::new(&[(argv, code, out)]), &old, package)
+        };
+        let older = asked(0, "-1\n").expect("an older copy is a warning");
+        assert!(
+            older.contains("0.7.r99-1") && older.contains("older") && older.contains("0.7.r318-1"),
+            "{older}"
+        );
+        assert_eq!(asked(0, "0\n"), None);
+        assert_eq!(asked(0, "1\n"), None);
+        let unanswered = |w: Option<String>, case: &str| {
+            let w = w.unwrap_or_else(|| panic!("{case}: no warning"));
+            assert!(w.contains("cannot be compared"), "{case}: {w}");
+            assert!(!w.contains("current"), "{case}: {w}");
+        };
+        unanswered(asked(1, "-1\n"), "vercmp fails");
+        unanswered(asked(1, "0\n"), "vercmp fails, saying equal");
+        unanswered(asked(0, ""), "vercmp says nothing");
+        unanswered(asked(0, "newer\n"), "vercmp says no number");
+        struct NoVercmp;
+        impl CommandRunner for NoVercmp {
+            fn output(&self, _: &mut Command) -> std::io::Result<std::process::Output> {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+            fn stream(
+                &self,
+                cmd: &mut Command,
+                _: &mut dyn FnMut(&str),
+            ) -> std::io::Result<std::process::Output> {
+                self.output(cmd)
+            }
+        }
+        unanswered(package_warning(&NoVercmp, &old, package), "no vercmp");
+        // Nothing to compare: vercmp is not asked.
+        let none = Scripted::new(&[]);
+        unanswered(
+            package_warning(&none, &old, "/srv/p/das-backup-manager.pkg.tar.zst"),
+            "a file name with no version",
+        );
+        unanswered(
+            package_warning(&none, &os_at(None), package),
+            "not installed",
+        );
+        let unread = RecoveryOs::default();
+        unanswered(
+            package_warning(&none, &unread, package),
+            "database not read",
+        );
+        // A version read from the drive is never an option of vercmp's.
+        unanswered(
+            package_warning(&none, &os_at(Some("--help")), package),
+            "no version at all",
+        );
+        assert_eq!(none.calls(), Vec::<String>::new());
+    }
+
+    /// The status reading of a drive carries it as a WARNING row naming both
+    /// versions, whether or not this machine has a vercmp; without a
+    /// configured package nothing is said (bd DAS-Backup-Manager-eg4j.32).
+    #[test]
+    fn the_status_reading_warns_of_an_older_das_backup_manager_when_a_package_is_configured() {
+        let mount = tempfile::tempdir().unwrap();
+        let root = mount.path().join("@");
+        current_root(&root);
+        add_pkg(
+            &root,
+            "das-backup-manager-0.7.r99-1",
+            "das-backup-manager",
+            "0.7.r99-1",
+        );
+        let mut cfg = mirror_config(&[("A", mount.path().to_str().unwrap())]);
+        let h = current_host();
+        let read = |cfg: &Config| {
+            let entries = status_with(cfg, &h, TODAY, &|_| true, &no_uuid);
+            let section = format_section(&entries, &h);
+            let rows: Vec<String> = section
+                .lines()
+                .filter(|l| l.starts_with("    WARNING ") && l.contains("das-backup-manager"))
+                .map(String::from)
+                .collect();
+            (rows, exit_code(&entries), classify(&entries, None))
+        };
+        assert_eq!(read(&cfg).0, Vec::<String>::new());
+        cfg.recovery_os.package =
+            Some("/srv/p/das-backup-manager-0.7.r318-1-x86_64.pkg.tar.zst".into());
+        let (rows, code, (status, _)) = read(&cfg);
+        assert!(
+            matches!(rows.as_slice(), [r] if r.contains("0.7.r99-1") && r.contains("0.7.r318-1")),
+            "{rows:?}"
+        );
+        assert_eq!((code, status), (1, RecordStatus::Warn));
     }
 
     /// No text the drive's names reach holds a control character: a name with

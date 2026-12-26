@@ -3181,6 +3181,18 @@ not make the OS
 .BR STALE ,
 but it needs attention just the same: exit status 1.
 .PP
+When
+.B [recovery_os].package
+names a das\-backup\-manager package (an absolute path, with its sha256 in
+.BR [recovery_os].package_sha256 ),
+the one every unattended recovery\-drive session given none installs, another
+.B WARNING
+row says when the drive's das\-backup\-manager is older than the version in
+that file's name, naming both. The two are compared by
+.BR vercmp (8);
+when it is missing or fails, or a version is not known, the row says they
+cannot be compared.
+.PP
 .B btrdasd recovery\-os inspect
 .B \-\-root
 .I PATH
@@ -3199,7 +3211,9 @@ Name to print for the drive.
 .TP
 .BI \-\-config " PATH"
 Path to config.toml, read for
-.BR [recovery_os].max_age_days .
+.B [recovery_os].max_age_days
+and
+.BR [recovery_os].package .
 Default:
 .IR /etc/das\-backup/config.toml .
 .TP
