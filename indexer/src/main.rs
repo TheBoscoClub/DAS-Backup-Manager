@@ -3439,7 +3439,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Kept (cannot tell):   {kept}");
                 }
                 for (_, path) in &plan.renamed {
-                    println!("Source copy gone:     now listed at {path}");
+                    println!("Source copy gone:     row moves to {path}");
                 }
                 println!("Stale (absent):       {}", plan.doomed.len());
                 if dry_run {
@@ -7190,6 +7190,35 @@ t_resumed:0|duration:120|canceled:0|finished:1\n"
         let real = run_reconcile(&database, &cfg, &verified, false).unwrap();
         assert_eq!(real.snapshots_removed, 1);
         assert!(database.list_snapshots().unwrap().is_empty(), "row pruned");
+    }
+
+    #[test]
+    fn run_reconcile_keeps_a_source_named_row_while_the_source_is_not_mounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().to_string_lossy().to_string();
+        let mut cfg = Config::default();
+        cfg.sources.push(buttered_dasd::config::Source {
+            label: "src".into(),
+            volume: volume.clone(),
+            subvolumes: Vec::new(),
+            device: "UUID=none".into(),
+            snapshot_dir: "snaps".into(),
+            target_subdirs: Vec::new(),
+            target_labels: Vec::new(),
+            static_subvolumes: Vec::new(),
+        });
+        let database = Database::open(":memory:").unwrap();
+        let gone = format!("{volume}/snaps/series.20260101T0000");
+        database
+            .insert_snapshot("series", "20260101T0000", "src", &gone)
+            .unwrap();
+        let (plan, _) =
+            reconcile_index(&database, &cfg, &reconcile::VerifiedRoots::default(), false).unwrap();
+        assert_eq!(
+            plan.kept,
+            vec![format!("{gone}: source src: {volume} is not mounted")]
+        );
+        assert_eq!(database.list_snapshots().unwrap().len(), 1);
     }
 
     #[test]
