@@ -1156,7 +1156,7 @@ pub fn format_report(report: &DriftReport) -> String {
         for s in &report.recovery_os_stale {
             r.push_str(&format!("  {}  (reading of {}):\n", s.drive, s.checked));
             for reason in &s.reasons {
-                r.push_str(&format!("    {reason}\n"));
+                r.push_str(&format!("    {}\n", crate::holders::safe(reason)));
             }
         }
         r.push_str(
@@ -1170,7 +1170,7 @@ pub fn format_report(report: &DriftReport) -> String {
             "\nRECOVERY OSES NOT CHECKED (no reading to judge; never taken as current)\n{thin}\n"
         ));
         for (label, why) in &report.recovery_os_not_checked {
-            r.push_str(&format!("  {label}: {why}\n"));
+            r.push_str(&format!("  {label}: {}\n", crate::holders::safe(why)));
         }
     }
 
@@ -2934,6 +2934,24 @@ mod recovery_os_report_tests {
             r.recovery_os_current, 1,
             "not checked is never counted current"
         );
+    }
+
+    /// A reason carries a kernel directory's name as the drive has it (bd
+    /// DAS-Backup-Manager-7jk).
+    #[test]
+    fn a_name_read_from_the_drive_makes_no_line_of_its_own() {
+        const EVIL: &str = "x\nNO DRIFT\u{1b}[2J";
+        let mut r = ran();
+        r.set_recovery_os(vec![
+            judged("recov-a", Some(EVIL)),
+            not_checked("recov-b", EVIL),
+        ]);
+        let text = format_report(&r);
+        assert!(
+            !text.contains("\nNO DRIFT") && !text.contains('\u{1b}'),
+            "{text:?}"
+        );
+        assert_eq!(text.matches("x?NO DRIFT?[2J").count(), 2, "{text}");
     }
 
     #[test]

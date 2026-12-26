@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use crate::caldate::{date_of, day_number};
 use crate::config::{Config, TargetRole};
 use crate::fsutil::CommandRunner;
+use crate::holders::safe;
 
 /// Where `btrdasd recovery-os status --state-file` keeps the last reading of
 /// each drive, so `btrdasd health` can show it between runs.
@@ -1816,7 +1817,9 @@ fn verdict(a: &Assessment) -> String {
     }
 }
 
-/// The `RECOVERY OS` block of the backup report.
+/// The `RECOVERY OS` block of the backup report. Every value goes through
+/// [`safe`]: a name on the drive is whatever that OS holds, and one with a
+/// newline must not make a row of its own (bd DAS-Backup-Manager-7jk).
 pub fn format_section(entries: &[DriveEntry], host: &HostVersions) -> String {
     let mut out = String::from("RECOVERY OS\n");
     if entries.is_empty() {
@@ -1828,12 +1831,16 @@ pub fn format_section(entries: &[DriveEntry], host: &HostVersions) -> String {
         match &e.report {
             DriveReport::NotMounted => out.push_str(&format!("  {}  not mounted\n", e.label)),
             DriveReport::Unreadable(why) => {
-                out.push_str(&format!("  {}  ({root})  UNREADABLE: {why}\n", e.label));
+                out.push_str(&format!(
+                    "  {}  ({root})  UNREADABLE: {}\n",
+                    e.label,
+                    safe(why)
+                ));
             }
             DriveReport::Inspected { os, assessment } => {
                 let upgrade = upgrade_text(os);
                 let kernel = or_unknown(newest_kernel(&os.kernels).map(String::as_str));
-                let row = |k: &str, v: &str| format!("    {k:<20}{v}\n");
+                let row = |k: &str, v: &str| format!("    {k:<20}{}\n", safe(v));
                 out.push_str(&format!("  {}  ({root})\n", e.label));
                 out.push_str(&row("OS", or_unknown(os.os_name.as_deref())));
                 out.push_str(&row("Installed", or_unknown(os.installed.as_deref())));
@@ -2001,7 +2008,8 @@ pub struct RecoveryHealth {
     pub warnings: Vec<String>,
 }
 
-/// One line per stale reason and boot warning of `label`'s reading.
+/// One line per stale reason and warning of `label`'s reading, made [`safe`]
+/// to print.
 fn assessment_warnings(label: &str, a: &Assessment) -> Vec<String> {
     let stale = a.stale.then(|| {
         format!(
@@ -2016,11 +2024,13 @@ fn assessment_warnings(label: &str, a: &Assessment) -> Vec<String> {
                 .iter()
                 .map(|w| format!("Recovery OS on '{label}': {w}")),
         )
+        .map(|line| safe(&line))
         .collect()
 }
 
 /// `<label> (<when>): installed …, last full upgrade …, age …, kernel …,
-/// enabled timers …, btrbk at boot will|may|no — current|STALE: …`.
+/// enabled timers …, btrbk at boot will|may|no — current|STALE: …`, made
+/// [`safe`] to print.
 fn summary(label: &str, when: &str, os: &RecoveryOs, a: &Assessment) -> String {
     let upgrade = upgrade_text(os);
     let kernel = or_unknown(newest_kernel(&os.kernels).map(String::as_str));
@@ -2034,14 +2044,14 @@ fn summary(label: &str, when: &str, os: &RecoveryOs, a: &Assessment) -> String {
         1 => "; 1 path unreadable".to_string(),
         n => format!("; {n} paths unreadable"),
     };
-    format!(
+    safe(&format!(
         "{label} ({when}): installed {}, last full upgrade {upgrade}, age {}, kernel {kernel}, \
          enabled timers {}, btrbk at boot {} — {state}{unreadable}",
         or_unknown(os.installed.as_deref()),
         age_text(a),
         timers_short(&os.enabled_units),
         verdict_word(os.btrbk_at_boot.verdict)
-    )
+    ))
 }
 
 /// Live readings for mounted mirror targets, the stored record for the rest.
@@ -2097,6 +2107,7 @@ pub fn health_reading(
                     h.warnings.extend(assessment_warnings(label, &assessment));
                 }
                 Err(why) => {
+                    let why = safe(&why);
                     h.lines
                         .push(format!("{label} (live): OS root unreadable: {why}"));
                     h.warnings
@@ -2107,6 +2118,7 @@ pub fn health_reading(
         }
         let stored = match state {
             Err(err) => {
+                let err = safe(err);
                 h.lines.push(format!(
                     "{label}: {absent}; stored record unreadable: {err}"
                 ));
@@ -2141,7 +2153,7 @@ pub fn health_reading(
                 error,
                 ..
             }) => {
-                let why = or_unknown(error.as_deref());
+                let why = safe(or_unknown(error.as_deref()));
                 let when = format_epoch_utc(*checked_epoch);
                 h.lines
                     .push(format!("{label} (as of {when}): OS root unreadable: {why}"));
@@ -2407,12 +2419,14 @@ pub fn classify(entries: &[DriveEntry], state_error: Option<&str>) -> (RecordSta
     let mut failures: Vec<String> = entries
         .iter()
         .filter_map(|e| match &e.report {
-            DriveReport::Unreadable(why) => Some(format!("{} could not be read: {why}", e.label)),
+            DriveReport::Unreadable(why) => {
+                Some(format!("{} could not be read: {}", e.label, safe(why)))
+            }
             _ => None,
         })
         .collect();
     if let Some(e) = state_error {
-        failures.push(format!("could not record the result: {e}"));
+        failures.push(format!("could not record the result: {}", safe(e)));
     }
     if !failures.is_empty() {
         return (RecordStatus::Fail, failures.join("; "));
@@ -6658,6 +6672,82 @@ mod tests {
                 },
                 ..Default::default()
             },
+        }
+    }
+
+    /// No text the drive's names reach holds a control character: a name with
+    /// a newline would forge a row, one with an escape would drive the
+    /// terminal (bd DAS-Backup-Manager-7jk).
+    #[test]
+    fn a_name_read_from_the_drive_never_starts_a_line_or_a_terminal_escape() {
+        const EVIL: &str = "x\n    Result              current\u{1b}[2J";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("@");
+        current_root(&root);
+        fs::create_dir_all(root.join(format!("usr/lib/modules/9.9-{EVIL}"))).unwrap();
+        // A watched package's version, an entry pacman's `desc` is missing
+        // from, an enabled unit nothing provides, a cron table's name.
+        add_pkg(&root, "btrbk-0.32.6-1", "btrbk", "0.32\u{1b}[31m");
+        let named = format!("etc/cron.d/{EVIL}");
+        write(&root, &named, "* * * * * root /usr/bin/btrbk run\n");
+        enable(&root, ETC, "timers.target.wants", &format!("{EVIL}.timer"));
+        write(&root, BTRBK_CONFIGS[0], "volume /x\n");
+        let clean = |what: &str, text: &str| {
+            assert!(
+                text.chars().all(|c| !c.is_control()),
+                "{what} prints a control character: {text:?}"
+            );
+        };
+
+        // The report section: one Result row, and no control character but
+        // the ends of its own lines.
+        let h = current_host();
+        let e = inspect_drive("A", &root, &h, TODAY, 60);
+        let section = format_section(std::slice::from_ref(&e), &h);
+        section.lines().for_each(|l| clean("the section", l));
+        assert_eq!(section.matches("\n    Result ").count(), 1, "{section}");
+        assert!(
+            section.contains("x?    Result"),
+            "shown, escaped: {section}"
+        );
+        let unread = drive("B", DriveReport::Unreadable(EVIL.into()));
+        let section = format_section(std::slice::from_ref(&unread), &h);
+        section.lines().for_each(|l| clean("UNREADABLE", l));
+        clean(
+            "the detail",
+            &classify(std::slice::from_ref(&unread), None).1,
+        );
+
+        // `btrdasd health`: a live reading, and a stored record that an older
+        // version wrote with the name as it was.
+        let cfg = mirror_config(&[
+            ("A", dir.path().to_str().unwrap()),
+            ("B", "/nonexistent/b"),
+            ("C", "/nonexistent/c"),
+        ]);
+        let DriveReport::Inspected { os, .. } = &e.report else {
+            panic!("not inspected: {e:?}");
+        };
+        let mut old = RecoveryOs::clone(os);
+        old.kernels = vec![format!("5.1-{EVIL}")];
+        let stored = |os: Option<RecoveryOs>, error: Option<&str>| StoredDrive {
+            checked_epoch: 0,
+            mount_uuid: None,
+            os,
+            error: error.map(String::from),
+        };
+        let state = Ok(Some(StoredState {
+            schema_version: STATE_SCHEMA_VERSION,
+            drives: BTreeMap::from([
+                ("B".to_string(), stored(Some(old), None)),
+                ("C".to_string(), stored(None, Some(EVIL))),
+            ]),
+        }));
+        let a = dir.path().to_path_buf();
+        let health = health_with(&cfg, &state, &|| h.clone(), TODAY, &|p| p == a);
+        assert_eq!(health.lines.len(), 3);
+        for l in health.lines.iter().chain(&health.warnings) {
+            clean("health", l);
         }
     }
 

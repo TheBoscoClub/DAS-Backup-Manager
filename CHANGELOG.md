@@ -232,6 +232,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A name read from a recovery drive cannot forge a report row** (bd `DAS-Backup-Manager-7jk`): kernel, package, unit and cron file names, and the reasons built from them, are printed with every control character as `?` — the `RECOVERY OS` section, `btrdasd health`, `btrdasd doctor`, the run's Recovery OS detail and the GUI's unattended-session reason; `--json` keeps them as they are, escaped by JSON
+
 - **Boot verdict no longer crashes on deeply nested commands** (bd `DAS-Backup-Manager-eg4j.26`): more than eight commands inside one another on a line read "may", and braces and globs expand without recursion
 
 - **Stock `tmpfiles.d` is read again** (bd `DAS-Backup-Manager-eg4j.23`): systemd's own links under `/run` no longer void the reading, so `/run/initramfs` is no longer a reason for "may". A line another package appends to a declared file (`w+`, as plymouth does to mkinitcpio's) is read with it; two such lines, or a plain `w`, still leave it at "may"

@@ -3043,6 +3043,15 @@ is
 with what was ruled out, such as a runner whose config is absent so that
 btrbk would stop at once. What could not be read is also listed under
 .BR "Could not read" .
+A control character in a name read from the drive (a newline, a terminal
+escape) is printed as
+.BR ? ,
+here and in
+.B btrdasd health
+and
+.BR "btrdasd doctor" ;
+.B \-\-json
+keeps it, escaped as JSON does.
 .PP
 The OS is
 .B STALE
