@@ -16,7 +16,10 @@
 //! once by name, in systemd's precedence order (an instance falls back to
 //! its template), with its drop-ins; a unit reached again sooner than
 //! before passes that on; at most [`MAX_UNITS`] are read and [`MAX_PULLS`]
-//! starts followed.
+//! starts followed. Beside the trees ([`Findings::beside_the_trees`]): a unit
+//! `etc/kernel/cmdline` names with `systemd.wants=` or `systemd.unit=` starts
+//! at every boot too; a generator in `/etc` or `/usr/local`, or root's own
+//! user manager lingering, may start anything (bd DAS-Backup-Manager-77w).
 //!
 //! A unit runs btrbk if a command it runs names it — in an `Exec…=` line,
 //! in a script that command runs, in a script that script runs, at most
@@ -111,9 +114,11 @@
 //! gets from a file it sources; a command substitution in a `for`, `select`
 //! or `case` header; a directory only that OS can resolve at the front of a
 //! unit's `PATH` once a script sets its own, where a program found in a
-//! directory the script added hides it; units generators create at boot (and
-//! `systemd.unit=` on the kernel command line), units udev, D-Bus or mounts
-//! start, user units and user managers, and `/etc/rc.local`.
+//! directory the script added hides it; units a generator in
+//! `/usr/lib/systemd/system-generators` creates at boot, the kernel command
+//! line from anywhere but `etc/kernel/cmdline` (a loader entry on the ESP, a
+//! boot manager's own config), units udev, D-Bus or mounts start, user units
+//! and user managers but a lingering root's, and `/etc/rc.local`.
 
 mod tmpfiles;
 
@@ -201,6 +206,26 @@ const NOT_AT_BOOT: [&str; 14] = [
     "rescue.",
     "factory-reset.",
 ];
+/// Where a generator no package ships is put (systemd.generator(7); the
+/// vendor's, `usr/lib/systemd/system-generators`, holds packages').
+const GENERATOR_DIRS: [&str; 2] = [
+    "etc/systemd/system-generators",
+    "usr/local/lib/systemd/system-generators",
+];
+/// The command line `kernel-install` gives the loader entries it writes. The
+/// entries themselves are on the ESP, which this never reads.
+const KERNEL_CMDLINE: &str = "etc/kernel/cmdline";
+/// systemd by the names an `init=` there gives it.
+const SYSTEMD_INITS: [&str; 5] = [
+    "/usr/lib/systemd/systemd",
+    "/lib/systemd/systemd",
+    "/sbin/init",
+    "/usr/sbin/init",
+    "/usr/bin/init",
+];
+/// Its being there starts root's user manager at boot (`loginctl
+/// enable-linger root`).
+const ROOT_LINGERS: &str = "var/lib/systemd/linger/root";
 /// The units that run cron jobs.
 const CRON_UNITS: [&str; 7] = [
     "cronie.service",
@@ -2250,6 +2275,24 @@ enum UnitFile {
     /// why it was not read.
     VendorAlias(String),
     Unknown(String),
+}
+
+/// The words of a kernel command line as systemd reads one: split at blanks,
+/// quotes grouping and removed.
+fn kernel_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for c in text.chars() {
+        match quote {
+            Some(q) if q == c => quote = None,
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None if c.is_whitespace() => words.push(std::mem::take(&mut word)),
+            _ => word.push(c),
+        }
+    }
+    words.push(word);
+    words
 }
 
 /// Whether `name` is a unit's name: `<something>.<a unit type>`.
@@ -4353,6 +4396,7 @@ impl Findings<'_> {
             named: false,
             aliases: Vec::new(),
         }]);
+        self.beside_the_trees(&mut queue);
         self.run(&mut queue);
         queue.extend(enabled.iter().map(|u| Pull {
             name: u.name.clone(),
@@ -4367,6 +4411,88 @@ impl Findings<'_> {
             .find(|unit| self.units.contains_key(**unit))
         {
             self.cron(daemon);
+        }
+    }
+
+    /// What starts at boot with no unit tree to show it (bd
+    /// DAS-Backup-Manager-77w): the units a generator makes, unknown; those
+    /// [`KERNEL_CMDLINE`] names, into `queue`; the units of root's own
+    /// manager, unknown. (An ordinary user's cannot run btrbk on the
+    /// received snapshots.)
+    fn beside_the_trees(&mut self, queue: &mut VecDeque<Pull>) {
+        for dir in GENERATOR_DIRS {
+            let mut unread = self.mounts.covers(dir);
+            match list_dir(self.root, dir) {
+                Listing::Absent => {}
+                Listing::Unreadable(why) => unread = Some(why),
+                Listing::Names(names) => {
+                    for rel in names.iter().map(|name| format!("{dir}/{name}")) {
+                        // A link to /dev/null or an empty file masks one.
+                        if !matches!(
+                            locate(self.root, &rel, self.probe),
+                            Located::Masked | Located::File(_, 0)
+                        ) {
+                            self.unknown(
+                                format!("{rel}, a generator, may start btrbk at boot"),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(why) = unread {
+                self.unknown(
+                    format!("a generator may start btrbk at boot: {why}"),
+                    Some(why),
+                );
+            }
+        }
+        match read_file(self.root, KERNEL_CMDLINE, self.probe, Some(self.mounts)) {
+            FileRead::Text(text) => {
+                for word in kernel_words(&text) {
+                    let name = match word.split_once('=') {
+                        Some(("systemd.unit", name)) if is_unit_name(name) => name.to_string(),
+                        Some(("systemd.wants", name)) if is_unit_name(name) => name.to_string(),
+                        Some(("systemd.wants", name)) if !name.is_empty() => {
+                            format!("{name}.service")
+                        }
+                        // A command, another init, or what every unit's
+                        // environment then holds (its `PATH`).
+                        Some(("systemd.run" | "systemd.setenv", _)) => {
+                            self.unknown(format!("{KERNEL_CMDLINE} may run btrbk: {word}"), None);
+                            continue;
+                        }
+                        Some(("init", init)) if !SYSTEMD_INITS.contains(&init) => {
+                            self.unknown(format!("{KERNEL_CMDLINE} may run btrbk: {word}"), None);
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    queue.push_back(Pull {
+                        named: name.contains(BTRBK),
+                        name,
+                        via: Some(KERNEL_CMDLINE.to_string()),
+                        when: When::EveryBoot,
+                        aliases: Vec::new(),
+                    });
+                }
+            }
+            FileRead::Nothing | FileRead::NotFile => {}
+            FileRead::Unread(why) | FileRead::Unknown(why) => self.unknown(
+                format!("the kernel command line may start btrbk: {why}"),
+                Some(why),
+            ),
+        }
+        let lingers = match entry_at(self.root, ROOT_LINGERS) {
+            Entry::Absent => self.mounts.covers(ROOT_LINGERS),
+            Entry::Unreadable(why) => Some(why),
+            _ => Some(format!("{ROOT_LINGERS} is there")),
+        };
+        if let Some(why) = lingers {
+            self.unknown(
+                format!("root's user manager may run btrbk at boot, its units not read: {why}"),
+                None,
+            );
         }
     }
 
@@ -4449,7 +4575,9 @@ impl Findings<'_> {
                 return read;
             }
             // What the boot starts must be known: its link unread, it may.
-            Loaded::VendorAlias(why) if name == DEFAULT_TARGET => {
+            Loaded::VendorAlias(why)
+                if name == DEFAULT_TARGET || pull.via.as_deref() == Some(KERNEL_CMDLINE) =>
+            {
                 self.unknown(format!("{who} may run btrbk: {why}"), Some(why));
                 return read;
             }
@@ -14771,5 +14899,131 @@ mod tests {
             nested(JOB, "#!/bin/sh\n/usr/local/bin/{a,{b,{c,evil}}}\n"),
             BootVerdict::Will
         );
+    }
+
+    // ---- bd DAS-Backup-Manager-77w: generators, the kernel command line, root's manager ----
+
+    /// The verdict on [`cachyos_mounted`] with `change` made to it, and why.
+    fn changed(change: impl Fn(&Path)) -> (BootVerdict, String) {
+        let dir = tempfile::tempdir().unwrap();
+        cachyos_mounted(dir.path());
+        change(dir.path());
+        let (verdict, reasons) = verdict_of(dir.path());
+        (verdict, reasons.join("\n"))
+    }
+
+    #[test]
+    fn eg77w_a_generator_no_package_owns_may_start_anything() {
+        for tree in [
+            "etc/systemd/system-generators",
+            "usr/local/lib/systemd/system-generators",
+        ] {
+            let (verdict, why) = changed(|root| script(root, &format!("{tree}/gen"), "true\n"));
+            assert_eq!(verdict, BootVerdict::May, "{tree}");
+            assert!(why.contains(&format!("{tree}/gen")), "{why}");
+            // A link elsewhere, or a directory reached through one: may as well.
+            let made = changed(|root| link(root, &format!("{tree}/gen"), "/usr/lib/x"));
+            assert_eq!(made.0, BootVerdict::May, "{tree}: {}", made.1);
+            let made = changed(|root| link(root, tree, "/usr/lib/x"));
+            assert_eq!(made.0, BootVerdict::May, "{tree}: {}", made.1);
+            // None, or only masks (a link to /dev/null, an empty file).
+            let made = changed(|root| fs::create_dir_all(root.join(tree)).unwrap());
+            assert_eq!(made, (BootVerdict::No, String::new()), "{tree}");
+            let made = changed(|root| {
+                link(
+                    root,
+                    &format!("{tree}/systemd-gpt-auto-generator"),
+                    "/dev/null",
+                );
+                write(root, &format!("{tree}/empty"), "");
+            });
+            assert_eq!(made, (BootVerdict::No, String::new()), "{tree}");
+        }
+        // systemd's own, in the vendor directory.
+        let made = changed(|root| binary(root, "usr/lib/systemd/system-generators/systemd-x"));
+        assert_eq!(made, (BootVerdict::No, String::new()));
+    }
+
+    #[test]
+    fn eg77w_a_unit_the_kernel_command_line_names_starts_at_every_boot() {
+        let named = |line: &str| {
+            changed(|root| {
+                unit(
+                    root,
+                    VENDOR,
+                    "sync.service",
+                    "[Service]\nExecStart=/usr/bin/btrbk run\n",
+                );
+                unit(root, VENDOR, "idle.target", "[Unit]\nDescription=x\n");
+                unit(root, VENDOR, "sync.target", "[Unit]\nWants=sync.service\n");
+                configure(root);
+                write(root, "etc/kernel/cmdline", line);
+            })
+        };
+        for (line, want) in [
+            (
+                "root=UUID=x rw systemd.wants=sync.service\n",
+                BootVerdict::Will,
+            ),
+            // systemd takes a name with no type for a service's.
+            ("quiet systemd.wants=sync", BootVerdict::Will),
+            ("quiet \"systemd.wants=sync.service\"", BootVerdict::Will),
+            ("quiet systemd.wants=\"sync.service\"", BootVerdict::Will),
+            ("systemd.unit=sync.target quiet\n", BootVerdict::Will),
+            ("systemd.run=\"/usr/local/bin/x y\"", BootVerdict::May),
+            ("systemd.wants=gone-btrbk.service", BootVerdict::May),
+            ("quiet init=/usr/local/bin/job", BootVerdict::May),
+            ("systemd.setenv=PATH=/opt/x", BootVerdict::May),
+            ("init=/usr/lib/systemd/systemd rw", BootVerdict::No),
+            (
+                "quiet splash root=UUID=x rootflags=subvol=/@ rw\n",
+                BootVerdict::No,
+            ),
+            (
+                "rd.systemd.wants=sync.service systemd.unit= x=systemd.wants=sync",
+                BootVerdict::No,
+            ),
+            (
+                "systemd.unit=idle.target systemd.wants=gone.service",
+                BootVerdict::No,
+            ),
+        ] {
+            let (verdict, why) = named(line);
+            assert_eq!(verdict, want, "{line}: {why}");
+        }
+        assert!(
+            named("systemd.wants=sync.service")
+                .1
+                .contains("at every boot")
+        );
+    }
+
+    #[test]
+    fn eg77w_a_kernel_command_line_that_cannot_be_read_may_name_anything() {
+        let made = changed(|root| write(root, "etc/kernel/cmdline", &"x ".repeat(40_000)));
+        assert_eq!(made.0, BootVerdict::May, "{}", made.1);
+        // An alias among the vendor units whose link is not read.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        cachyos_mounted(root);
+        link(root, "usr/lib/systemd/system/other.target", "sync.target");
+        write(root, "etc/kernel/cmdline", "systemd.unit=other.target\n");
+        let why = read_refusing(root).at_boot.reasons.join("\n");
+        assert!(
+            why.contains("etc/kernel/cmdline starts other.target"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn eg77w_a_lingering_root_s_user_manager_may_run_btrbk() {
+        let made = changed(|root| write(root, "var/lib/systemd/linger/root", ""));
+        assert_eq!(made.0, BootVerdict::May);
+        assert!(made.1.contains("var/lib/systemd/linger/root"), "{}", made.1);
+        let made = changed(|root| link(root, "var/lib/systemd/linger", "/elsewhere"));
+        assert_eq!(made.0, BootVerdict::May);
+        // An ordinary user's cannot run btrbk on the received snapshots.
+        let made = changed(|root| write(root, "var/lib/systemd/linger/user", ""));
+        assert_eq!(made, (BootVerdict::No, String::new()));
     }
 }

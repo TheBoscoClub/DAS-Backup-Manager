@@ -2326,7 +2326,26 @@ else the one of its own name; for
 its template). Then it does the same from every name in every such directory
 of the unit trees \(em what
 .B systemctl enable
-and packages enable \(em for what the boot did not reach. The trees are
+and packages enable \(em for what the boot did not reach. Beside the trees, a
+unit that
+.I etc/kernel/cmdline
+names with
+.B systemd.wants=
+or
+.B systemd.unit=
+starts at every boot too (a
+.BR systemd.run= ,
+a
+.B systemd.setenv=
+or an
+.B init=
+that is not systemd there is unknown); a generator in
+.I etc/systemd/system\-generators
+or
+.I usr/local/lib/systemd/system\-generators
+that is not masked may create any unit, and a lingering root's user manager
+.RI ( var/lib/systemd/linger/root )
+may run anything: each is unknown. The trees are
 systemd's persistent unit path, highest first:
 .IR etc/systemd/system.control ,
 .IR etc/systemd/system ,
@@ -2980,17 +2999,14 @@ A function named like one of the programs known not to run their operands
 .B install
 and the others) that a script gets from a file it sources.
 .IP \- 2
-Units that generators create at boot (from
-.IR etc/systemd/system\-generators ,
+Units that a generator in
 .I usr/lib/systemd/system\-generators
-or a
-.B systemd.wants=
-on the kernel command line, where a
-.B systemd.unit=
-also boots another target than
-.BR default.target );
-units udev, D\-Bus or a mount starts; user units, and a user manager \(em a
-lingering root user's included \(em that starts them; and
+creates at boot; what the kernel command line starts when it comes from
+anywhere but
+.I etc/kernel/cmdline
+(a loader entry on the drive's ESP, which this never reads for it, or a boot
+manager's own config); units udev, D\-Bus or a mount starts; user units, and
+a user manager that starts them, but a lingering root user's; and
 .IR /etc/rc.local .
 .PP
 .B "Enabled timers"
