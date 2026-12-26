@@ -1187,7 +1187,7 @@ pub struct Assessment {
     pub reasons: Vec<String>,
     /// What to look at whatever its age: a [`boot_warning`]; that its ESP was
     /// not read because another program holds it; and, from a reading with a
-    /// package configured, that its das-backup-manager is older than that or
+    /// package configured, that its das-backup-manager is older or newer than that, or
     /// cannot be compared ([`warn_of_older_package`]). A warning does not make
     /// it stale.
     pub warnings: Vec<String>,
