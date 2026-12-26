@@ -160,6 +160,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`softprops/action-gh-release` v3.0.4 to v3.1.0** in `release-packages.yml` (Dependabot, #17), pinned to its release commit
+
 - **`forget` and `purge` exit 75 when another job holds the lock** (bd `DAS-Backup-Manager-eg4j.28`): they used to exit 0 with nothing deleted; under `--json` the deferral is now JSON
 
 - **walkdir 3.1** (bd `DAS-Backup-Manager-2kb1.24`): the index scan and a snapshot restore open each directory relative to its parent, so a directory swapped for a symbolic link during the walk is not followed
