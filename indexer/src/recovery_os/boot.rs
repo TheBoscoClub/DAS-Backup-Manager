@@ -583,7 +583,8 @@ const WRAPPERS: [Wrapper; 25] = [
             "-s",
             "--shell",
         ],
-        operands: 0,
+        // The user, as su's; none with `-u` ([`wrapper_operand`]).
+        operands: 1,
         command: &["-c", "--command", "--session-command"],
     },
     Wrapper {
@@ -617,7 +618,6 @@ const WRAPPERS: [Wrapper; 25] = [
             "--max-procs",
             "-s",
             "--max-chars",
-            "--max-lines",
             "--process-slot-var",
         ],
         operands: 0,
@@ -746,6 +746,8 @@ const WRAPPERS: [Wrapper; 25] = [
             "--setgid",
             "-N",
             "--net-socket",
+            "-W",
+            "--wdns",
         ],
         operands: 0,
         command: &[],
@@ -2017,8 +2019,8 @@ fn wrapper_option<'a>(wrapper: &Wrapper, w: &'a str) -> EnvOption<'a> {
             Some((name, value)) => (name, Some(value)),
             None => (long, None),
         };
-        // nsenter's own flag, no shortened `--net-socket`.
-        if (wrapper.name, name) == ("nsenter", "net") {
+        // nsenter's own flags, no shortened `--net-socket` and `--wdns`.
+        if wrapper.name == "nsenter" && matches!(name, "net" | "wd") {
             return EnvOption::Flag;
         }
         let among = |options: &[&str]| {
@@ -2039,7 +2041,7 @@ fn wrapper_option<'a>(wrapper: &Wrapper, w: &'a str) -> EnvOption<'a> {
     // Flags whose value, if any, is joined to them (`-iR`, `-mFILE`).
     let joined = match wrapper.name {
         "xargs" => "eil",
-        "nsenter" => "muinpCUTrwW",
+        "nsenter" => "muinpCUTrw",
         _ => "",
     };
     for (i, c) in w.char_indices().skip(1) {
@@ -3945,6 +3947,12 @@ fn wrapper_operand(
     while let Some((j, w)) = rest.next() {
         // `-` alone too: su's login shell.
         if options && w.starts_with('-') && w != "--" {
+            // `runuser -u USER CMD`: the user is no operand then.
+            if wrapper.name == "runuser"
+                && (w.starts_with("--u") || w.chars().find(|c| "ugGws".contains(*c)) == Some('u'))
+            {
+                operands = 0..0;
+            }
             match wrapper_option(wrapper, w) {
                 EnvOption::Flag | EnvOption::Value { joined: true } => {}
                 EnvOption::Value { joined: false } => {
@@ -13107,7 +13115,7 @@ mod tests {
             ("exec", 0),
             ("sudo", 0),
             ("doas", 0),
-            ("runuser", 0),
+            ("runuser", 1),
             ("su", 1),
             ("xargs", 0),
             ("systemd-run", 0),
@@ -15227,6 +15235,11 @@ mod tests {
             "su - root -c CMD",
             "runuser -lc CMD root",
             "runuser -lu root CMD",
+            "runuser -l root -c CMD",
+            "runuser - root -c CMD",
+            "runuser root --command CMD",
+            "runuser --us root CMD",
+            "runuser -g o -u root CMD",
             "flock --comm CMD",
             "flock /l --comm CMD",
             "flock -nE 5 /l CMD",
@@ -15243,6 +15256,10 @@ mod tests {
             "xargs -0n 1 CMD",
             // A flag's own value, joined to it, holds letters of others.
             "xargs -in CMD",
+            "xargs --max-lines CMD",
+            "nsenter -t 1 -W /x CMD",
+            "nsenter -t 1 --wdns /x CMD",
+            "nsenter -t 1 --wd CMD",
             "nsenter -t 1 -mnt CMD",
             "nsenter -t 1 --net CMD",
             "nsenter -t 1 --net-socket 3 CMD",
