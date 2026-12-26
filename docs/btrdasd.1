@@ -2634,10 +2634,15 @@ decodes C escapes there, so it may name any path) or
 \fB..\fR is in a line, or when any tmpfiles.d file, or a directory of them,
 cannot be read. Nothing is declared at all when a line could reach
 .I /run
-through a link: any
+through a link: any line there at or under the path of an
 .B L
-line under it, and any line of any type elsewhere that has a parent which is a
-link the image makes
+line (a link) or a
+.B C
+line (a tree that may hold one), by a glob too \(em systemd's own links there
+have none, and its
+.B "L /var/run ... ../run"
+is that link as it is \(em and any line of any type elsewhere that has a
+parent which is a link the image makes
 .RB ( L ,
 a glob counts) or a link on the image's disk (each name a glob may stand for
 is looked at), or is under

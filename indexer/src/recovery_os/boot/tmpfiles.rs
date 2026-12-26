@@ -30,8 +30,12 @@
 //!   backslash in a field before the argument (systemd decodes C escapes in
 //!   every field, so a path may be `/\x72un/…`), and the content has only
 //!   escapes this reads (`\n`, `\t`, `\r`, `\\`, `\xNN`, octal) and no quote;
-//! - no line could reach `/run` through a link ([`outside_is_plain`]): no
-//!   `L` line under it, and no line of any type elsewhere with a parent that
+//! - no line could reach another path of `/run` through a link: none is at
+//!   or under the path of an `L` line there, nor of a `C` one, whose tree may
+//!   hold a link ([`through_a_link`]) — systemd's own links under `/run`
+//!   have no such line, and its `L /var/run ../run` is the link this reads
+//!   already ([`leads_where_read`]; bd DAS-Backup-Manager-eg4j.23); and none
+//!   of any type elsewhere ([`outside_is_plain`]) has a parent that
 //!   is a link the image makes (`L`, a glob counts) or one on its disk (each
 //!   name a glob may stand for is looked at), or under `/proc`
 //!   (`/proc/self/root/run`) but `/proc/sys`; a line that writes (`f`, `F`,
@@ -150,10 +154,60 @@ pub(super) fn read_declarations(root: &Path, probe: MountFlags, mounts: &Mounts)
             FileRead::Unread(_) | FileRead::Unknown(_) => return Declarations::Unread,
         }
     }
-    if !outside_is_plain(root, &outside) {
+    if through_a_link(&lines) || !outside_is_plain(root, &outside) {
         return Declarations::Unread;
     }
     Declarations::Read(Declared { lines })
+}
+
+/// Whether a line under `/run` is, or may be (a glob), at or under the path
+/// of another that makes a link there (`L`) or copies a tree that may hold
+/// one (`C`): it would land where the link leads.
+fn through_a_link(lines: &[Line]) -> bool {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| matches!(l.kind, 'L' | 'C'))
+        .any(|(i, link)| {
+            let names = [link.path.clone(), alias(&link.path)];
+            let through = |line: &Line| {
+                parents(&line.path).any(|at| {
+                    names
+                        .iter()
+                        .any(|name| may_match(name, at) || may_match(at, name))
+                })
+            };
+            lines
+                .iter()
+                .enumerate()
+                .any(|(j, line)| i != j && through(line))
+        })
+}
+
+/// `path` and each directory above it but `/`.
+fn parents(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path), |at| {
+        at.rsplit_once('/')
+            .map(|(up, _)| up)
+            .filter(|up| !up.is_empty())
+    })
+}
+
+/// `path`, under `/run`, by its name through the link that leads there.
+fn alias(path: &str) -> String {
+    match path.strip_prefix("/run/lock") {
+        Some(rest) => format!("/var/lock{rest}"),
+        None => format!("/var{path}"),
+    }
+}
+
+/// Whether a link made at `path` leads to `target` as [`under_run`] takes it
+/// to: `/var/run` to `/run`, `/var/lock` to `/run/lock`.
+fn leads_where_read(path: &str, target: Option<&str>) -> bool {
+    matches!(
+        (path, target),
+        ("/var/run", Some("../run" | "/run")) | ("/var/lock", Some("../run/lock" | "/run/lock"))
+    )
 }
 
 /// Whether no line outside `/run` can reach into it through a link: a file
@@ -339,16 +393,16 @@ fn parse(text: &str) -> Result<(Vec<Line>, Vec<Outside>), String> {
             // there: the glob it is read as never matches what it reaches.
             return Err(format!("{line}: a specifier where /run may begin"));
         }
-        if base == 'L' {
-            // A link under /run is written through by `w` and `C`.
-            return Err(format!("{line}: a link under /run"));
+        // `-` leaves a field unset.
+        let argument = fields.get(6).filter(|a| a.as_str() != "-").cloned();
+        if base == 'L' && leads_where_read(&simple, argument.as_deref()) {
+            continue;
         }
         found.push(Line {
             kind: base,
             modifiers: letters.collect(),
             path,
-            // `-` leaves a field unset.
-            argument: fields.get(6).filter(|a| a.as_str() != "-").cloned(),
+            argument,
         });
     }
     Ok((found, outside))
@@ -550,21 +604,11 @@ impl Declared {
         let mut own = None;
         for line in &self.lines {
             if has_glob(&line.path) {
-                // A glob that may match the path, or a parent of it.
-                let mut at = path.as_str();
-                loop {
-                    // The path, and its name through the link that leads to /run.
-                    let alias = match at.strip_prefix("/run/lock") {
-                        Some(rest) => format!("/var/lock{rest}"),
-                        None => format!("/var{at}"),
-                    };
-                    if may_match(&line.path, at) || may_match(&line.path, &alias) {
-                        return None;
-                    }
-                    match at.rfind('/') {
-                        Some(0) | None => break,
-                        Some(i) => at = &at[..i],
-                    }
+                // A glob that may match the path, or a parent of it, by either name.
+                if parents(&path)
+                    .any(|at| may_match(&line.path, at) || may_match(&line.path, &alias(at)))
+                {
+                    return None;
                 }
             } else if line.path == path {
                 if own.is_some() {

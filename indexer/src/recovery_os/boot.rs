@@ -13606,6 +13606,76 @@ mod tests {
         assert!(wrong.is_empty(), "read as no: {wrong:?}");
     }
 
+    // ---- bd DAS-Backup-Manager-eg4j.23: the links systemd's own tmpfiles.d makes ----
+
+    /// The lines of systemd 262's tmpfiles.d that make a link in or into `/run`, and those
+    /// near them.
+    const STOCK_LINKS: &str = "L /var/run - - - - ../run\n\
+        d /run/lock 0755 root root -\n\
+        d /run/varlink/registry/ 0755 root root\n\
+        L /run/varlink/registry/io.systemd.Journal - - - - ../../systemd/journal/io.systemd.journal\n\
+        L /run/varlink/registry/io.systemd.Unit - - - - ../../systemd/io.systemd.Manager\n\
+        L? /run/systemd/io.systemd.MountFileSystem   - - - - /run/host/io.systemd.MountFileSystem\n\
+        C /run/systemd/stub/profile 0444 root root - /.extra/profile\n\
+        d$ /run/systemd/netif/links 0755 systemd-network systemd-network -\n\
+        L! /etc/resolv.conf - - - - ../run/systemd/resolve/stub-resolv.conf\n\
+        L+ /etc/mtab - - - - ../proc/self/mounts\n\
+        x /run/user/*/gvfs\n\
+        Z /run/log/journal/%m ~2750 root systemd-journal - -\n\
+        f+! /run/nologin 0644 - - - \"System is booting up.\"\n\
+        z /dev/kvm 0666 - kvm -\nq /var 0755 - - -\nR! /.#machine.*\n";
+
+    #[test]
+    fn the_links_systemd_s_own_tmpfiles_makes_leave_the_rest_declared() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        declared_job_and(root, STOCK_LINKS);
+        link(root, "var/run", "../run");
+        assert_eq!(verdict_of(root), (BootVerdict::No, vec![]));
+        // What such a link leads to is not declared.
+        shutdown_runs(root, "/run/varlink/registry/io.systemd.Unit");
+        assert_eq!(verdict_of(root).0, BootVerdict::May);
+        // A declared script is read as before.
+        write(
+            root,
+            "usr/lib/tmpfiles.d/50-job.conf",
+            "f+ /run/job 0755 root root - #!/bin/sh\\nbtrbk run\\n\n",
+        );
+        shutdown_runs(root, "/run/job");
+        assert_eq!(verdict_of(root).0, BootVerdict::Will);
+    }
+
+    #[test]
+    fn a_line_that_may_go_through_a_link_or_a_copy_under_run_leaves_everything_to_that_os() {
+        // Each seen to rewrite /run/job with systemd-tmpfiles 262, or a way there.
+        let make = "0755 root root - #!/bin/sh\\nbtrbk snapshot\\n";
+        let mut wrong = Vec::new();
+        for extra in [
+            format!("L /run/d - - - - .\nf+ /run/d/job {make}"),
+            format!("L? /run/d - - - - .\nf+ /run/d/job {make}"),
+            format!("f+ /run/d/job {make}\nL /run/d - - - - ."),
+            "L /run/d - - - - .\nw+ /run/d* - - - - X".to_string(),
+            "L /run/d - - - - .\nw+ /run/?/job - - - - X".to_string(),
+            "L /run/d - - - - .\nw+ /var/r*/d/job - - - - X".to_string(),
+            "L /run/lock/d - - - - ..\nw+ /var/l*/d/job - - - - X".to_string(),
+            format!("L /var/run/d - - - - .\nf+ /run/d/job {make}"),
+            // A tree copied there may hold a link.
+            format!("C /run/t - - - - /usr/share/t\nf+ /run/t/l/job {make}"),
+            // /var/run or /var/lock made to lead elsewhere than it is read.
+            "L+ /var/run - - - - ../etc".to_string(),
+            "L /var/run".to_string(),
+            format!("L+ /var/lock - - - - ../run\nf+ /var/lock/job {make}"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            declared_job_and(root, &extra);
+            if verdict_of(root).0 != BootVerdict::May {
+                wrong.push(extra);
+            }
+        }
+        assert!(wrong.is_empty(), "read as no: {wrong:?}");
+    }
+
     // ---- bd DAS-Backup-Manager-3nb: what a desktop OS reads as "may" ------
 
     /// The filesystem of the fixture drive.
