@@ -20,7 +20,8 @@
 //!
 //! A unit runs btrbk if a command it runs names it — in an `Exec…=` line,
 //! in a script that command runs, in a script that script runs, at most
-//! [`MAX_SCRIPT_DEPTH`] scripts deep — or runs a program that is btrbk under
+//! [`MAX_SCRIPT_DEPTH`] scripts deep and [`MAX_NESTED`] commands inside one
+//! another on a line (more is unknown) — or runs a program that is btrbk under
 //! another name. Programs are read where they would run: an absolute path;
 //! a bare name in systemd's own search path for an `Exec…=` program
 //! (`ExecSearchPath=`, else its fixed path), and in `$PATH` for anything
@@ -265,6 +266,11 @@ const MAX_LINKS: usize = 8;
 /// How many scripts deep a command is read: the script it runs is the
 /// first; one past the last is unknown.
 const MAX_SCRIPT_DEPTH: usize = 4;
+/// How many commands may run one another on one command line — a wrapper's
+/// command, a command line passed on whole (`sh -c`, `env -S`), a link to
+/// env — before one is unknown: what a file holds never nests without a
+/// bound (bd DAS-Backup-Manager-eg4j.26).
+const MAX_NESTED: usize = 8;
 /// Where systemd looks for a program named without a path, on a system
 /// that merged sbin into bin as Arch has: systemd.service(5), "Command
 /// lines" — "/usr/local/bin/, /usr/bin/, and their sbin/ counterparts (only
@@ -3425,8 +3431,16 @@ enum Launch {
     Path(String),
 }
 
+/// Why a command past [`MAX_NESTED`], or the command line `what`, is not read.
+fn nested_why(what: &str) -> String {
+    let start: String = what.chars().take(40).collect();
+    format!("{start}: more than {MAX_NESTED} commands inside one another, not read")
+}
+
 /// How the program at a position runs ([`Launch::Program`]).
 struct Run {
+    /// How many wrappers it is behind.
+    nested: usize,
     role: Role,
     literal: bool,
     sourced: bool,
@@ -3520,6 +3534,7 @@ fn command(words: &[String], grammar: Grammar, found: &mut Vec<Launch>) {
                 words.remove(1);
             }
             let run = Run {
+                nested: 0,
                 role: Role::Program,
                 literal: true,
                 sourced: false,
@@ -3559,6 +3574,7 @@ fn command(words: &[String], grammar: Grammar, found: &mut Vec<Launch>) {
                     return;
                 } else if !KEYWORDS.contains(&word.as_str()) && !is_assignment(word) {
                     let run = Run {
+                        nested: 0,
                         role: Role::Program,
                         literal: false,
                         sourced: false,
@@ -3584,6 +3600,10 @@ fn command(words: &[String], grammar: Grammar, found: &mut Vec<Launch>) {
 /// ([`wrapper_operand`]).
 fn run_from(words: &[String], i: usize, run: Run, grammar: Grammar, found: &mut Vec<Launch>) {
     let word = &words[i];
+    if run.nested > MAX_NESTED {
+        found.push(Launch::Unread(nested_why(word)));
+        return;
+    }
     let role = run.role;
     found.push(Launch::Program {
         word: word.clone(),
@@ -3601,7 +3621,7 @@ fn run_from(words: &[String], i: usize, run: Run, grammar: Grammar, found: &mut 
     } else if INTERPRETERS.contains(&name) {
         (interpreter_operand(words, i + 1, grammar, found), None)
     } else if let Some(wrapper) = WRAPPERS.iter().find(|w| w.name == name) {
-        wrapper_operand(wrapper, words, i + 1, grammar, found)
+        wrapper_operand(wrapper, words, i + 1, run.nested, grammar, found)
     } else {
         (Inner::Neither, None)
     };
@@ -3663,6 +3683,7 @@ fn shell_operand(
             // An option.
         } else {
             let run = Run {
+                nested: 0,
                 role: Role::Script,
                 literal: false,
                 sourced: matches!(shell, "." | "source"),
@@ -3694,6 +3715,7 @@ fn interpreter_operand(
             // An option.
         } else {
             let run = Run {
+                nested: 0,
                 role: Role::Code,
                 literal: false,
                 sourced: false,
@@ -3710,11 +3732,13 @@ fn interpreter_operand(
 /// operands and (for `env`) assignments — a `PATH=` among them is the one
 /// it looks that command up in; or the command line one of its options
 /// passes. With it, where the wrapper's own operand is: `flock`'s lock
-/// file, `timeout`'s duration, `su`'s user — none of which it runs.
+/// file, `timeout`'s duration, `su`'s user — none of which it runs. The
+/// wrapper is itself behind `nested` others.
 fn wrapper_operand(
     wrapper: &Wrapper,
     words: &[String],
     from: usize,
+    nested: usize,
     grammar: Grammar,
     found: &mut Vec<Launch>,
 ) -> (Inner, Option<usize>) {
@@ -3783,6 +3807,7 @@ fn wrapper_operand(
             operand = Some(j);
         } else {
             let run = Run {
+                nested: nested + 1,
                 role: Role::Program,
                 literal: false,
                 sourced: false,
@@ -3796,24 +3821,54 @@ fn wrapper_operand(
 }
 
 /// sh's brace expansion of `word` (`{/usr,}/bin/x`: `/usr/bin/x`,
-/// `/bin/x`), each word it makes in order; `None` when it has no
-/// `{…,…}` group outside `${…}`.
+/// `/bin/x`), each word it makes in order, a group around another left as
+/// written ([`all_braces`]); `None` when it has no `{…,…}` group outside
+/// `${…}`. It ends once there are more than [`MAX_BRACES`].
 fn braces(word: &str) -> Option<Vec<String>> {
-    for (open, _) in word.match_indices('{') {
-        let close = open + word[open..].find('}')?;
+    let mut made = vec![String::new()];
+    // What of `word` is in `made`, and where the next group is looked for.
+    let mut done = 0;
+    let mut from = 0;
+    while made.len() <= MAX_BRACES
+        && let Some(open) = word[from..].find('{').map(|i| from + i)
+        && let Some(close) = word[open..].find('}').map(|i| open + i)
+    {
         let inner = &word[open + 1..close];
+        from = open + 1;
         if word[..open].ends_with('$') || !inner.contains(',') || inner.contains('{') {
             continue;
         }
-        let tail = &word[close + 1..];
-        let tails = braces(tail).unwrap_or_else(|| vec![tail.to_string()]);
-        let head = &word[..open];
-        return Some(
-            inner
-                .split(',')
-                .flat_map(|alt| tails.iter().map(move |t| format!("{head}{alt}{t}")))
-                .collect(),
-        );
+        let head = &word[done..open];
+        made = made
+            .iter()
+            .flat_map(|m| inner.split(',').map(move |alt| format!("{m}{head}{alt}")))
+            .take(MAX_BRACES + 1)
+            .collect();
+        done = close + 1;
+        from = done;
+    }
+    (done > 0).then(|| {
+        made.iter()
+            .map(|m| format!("{m}{}", &word[done..]))
+            .collect()
+    })
+}
+
+/// Every word sh makes of `word`'s braces, those inside one another too;
+/// `None` when they are more than [`MAX_BRACES`] — each group makes two or
+/// more of one, so this ends soon.
+fn all_braces(word: &str) -> Option<Vec<String>> {
+    let mut words = vec![word.to_string()];
+    while words.len() <= MAX_BRACES {
+        let next: Vec<Option<Vec<String>>> = words.iter().map(|w| braces(w)).collect();
+        if next.iter().all(Option::is_none) {
+            return Some(words);
+        }
+        words = next
+            .into_iter()
+            .zip(words)
+            .flat_map(|(made, word)| made.unwrap_or_else(|| vec![word]))
+            .collect();
     }
     None
 }
@@ -4244,6 +4299,9 @@ fn path_outcome(root: &Path, mounts: &Mounts, probe: MountFlags, path: &str) -> 
 struct At<'s> {
     who: &'s str,
     depth: usize,
+    /// How many command lines it is inside, of those passed on whole or
+    /// given to a link to env: [`MAX_NESTED`] at most.
+    nested: usize,
     script: Option<&'s str>,
     /// Where systemd looks for a bare program of its own: `ExecSearchPath=`,
     /// else its fixed path.
@@ -4584,6 +4642,7 @@ impl Findings<'_> {
         let at = At {
             who,
             depth: 0,
+            nested: 0,
             script: None,
             exec,
             functions: &none,
@@ -4687,9 +4746,28 @@ impl Findings<'_> {
         runs
     }
 
+    /// `at`, one command line further in; `None`, and what `line` runs
+    /// unknown, past [`MAX_NESTED`].
+    fn further_in<'s>(&mut self, at: At<'s>, line: &str) -> Option<At<'s>> {
+        if at.nested == MAX_NESTED {
+            self.unknown(
+                format!("{} may run btrbk: {}", at.who, nested_why(line)),
+                None,
+            );
+            return None;
+        }
+        Some(At {
+            nested: at.nested + 1,
+            ..at
+        })
+    }
+
     /// A command line passed on whole (`sh -c`), read as sh reads it, in a
     /// shell of its own: what it sets stays there.
     fn inline(&mut self, at: At, path: &SearchPath, text: &str) -> Runs {
+        let Some(at) = self.further_in(at, text) else {
+            return Vec::new();
+        };
         match shell_lines(text) {
             Ok(lines) => {
                 let mut runs = Vec::new();
@@ -4737,11 +4815,8 @@ impl Findings<'_> {
         }
         // A word with a blank in it was quoted, and sh expands no braces in
         // a quoted word.
-        if how.shell
-            && !word.contains(char::is_whitespace)
-            && let Some(expanded) = braces(word)
-        {
-            if expanded.len() > MAX_BRACES {
+        if how.shell && !word.contains(char::is_whitespace) && braces(word).is_some() {
+            let Some(expanded) = all_braces(word) else {
                 self.unknown(
                     format!(
                         "{} may run btrbk through {word}: its braces make more than \
@@ -4751,7 +4826,7 @@ impl Findings<'_> {
                     None,
                 );
                 return Vec::new();
-            }
+            };
             let mut runs = Vec::new();
             for word in expanded {
                 runs.extend(self.program(at, path, &word, how));
@@ -4819,6 +4894,9 @@ impl Findings<'_> {
                 Grammar::Shell
             } else {
                 Grammar::Systemd
+            };
+            let Some(at) = self.further_in(at, resolved) else {
+                return Vec::new();
             };
             let words: Vec<String> = std::iter::once(env).chain(how.args.clone()).collect();
             return self.words_run(at, path, &words, grammar);
@@ -5275,6 +5353,7 @@ impl Findings<'_> {
                 let inside = At {
                     who: at.who,
                     depth: at.depth + 1,
+                    nested: 0,
                     script: Some(script),
                     exec: at.exec,
                     functions: &functions,
@@ -5397,6 +5476,7 @@ impl Findings<'_> {
             let at = At {
                 who: &who,
                 depth: 0,
+                nested: 0,
                 script: None,
                 exec: &nowhere,
                 functions: &none,
@@ -14493,5 +14573,133 @@ mod tests {
             let (verdict, why) = verdict_of(root);
             assert_eq!(verdict, want, "{word}: {why:?}");
         }
+    }
+
+    // ---- bd DAS-Backup-Manager-eg4j.26: nothing a file holds may nest without a bound ----
+
+    /// What [`evil_root`] reads of the unit command `exec`, `/usr/local/bin/job`
+    /// being `job`.
+    fn nested(exec: &str, job: &str) -> BootVerdict {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        link(root, "usr/local/bin/e", "/usr/bin/env");
+        program_file(root, "usr/local/bin/job", job);
+        nightly_runs(root, exec);
+        verdict_of(root).0
+    }
+
+    #[test]
+    fn eg4j26_env_command_lines_inside_one_another_end_at_a_bound() {
+        let split = "-S".repeat(1000);
+        assert_eq!(
+            nested(
+                &format!("ExecStart=/usr/bin/env {split}true"),
+                "#!/bin/sh\n"
+            ),
+            BootVerdict::May
+        );
+        assert_eq!(
+            nested(JOB, &format!("#!/usr/bin/env {split}true\n")),
+            BootVerdict::May
+        );
+        // Within it, read to its end.
+        for (exec, want) in [
+            (
+                "ExecStart=/usr/bin/env -S-S-S/usr/local/bin/evil",
+                BootVerdict::Will,
+            ),
+            (
+                "ExecStart=/usr/bin/env -S-S-S/usr/bin/true",
+                BootVerdict::No,
+            ),
+        ] {
+            assert_eq!(nested(exec, "#!/bin/sh\n"), want, "{exec}");
+        }
+    }
+
+    #[test]
+    fn eg4j26_as_deep_as_it_reads_fits_the_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        evil_root(root);
+        let split = "-S".repeat(MAX_NESTED);
+        nightly_runs(
+            root,
+            &format!("ExecStart=/usr/bin/env {split}/usr/local/bin/s1"),
+        );
+        for n in 1..MAX_SCRIPT_DEPTH {
+            let next = format!("/usr/bin/env {split}/usr/local/bin/s{}\n", n + 1);
+            script(root, &format!("usr/local/bin/s{n}"), &next);
+        }
+        snap(root, "usr/local/bin", &format!("s{MAX_SCRIPT_DEPTH}"));
+        assert_eq!(verdict_of(root).0, BootVerdict::Will);
+    }
+
+    #[test]
+    fn eg4j26_wrappers_inside_one_another_end_at_a_bound() {
+        for wrapper in [
+            "/usr/bin/env ",
+            "nice -n 5 ",
+            "timeout 5 ",
+            "flock /l ",
+            "su root ",
+        ] {
+            for (levels, program, want) in [
+                (1000, "/usr/bin/true", BootVerdict::May),
+                (4, "/usr/local/bin/evil", BootVerdict::Will),
+                (4, "/usr/bin/true", BootVerdict::No),
+            ] {
+                let line = format!("{}{program}", wrapper.repeat(levels));
+                for (exec, job) in [
+                    (format!("ExecStart={line}"), "#!/bin/sh\n".to_string()),
+                    (JOB.to_string(), format!("#!/bin/sh\n{line}\n")),
+                ] {
+                    assert_eq!(nested(&exec, &job), want, "{levels} of {wrapper}: {exec}");
+                }
+            }
+        }
+        assert_eq!(
+            nested(
+                JOB,
+                &format!("#!/usr/bin/env -S {}true\n", "nice ".repeat(1000))
+            ),
+            BootVerdict::May
+        );
+    }
+
+    #[test]
+    fn eg4j26_links_to_env_inside_one_another_end_at_a_bound() {
+        let line = |levels: usize| format!("ExecStart={}evil", "/usr/local/bin/e ".repeat(levels));
+        assert_eq!(nested(&line(1000), "#!/bin/sh\n"), BootVerdict::May);
+        assert_eq!(nested(&line(3), "#!/bin/sh\n"), BootVerdict::Will);
+    }
+
+    #[test]
+    fn eg4j26_shell_lines_inside_one_another_are_read_to_the_bound() {
+        assert_eq!(
+            nested(
+                JOB,
+                "#!/bin/sh\nsh -c \"su -c 'flock /l -c /usr/local/bin/evil' root\"\n"
+            ),
+            BootVerdict::Will
+        );
+    }
+
+    #[test]
+    fn eg4j26_many_brace_groups_end_at_a_bound() {
+        for word in [
+            "/x{a,b}".repeat(1000),
+            "{a,".repeat(1000) + &"}".repeat(1000),
+        ] {
+            assert_eq!(
+                nested(JOB, &format!("#!/bin/sh\n{word}\n")),
+                BootVerdict::May
+            );
+        }
+        assert_eq!(
+            nested(JOB, "#!/bin/sh\n/usr/local/bin/{a,{b,{c,evil}}}\n"),
+            BootVerdict::Will
+        );
     }
 }

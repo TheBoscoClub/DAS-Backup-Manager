@@ -2434,7 +2434,12 @@ runs as an unquoted one does, and is read so (systemd's own quotes are not
 sh's: a
 .B "sh \-c \(dq...\(dq"
 line systemd passes on whole is read as that shell's line); braces expand
-into each word they make (more than 16 is unknown); after a
+into each word they make (more than 16 is unknown); a command more than eight
+others deep on one line (wrappers, command lines passed on by
+.B "sh \-c"
+or
+.BR "env \-S" )
+is unknown; after a
 .B function
 .I NAME
 header its body's commands are commands. A builtin is no program. A name the

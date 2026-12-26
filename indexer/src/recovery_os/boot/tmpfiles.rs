@@ -458,25 +458,46 @@ fn split_fields(line: &str) -> Option<Vec<String>> {
 /// Whether `pattern` may match `text`: `*` any run of characters, `?` and a
 /// `[…]` any one — wider than `fnmatch`, never narrower.
 fn may_match(pattern: &str, text: &str) -> bool {
-    fn go(p: &[char], t: &[char]) -> bool {
-        match p.split_first() {
-            None => t.is_empty(),
-            Some(('*', rest)) => (0..=t.len()).any(|n| go(rest, &t[n..])),
-            Some(('?', rest)) => !t.is_empty() && go(rest, &t[1..]),
-            Some(('[', rest)) => {
-                let after = rest.iter().position(|c| *c == ']').map_or(0, |i| i + 1);
-                !t.is_empty() && go(&rest[after..], &t[1..])
-            }
-            Some(('\\', rest)) => match rest.split_first() {
-                Some((c, rest)) => t.first() == Some(c) && go(rest, &t[1..]),
-                None => false,
-            },
-            Some((c, rest)) => t.first() == Some(c) && go(rest, &t[1..]),
-        }
-    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    go(&p, &t)
+    // Past the one character at `at` in the pattern, when it may be `c`.
+    let one = |at: usize, c: char| match p[at] {
+        '?' => Some(at + 1),
+        '[' => {
+            let close = p[at + 1..].iter().position(|c| *c == ']');
+            Some(at + 1 + close.map_or(0, |i| i + 1))
+        }
+        '\\' => (p.get(at + 1) == Some(&c)).then_some(at + 2),
+        own => (own == c).then_some(at + 1),
+    };
+    let (mut at, mut read) = (0, 0);
+    // The last `*`: what follows it, and how much of the text it leaves. An
+    // earlier one never needs to take more. (No recursion: both come from a
+    // file; bd DAS-Backup-Manager-eg4j.26.)
+    let mut star = None;
+    loop {
+        if p.get(at) == Some(&'*') {
+            at += 1;
+            star = Some((at, read));
+            continue;
+        }
+        if at == p.len() && read == t.len() {
+            return true;
+        }
+        let next = (at < p.len() && read < t.len())
+            .then(|| one(at, t[read]))
+            .flatten();
+        if let Some(next) = next {
+            at = next;
+            read += 1;
+        } else if let Some((after, from)) = star.filter(|(_, from)| *from < t.len()) {
+            at = after;
+            read = from + 1;
+            star = Some((after, read));
+        } else {
+            return false;
+        }
+    }
 }
 
 /// A tmpfiles.d argument as `systemd-tmpfiles` writes it: `\n`, `\t`, `\r`,
@@ -685,5 +706,15 @@ mod tests {
         assert!(!parent_is_link(root, "/d/*"));
         std::fs::write(root.join("d/more"), "").unwrap();
         assert!(parent_is_link(root, "/d/*"));
+    }
+
+    #[test]
+    fn a_long_path_or_many_stars_are_matched_without_nesting() {
+        let long = format!("/{}", "a".repeat(60_000));
+        assert!(may_match(&long, &long));
+        let stars = format!("/{}b", "*a".repeat(40));
+        assert!(!may_match(&stars, &format!("/{}", "a".repeat(80))));
+        assert!(may_match("/*a*b?", "/xaxbxbc"));
+        assert!(!may_match("/*a*b?", "/xaxbxb"));
     }
 }
