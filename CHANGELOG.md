@@ -241,6 +241,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A row renamed from its source path takes the copy kept longest** (bd `DAS-Backup-Manager-eg4j.37`): `reconcile` took the first target in config order, so with a short-retention mirror listed before the primary the row was dropped when the mirror's copy expired, though the primary still held one. Of the verified copies it now takes the one whose target has the longest retention window; equal windows keep config order
+
 - **Clearing another program's mount checks more than the mount id, and a refusal names its real reason** (bd `DAS-Backup-Manager-eg4j.22`)
   - Before each `umount` the topmost mount at the path must have the scanned mount's device number, root and filesystem type as well as its id: the kernel gives a freed id out again, and a reused one would have passed
   - Another filesystem mounted over the scanned mount is named (type, source, mount id) instead of `no longer the mount that was scanned`

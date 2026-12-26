@@ -31,13 +31,15 @@
 //! btrbk deletes that snapshot later. Its absence alone proves nothing: a
 //! backup in between can have put copies back on the targets. Such a row goes
 //! only when the source volume and every configured target are shown to be the
-//! right filesystems and none holds a copy ([`plan`]).
+//! right filesystems and none holds a copy ([`plan`]). Where copies are found,
+//! the row takes the name of the one whose target keeps it longest.
 
 use std::path::{Path, PathBuf};
 
 use crate::btrbk_conf::{normalise_dir, source_subdir};
 use crate::config::{Config, Source};
 use crate::db::{Database, Snapshot};
+use crate::expire::longest_window_days;
 use crate::forget::{CopyResult, look, one_component};
 use crate::maintenance::{HoldsMaintenance, MaintenanceHeld};
 use crate::scrub;
@@ -146,7 +148,8 @@ pub struct ReconcilePlan {
     /// Snapshots whose path was confirmed present.
     pub confirmed_present: usize,
     /// Rows named by a source snapshot that is gone while a target holds a
-    /// copy: `(id, path of that copy)`, the row's new name.
+    /// copy: `(id, path of that copy)`, the row's new name — the copy on the
+    /// target with the longest retention window.
     pub renamed: Vec<(i64, String)>,
     /// Rows named by a source path that may or may not be the last trace of a
     /// copy: `<path>: <why it cannot be told>`. Never pruned.
@@ -257,7 +260,8 @@ enum SourceRow {
     Present,
     /// It is not, and neither is a copy on any configured target.
     Gone,
-    /// It is not, but a target holds a copy, here.
+    /// It is not, but a target holds a copy, here: of the copies found, the one
+    /// on the target with the longest retention window.
     CopyAt(String),
     /// One of the places could not be looked at, or what is there does not
     /// settle it; the reason.
@@ -315,11 +319,16 @@ fn judge_source_row(
     }
 
     let configured: Vec<String> = config.targets.iter().map(|t| t.mount.clone()).collect();
-    let mut places: Vec<PathBuf> = Vec::new();
+    // Each place with how long its target keeps a backup.
+    let mut places: Vec<(PathBuf, Option<u32>)> = Vec::new();
     let mut unknown = None;
     for target in &config.targets {
         if verified.roots.contains(&target.mount) {
-            places.extend(dirs.iter().map(|d| Path::new(&target.mount).join(d)));
+            let window = longest_window_days(&target.retention);
+            places.extend(
+                dirs.iter()
+                    .map(|d| (Path::new(&target.mount).join(d), window)),
+            );
         }
         if verified.unchecked.contains(&target.label) {
             unknown.get_or_insert(format!(
@@ -338,8 +347,14 @@ fn judge_source_row(
         match (root_for(&path, &configured), Path::new(&path).parent()) {
             (Some(root), Some(dir)) if Path::new(&path).ends_with(&dirname) => {
                 // One on a target that was not verified is unknown already.
-                if verified.roots.iter().any(|r| r == root) && !places.iter().any(|p| p == dir) {
-                    places.push(dir.to_path_buf());
+                if verified.roots.iter().any(|r| r == root) && !places.iter().any(|(p, _)| p == dir)
+                {
+                    let window = config
+                        .targets
+                        .iter()
+                        .find(|t| t.mount == root)
+                        .and_then(|t| longest_window_days(&t.retention));
+                    places.push((dir.to_path_buf(), window));
                 }
             }
             _ => {
@@ -349,7 +364,11 @@ fn judge_source_row(
             }
         }
     }
-    for dir in places {
+    // The new name: a copy on the target that keeps it longest, so the row is
+    // not dropped while another target still holds one (bd
+    // DAS-Backup-Manager-eg4j.37). A tie goes to the first looked at.
+    let mut new_name: Option<(Option<u32>, String)> = None;
+    for (dir, window) in places {
         match look(&dir, &dirname) {
             CopyResult::AlreadyGone => {}
             CopyResult::WouldDelete => {
@@ -357,7 +376,10 @@ fn judge_source_row(
                 // Only a copy in the row's own directory is what a walk knows
                 // it by, and a path names one row only.
                 if dir.ends_with(&snap.source) && !database.snapshot_exists(&path)? {
-                    return Ok(SourceRow::CopyAt(path));
+                    if new_name.as_ref().is_none_or(|(best, _)| window > *best) {
+                        new_name = Some((window, path));
+                    }
+                    continue;
                 }
                 unknown.get_or_insert(format!("there is a copy at {path}"));
             }
@@ -366,7 +388,10 @@ fn judge_source_row(
             }
         }
     }
-    Ok(unknown.map_or(SourceRow::Gone, SourceRow::Unknown))
+    Ok(match new_name {
+        Some((_, path)) => SourceRow::CopyAt(path),
+        None => unknown.map_or(SourceRow::Gone, SourceRow::Unknown),
+    })
 }
 
 /// Why a [`look`] that found neither a snapshot nor its absence settles nothing.
@@ -1044,5 +1069,74 @@ mod tests {
         let got = rig.plan();
         assert!(got.is_empty(), "{got:?}");
         assert_eq!(got.skipped_unknown_root, 1);
+    }
+
+    /// Record a copy of the rig's row at `rel/name`; its path.
+    fn record(rig: &Rig, root: &str, rel: &str, name: &str) -> String {
+        let path = rig.path(&format!("{rel}/{name}"));
+        rig.db
+            .record_snapshot_target(rig.id, &rig.path(root), &path)
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn a_recorded_copy_in_another_directory_of_a_verified_target_is_looked_at() {
+        let rig = Rig::new();
+        record(&rig, "a", "a/old", SNAP);
+        let copy = rig.copy_in("a/old");
+        assert_kept(&rig, &rig.plan(), &format!("there is a copy at {copy}"));
+        std::fs::remove_dir(copy).unwrap();
+        apply(&rig.db, &rig.plan()).unwrap();
+        assert_eq!(rig.row_path(), None);
+    }
+
+    #[test]
+    fn a_recorded_path_that_is_not_the_snapshot_keeps_the_row() {
+        let rig = Rig::new();
+        record(&rig, "a", "a/nvme", "home.20261224T0308");
+        assert_kept(&rig, &rig.plan(), "under no configured target");
+    }
+
+    #[test]
+    fn a_copy_recorded_on_an_unverified_target_is_never_the_new_name() {
+        let mut rig = Rig::new();
+        record(&rig, "b", "b/nvme", SNAP);
+        rig.copy_in("b/nvme");
+        rig.verified.roots.pop();
+        assert_kept(&rig, &rig.plan(), "target b is not mounted");
+    }
+
+    #[test]
+    fn a_row_takes_the_copy_on_the_target_that_keeps_it_longest() {
+        let mut rig = Rig::new();
+        rig.config.targets[1].retention.monthly = 12;
+        rig.copy_in("a/nvme");
+        let long = rig.copy_in("b/nvme");
+        apply(&rig.db, &rig.plan()).unwrap();
+        assert_eq!(rig.row_path(), Some(long));
+    }
+
+    #[test]
+    fn equal_or_shorter_retention_later_in_the_config_does_not_take_the_row() {
+        for first_daily in [7, 30] {
+            let mut rig = Rig::new();
+            rig.config.targets[0].retention.daily = first_daily;
+            let first = rig.copy_in("a/nvme");
+            rig.copy_in("b/nvme");
+            apply(&rig.db, &rig.plan()).unwrap();
+            assert_eq!(rig.row_path(), Some(first));
+        }
+    }
+
+    #[test]
+    fn a_recorded_copy_outside_the_usual_directory_competes_by_its_targets_window() {
+        let mut rig = Rig::new();
+        rig.config.targets[1].retention.monthly = 12;
+        rig.copy_in("a/nvme");
+        record(&rig, "b", "b/old/nvme", SNAP);
+        let long = rig.copy_in("b/old/nvme");
+        apply(&rig.db, &rig.plan()).unwrap();
+        assert_eq!(rig.row_path(), Some(long));
     }
 }
