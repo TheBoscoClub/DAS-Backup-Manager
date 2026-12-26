@@ -1116,6 +1116,8 @@ struct ScrubTargetView {
     /// The attempt's bytes and counters were never read (bd
     /// DAS-Backup-Manager-su1b.22): shown as `unknown`, never as a 0.
     figures_unknown: bool,
+    /// The attempt ended with its duration never measured (bd su1b.35).
+    duration_unknown: bool,
     counters_summary: Option<String>,
     /// Extra error detail for the "error" source (a read failure that is
     /// neither "state entry present" nor "no record at all").
@@ -1136,6 +1138,7 @@ impl ScrubTargetView {
             duration_secs: None,
             bytes_scrubbed: None,
             figures_unknown: false,
+            duration_unknown: false,
             counters_summary: None,
             detail: None,
         }
@@ -1291,7 +1294,8 @@ fn build_scrub_target_view(
         } else {
             view.ok = (!fs.last_attempt.is_unproven()).then_some(fs.last_attempt.ok);
             view.finished_epoch = Some(fs.last_attempt.finished_epoch);
-            view.duration_secs = Some(fs.last_attempt.duration_secs);
+            view.duration_secs = fs.last_attempt.known_duration();
+            view.duration_unknown = view.duration_secs.is_none();
             view.figures_unknown = fs.last_attempt.counters_unknown;
             view.bytes_scrubbed = (!view.figures_unknown).then_some(fs.last_attempt.bytes_scrubbed);
             view.counters_summary = Some(fs.last_attempt.counters_summary());
@@ -1406,7 +1410,13 @@ fn format_scrub_status(views: &[ScrubTargetView], config: &Config) -> String {
         let duration = v
             .duration_secs
             .map(format_duration_secs)
-            .unwrap_or_else(|| "-".to_string());
+            .unwrap_or_else(|| {
+                if v.duration_unknown {
+                    scrub::UNKNOWN.to_string()
+                } else {
+                    "-".to_string()
+                }
+            });
         out.push_str(&format!(
             "{:<24} {:<15} {:>6} {:>12} {:>10}\n",
             v.label,
@@ -5644,6 +5654,39 @@ mod tests {
         let shown = format_scrub_status(&[v], &config);
         assert!(!shown.contains("NEEDS ATTENTION"), "{shown}");
         assert!(shown.contains("\nRESULT\n"), "{shown}");
+    }
+
+    /// bd su1b.35: an interrupted attempt whose duration was never read says
+    /// `unknown` in the table and `null` in JSON, not `0m 0s`.
+    #[test]
+    fn status_says_unknown_for_a_duration_never_read() {
+        let uuid = "99999999-9999-9999-9999-999999999999";
+        let config = test_config(&[("cut-target", uuid)]);
+        let mut state = scrub::ScrubState::default();
+        state.filesystems.insert(
+            uuid.into(),
+            scrub::FsState {
+                target_label: "cut-target".into(),
+                mountpoint: "/mnt/cut-target".into(),
+                last_success_epoch: None,
+                last_attempt: scrub::AttemptState {
+                    outcome: "interrupted".into(),
+                    finished_epoch: 1_785_000_100,
+                    counters_unknown: true,
+                    ..Default::default()
+                },
+            },
+        );
+        let v = build_scrub_target_view(&config, "cut-target", Some(&state));
+        assert_eq!(v.duration_secs, None);
+        assert!(scrub_target_json(&v).contains("\"duration_secs\":null"));
+        let shown = format_scrub_status(&[v], &config);
+        assert!(!shown.contains("0m 0s"), "{shown}");
+        let row = shown
+            .lines()
+            .find(|l| l.starts_with("cut-target "))
+            .expect("a table row");
+        assert!(row.trim_end().ends_with(scrub::UNKNOWN), "{shown}");
     }
 
     /// bd 3gzs.11: bytes scrubbed are shown when measured and withheld when the

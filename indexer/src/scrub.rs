@@ -196,12 +196,15 @@
 //!   the optional `counters_unknown: true` marks `bytes_scrubbed`,
 //!   `error_total` and `counters` as placeholders: readers print `unknown`,
 //!   never 0 or "no errors". Absent (older files) means measured.
+//! * `last_attempt.duration_secs` is a measurement when above 0, or when
+//!   `outcome` is `finished`, `canceled` or `aborted`; otherwise a 0 means
+//!   never measured (bd DAS-Backup-Manager-su1b.35), shown as `unknown`.
 //!   `ok` is the single authoritative pass/fail bit: `outcome == "finished"`
 //!   **and** no error counters **and** no engine-level errors **and**
 //!   `bytes_scrubbed` above zero.
 //! * A `finished`, error-free attempt with `bytes_scrubbed` 0 is **unproven**
-//!   (bd DAS-Backup-Manager-nsvh): a filesystem always holds tree blocks, so
-//!   nothing was read. It is a warning, not a failure, and not a success:
+//!   (bd DAS-Backup-Manager-nsvh): a filesystem in use has blocks to read,
+//!   so nothing was read. It is a warning, not a failure, and not a success:
 //!   readers never take a last success from it (older files filed it `ok`,
 //!   with `last_success_epoch` at its finish; [`FsState::proven_success_epoch`]).
 //! * `paused_pass` (optional, bd DAS-Backup-Manager-su1b.24) is present only
@@ -1942,7 +1945,24 @@ pub struct ScrubYield {
     pub paused_secs: Option<u64>,
 }
 
+impl AttemptState {
+    /// The attempt's wall time, `None` when it was never measured (bd
+    /// DAS-Backup-Manager-su1b.35). `duration_secs` stays a number in the
+    /// file, so every reader, older ones included, still loads it: only an
+    /// outcome read from a fresh status record makes its 0 a measurement.
+    /// For a resumed scrub the record's duration covers the whole scrub.
+    pub fn known_duration(&self) -> Option<u64> {
+        let from_record = matches!(self.outcome.as_str(), "finished" | "canceled" | "aborted");
+        (self.duration_secs > 0 || from_record).then_some(self.duration_secs)
+    }
+}
+
 impl ScrubFsResult {
+    /// As [`AttemptState::known_duration`], before the result is filed.
+    fn known_duration(&self) -> Option<u64> {
+        (self.duration_secs > 0 || self.outcome.is_some()).then_some(self.duration_secs)
+    }
+
     fn new(target_label: &str) -> Self {
         Self {
             target_label: target_label.to_string(),
@@ -2926,6 +2946,7 @@ fn take_interrupted_figures(
     }
     result.counters = record.counters();
     result.bytes_scrubbed = record.bytes_scrubbed();
+    result.duration_secs = record.duration_secs();
     result.interruption_record_read = true;
 }
 
@@ -5145,7 +5166,9 @@ pub fn format_scrub_report(pass: &ScrubPass, config: &Config) -> String {
             } else {
                 format_bytes(result.bytes_scrubbed)
             },
-            format_duration(result.duration_secs)
+            result
+                .known_duration()
+                .map_or_else(|| UNKNOWN.to_string(), format_duration)
         ));
         r.push_str(&format!(
             "    uuid={} outcome={} errors={}\n",
@@ -7957,6 +7980,56 @@ mod interrupted_pass_tests {
         assert_eq!(stale.counters, ScrubCounters::default());
     }
 
+    /// bd su1b.35: the record that holds the counters holds the duration.
+    #[test]
+    fn an_interrupted_attempt_takes_the_duration_of_its_status_record() {
+        let mut record = damaged_record(1_000_000);
+        record.devices[0].duration_secs = 13;
+        let mut r = interrupted_result();
+        take_interrupted_figures(&mut r, Ok(record), 1_000_000);
+        let a = filed(&r);
+        assert_eq!((a.duration_secs, a.known_duration()), (13, Some(13)));
+    }
+
+    /// bd su1b.35: with no usable record the duration is unknown, in the
+    /// state file's readers and in the report, never 0 s; a finished
+    /// scrub's 0 is a measurement. No key is added to the state file, so an
+    /// old file reads the same way and an old reader still loads a new one.
+    #[test]
+    fn an_unmeasured_duration_is_unknown_never_zero() {
+        let mut stale = interrupted_result();
+        take_interrupted_figures(&mut stale, Ok(damaged_record(500_000)), 1_000_000);
+        assert_eq!(filed(&stale).known_duration(), None);
+        let attempt = |outcome: &str| AttemptState {
+            outcome: outcome.into(),
+            ..Default::default()
+        };
+        for outcome in ["interrupted", "paused", "error", "running", "yielded"] {
+            assert_eq!(attempt(outcome).known_duration(), None, "{outcome}");
+        }
+        for outcome in ["finished", "canceled", "aborted"] {
+            assert_eq!(attempt(outcome).known_duration(), Some(0), "{outcome}");
+        }
+        let pass = ScrubPass {
+            status: PassStatus::Completed,
+            started_epoch: 1_000_000,
+            finished_epoch: 1_003_000,
+            results: vec![stale],
+            errors: Vec::new(),
+            already_scrubbed: Vec::new(),
+        };
+        let text = format_scrub_report(&pass, &Config::default());
+        // The filesystem's row: status, bytes, duration.
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("  primary ") && l.contains("INTERRUPTED"))
+            .unwrap_or_else(|| panic!("no row: {text}"));
+        assert!(
+            row.ends_with(&format!("{UNKNOWN:<11} {UNKNOWN}")),
+            "{row:?}"
+        );
+    }
+
     /// A paused filesystem has measured nothing yet, and is still no failure.
     #[test]
     fn a_paused_attempt_files_unknown_figures_and_stays_not_a_failure() {
@@ -9664,7 +9737,7 @@ mod yield_tests {
 }
 
 /// A scrub that "finished" having read nothing proves nothing (bd
-/// DAS-Backup-Manager-nsvh): a filesystem always holds tree blocks, so zero
+/// DAS-Backup-Manager-nsvh): a filesystem in use has blocks to read, so zero
 /// is a reading that was never taken, not a clean result.
 #[cfg(test)]
 mod nothing_scrubbed_tests {
