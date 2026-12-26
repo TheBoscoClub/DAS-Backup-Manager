@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Boot verdict reads generators, `etc/kernel/cmdline` and a lingering root** (bd `DAS-Backup-Manager-77w`): a custom generator and root's lingering user manager read "may"; units named by `systemd.wants=` or `systemd.unit=` are followed
+
 - **The nightly report's operations table fits its longest name** (`backup-run.sh` 4.27.0, bd `DAS-Backup-Manager-3gzs.14`): the name column was a fixed 21 characters, so a real label (`Target ` and a 20-character label or more) pushed its status out of line in the emailed report
   - The column is as wide as the longest name in the table, never under 21, as `report.rs` `align_name_column` does for the Rust report; the text of every row is unchanged, only the padding between name and status
   - The shell suites match a row's content with flexible padding (`  *`, or the padding squeezed before an exact comparison), and `tests/test_target_presence.sh` gains the long-label case (every status in the long name's column)
@@ -229,6 +231,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `docs/INSTALL.md` no longer says CachyOS's packages need x86-64-v3/v4 for the updater VM's CPU passthrough
 
 ### Fixed
+
+- **Boot verdict no longer crashes on deeply nested commands** (bd `DAS-Backup-Manager-eg4j.26`): more than eight commands inside one another on a line read "may", and braces and globs expand without recursion
+
+- **Stock `tmpfiles.d` is read again** (bd `DAS-Backup-Manager-eg4j.23`): systemd's own links under `/run` no longer void the reading, so `/run/initramfs` is no longer a reason for "may"
+
+- **Boot verdict: more command shapes that read a false "no"** (bd `DAS-Backup-Manager-eg4j.34`): combined or shortened wrapper options, any `NAME=value` given to `env` or `sudo`, `ExecStart=-|…`, and file names holding `$`, a glob character or `~`
 
 - **`purge` and `forget` name the copies a configuration change hid** (bd `DAS-Backup-Manager-eg4j.28`): after a source's `label`, `target_subdirs` or entries changed, its source copy is reported to delete by hand (`purge` exits 3 and keeps the index record), a copy a failed `purge` recorded is no longer lost from the report, and a target that could not be looked at is named (`not_looked_at` in `--json`)
 
