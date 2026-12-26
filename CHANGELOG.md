@@ -246,6 +246,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A recovery drive updated twice in a short time no longer reads STALE** (`recovery-os-vm.sh` 2.8.2, bd `DAS-Backup-Manager-eg4j.41`): with nothing to upgrade pacman logs a start and no finish, as it does for an attempt that failed; the unattended session, which has pacman's exit status, now adds a line to that OS's `pacman.log`, and the reading takes only that line as an applied upgrade
+
 - **What a provision says about itself** (`recovery-os-vm.sh` 2.8.1, bd `DAS-Backup-Manager-eg4j.13`, `eg4j.7`): report text, and time counted as a gap that was not one
   - The first-boot line names the state the sync unit synced, instead of always `no state yet`
   - A provision that ends 5 names each cause in a `Needs a look` row; a package cdrom left behind has a text of its own

@@ -2301,7 +2301,9 @@ attempt is a
 .RB \(dq "starting full system upgrade" \(dq
 line, logged before anything is downloaded or verified; it was applied only if
 .RB \(dq "[ALPM] transaction completed" \(dq
-follows before the next pacman invocation starts),
+follows before the next pacman invocation starts, or the line an unattended
+session adds when pacman ended well with nothing to upgrade,
+.RB \(dq "[DAS] full system upgrade: nothing to do" \(dq),
 and the installed versions of btrfs\-progs, btrbk, linux\-cachyos and
 das\-backup\-manager from
 .I var/lib/pacman/local

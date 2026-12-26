@@ -5950,6 +5950,25 @@ check "repo-level v3, no v3 mirrorlist: pacman.conf untouched" "$(cat "$T/pacman
 run_level_script "${GENERIC/\[cachyos\]/[cachyos-local]}" ld-v3
 check "repo-level v3, no [cachyos] section: exit 3" "$RC" "3"
 has "repo-level v3, no [cachyos] section: says so" "$OUT" "no [cachyos] section"
+# The upgrade step's own log line, only when pacman ended well having done
+# nothing: pacman logs that like an attempt that failed (bd eg4j.41).
+unattended_fixture
+run_driver session A --unattended
+mkdir -p "$T/ug"
+cat >"$T/ug/pacman" <<'EOF'
+#!/bin/bash
+echo "[2026-10-01T08:00:02+0200] [PACMAN] starting full system upgrade" >>"$PACMAN_LOG"
+[[ "$UG" != upgraded ]] || echo "[2026-10-01T08:01:02+0200] [ALPM] transaction completed" >>"$PACMAN_LOG"
+[[ "$UG" != failed ]] || exit 1
+EOF
+chmod +x "$T/ug/pacman"
+for ug in nothing upgraded failed; do
+    echo "[2026-09-01T08:01:02+0200] [ALPM] transaction completed" >"$T/ug/log"
+    RC=0
+    UG=$ug PACMAN_LOG="$T/ug/log" PATH="$T/ug:$PATH" sh "$S/stage.upgrade.sh" >/dev/null 2>&1 || RC=$?
+    check "upgrade step, $ug: exit" "$RC" "$([[ $ug == failed ]] && echo 1 || echo 0)"
+    check "upgrade step, $ug: 'nothing to do' lines logged" "$(grep -cE '^\[[0-9T:-]{19}[+-][0-9]{4}\] \[DAS\] full system upgrade: nothing to do$' "$T/ug/log")" "$([[ $ug == nothing ]] && echo 1 || echo 0)"
+done
 REPO_LEVEL_CFG='v3;reboot'
 unattended_fixture
 run_driver session A --unattended

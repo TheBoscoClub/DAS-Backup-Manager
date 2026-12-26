@@ -1,6 +1,6 @@
 #!/bin/bash
 # recovery-os-vm.sh - update a recovery drive's own OS by booting it in a VM
-# Version: 2.8.1
+# Version: 2.8.2
 # Date: 2026-12-26
 #
 # Each role = "mirror" target (a 2 TB recovery drive) carries a fully
@@ -4901,8 +4901,19 @@ step_keyrings() {
     printf '%s\n' 'pacman -Sy --noconfirm --needed archlinux-keyring cachyos-keyring'
 }
 
+# With nothing to upgrade pacman logs the start and no more, which is also how
+# an attempt that failed looks, and the host's reading calls that STALE. Only
+# here is pacman's exit status known, so the step says it in that OS's log
+# (bd DAS-Backup-Manager-eg4j.41; recovery_os.rs NOTHING_TO_UPGRADE).
+# PACMAN_LOG is for the test suite.
 step_upgrade() {
-    printf '%s\n' 'pacman -Syu --noconfirm'
+    cat <<'EOF'
+pacman -Syu --noconfirm || exit $?
+log=${PACMAN_LOG:-/var/log/pacman.log}
+awk '/\[PACMAN\] starting full system upgrade/{d=0} /\[ALPM\] transaction completed/{d=1} END{exit !d}' "$log" ||
+    printf '[%s] [DAS] full system upgrade: nothing to do\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" >>"$log" ||
+    echo "cannot write $log: the next reading of this drive will call this upgrade incomplete"
+EOF
 }
 
 # The agent and the rescue tools the installer's baseline carries (those of
