@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A configured file that is missing, unreadable or of another sha256 refuses the session before anything is taken, naming the key; an attended session never uses it, and an unattended one with none configured says so
   - `package-cdrom-left` on the first drive no longer stops a sequential run before the second: it concerns only that drive's own VM definition
   - The `RECOVERY OS` section has a `WARNING` row when a drive's das-backup-manager is older than the configured package's by pacman's `vercmp`, naming both versions, or when the two cannot be compared
+  - A drive holding a **newer** version than the configured package has its own `WARNING` row: unattended sessions will stop at the `payload` step until `[recovery_os].package` names the newer one. `vercmp` is given 10 s; one that does not answer reads as cannot be compared (bd `DAS-Backup-Manager-eg4j.43`)
 
 - **A backup target's filesystem block in the local recovery documents** (bd `DAS-Backup-Manager-riwa.2`): `btrdasd:filesystem target=<label>` holds a target's devices, UUID, profiles and usage, as `volume=` does for a source volume
   - `btrdasd docs refresh` never mounts, unmounts or scans for it: the target is read only while already mounted at its mount point with its `mount_uuid`; otherwise the block is left as it is (a `not read` line says so), and a block never read holds a `[FILL IN: …]` blank
