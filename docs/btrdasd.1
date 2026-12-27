@@ -2701,7 +2701,12 @@ match it (any type but a plain
 for a parent), when a specifier, a quote, a backslash in a path field (systemd
 decodes C escapes there, so it may name any path) or
 \fB..\fR is in a line, or when any tmpfiles.d file, or a directory of them,
-cannot be read. Nothing is declared at all when a line could reach
+cannot be read. Their reading has a budget of 524288 steps of its own (a
+name looked at on disk or a path compared, more for long ones, and each line
+looked through for a declared path); past it nothing is declared and the
+reading is
+.BR may ,
+saying so, while what the units run is still read in full. Nothing is declared at all when a line could reach
 .I /run
 through a link: any line there at or under the path of an
 .B L
@@ -3086,6 +3091,11 @@ when there is none, and
 \(em never
 .B none
 \(em when a tree or a dependency directory could not be listed or is a link.
+A timer only an
+.B Alias=
+link names is not listed, since that link starts nothing: it is listed when the
+boot asks for it by that name, or when what the boot starts could not all be
+read.
 .B "btrbk at boot"
 is
 .B will
@@ -3094,7 +3104,11 @@ is
 (something could not be told) or
 .BR no ,
 with what was ruled out, such as a runner whose config is absent so that
-btrbk would stop at once. What could not be read is also listed under
+btrbk would stop at once. A
+.B may
+with no btrbk config has no
+.B WARNING
+row, so a spent step budget's reason is given in this row. What could not be read is also listed under
 .BR "Could not read" .
 A control character in a name read from the drive (a newline, a terminal
 escape) is printed as
@@ -3327,7 +3341,11 @@ exit 1 is WARN, its detail saying
 .BR stale ,
 .BR "btrbk may run at boot" ,
 .B its ESP was not read
-(another program holds its mount) or several of them, as the section's
+(and, in its
+.B WARNING
+row, why: another program's mount of it not taken down,
+another partition with its PARTUUID, something else mounted where it was
+looked for, or its device unread) or several of them, as the section's
 .B Result
 and
 .B WARNING
