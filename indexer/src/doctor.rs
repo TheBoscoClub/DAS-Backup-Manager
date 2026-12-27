@@ -894,7 +894,7 @@ fn perform_recovery_os_check(config: &Config, report: &mut DriftReport) {
         config,
         &recovery_os::load_state(&recovery_os::state_path()),
         &recovery_os::host_versions,
-        &crate::caldate::today(),
+        &crate::caldate::local_today(),
         now,
     ));
 }

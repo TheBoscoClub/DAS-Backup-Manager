@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use buttered_dasd::caldate::{date_of, day_number, today};
+use buttered_dasd::caldate::{date_of, day_number, local_today as today};
 
 fn btrdasd(args: &[&str], state: Option<&Path>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_btrdasd"));
@@ -674,4 +674,31 @@ fn hold_disk_refuses_what_is_not_a_disk_with_nothing_on_stdout() {
     let out = btrdasd(&["recovery-os", "hold-disk"], None);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(text(&out), "");
+}
+
+/// The age counts from the host's own date (bd DAS-Backup-Manager-eg4j.44):
+/// two zones 26 hours apart are never on the same day, so one drive is at
+/// least a day older in the one ahead.
+#[test]
+fn inspect_counts_the_age_from_the_hosts_local_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), &dir.path().join("unmounted"));
+    let root = dir.path().join("os");
+    os_root(&root, 5);
+    let age = |zone: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_btrdasd"))
+            .args(["--json", "recovery-os", "inspect", "--config"])
+            .arg(&cfg)
+            .args(["--root", root.to_str().unwrap(), "--label", "recovery-A"])
+            .env("TZ", zone)
+            .output()
+            .expect("spawn btrdasd");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+        v.pointer("/assessment/age_days")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| panic!("no age in {v}"))
+    };
+    let (ahead, behind) = (age("AHD-14"), age("BHD+12"));
+    assert!(ahead > behind, "ahead {ahead}, behind {behind}");
 }

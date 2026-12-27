@@ -1279,9 +1279,12 @@ fn unread(os: &RecoveryOs, rel: &str, unreadable: &str, absent: &str) -> String 
 }
 
 /// Whole days from `date` (what it is the date `of`) to `today`, or why
-/// there is no age: the date is after today, or today does not parse.
+/// there is no age: the date is after today, or today does not parse. One day
+/// after is age 0, not a wrong clock: the drive's OS wrote it in its own time
+/// zone, which may be ahead of this host's (bd DAS-Backup-Manager-eg4j.44).
 fn age_since(of: &str, date: &str, today: &str) -> Result<i64, String> {
     match (day_number(today), day_number(date)) {
+        (Some(t), Some(d)) if d == t + 1 => Ok(0),
         (Some(t), Some(d)) if t < d => Err(format!(
             "{of} {date} is after today ({today}) — check the clock"
         )),
@@ -1291,7 +1294,7 @@ fn age_since(of: &str, date: &str, today: &str) -> Result<i64, String> {
 }
 
 /// Stale when the last APPLIED full upgrade — or, when none ever was, the
-/// install — is older than `max_age_days`, unknown, or dated after today;
+/// install — is older than `max_age_days`, unknown, or dated after tomorrow;
 /// when a later attempt did not complete; when the newest kernel's series is
 /// behind the host's, or either kernel is unknown; or when btrfs-progs is
 /// older than the host's (when both versions can be compared). Unknown is
@@ -2818,7 +2821,7 @@ pub fn record_within(
 /// mount checks, [`RECORD_TIMEOUT`].
 pub fn record(cfg: &Config, state_file: &Path, note: &mut dyn FnMut(String)) -> Recording {
     let host = host_versions();
-    let today = crate::caldate::today();
+    let today = crate::caldate::local_today();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
@@ -4023,6 +4026,26 @@ mod tests {
         let a = assess(&os, &same_host(), &install_plus(10), 60);
         assert!(a.stale);
         assert_eq!(a.reasons.len(), 1, "{:?}", a.reasons);
+    }
+
+    /// The drive's OS may keep a time zone ahead of the host's (bd
+    /// DAS-Backup-Manager-eg4j.44); two days ahead is a wrong clock.
+    #[test]
+    fn an_upgrade_dated_tomorrow_is_age_0_and_one_dated_later_is_not() {
+        let a = assess(
+            &os_with(Some("2026-10-03"), &["7.2.1"]),
+            &host("7.2.8"),
+            TODAY,
+            60,
+        );
+        assert_eq!((a.age_days, a.stale), (Some(0), false), "{:?}", a.reasons);
+        let a = assess(
+            &os_with(Some("2026-10-04"), &["7.2.1"]),
+            &host("7.2.8"),
+            TODAY,
+            60,
+        );
+        assert_eq!((a.age_days, a.stale), (None, true));
     }
 
     #[test]

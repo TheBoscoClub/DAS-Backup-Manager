@@ -3124,7 +3124,7 @@ The OS is
 .B STALE
 when its last APPLIED full upgrade is more than
 .B [recovery_os].max_age_days
-old, or is dated after today. When no full upgrade was ever applied, the age
+old, or is dated more than one day after today (the host's local date). When no full upgrade was ever applied, the age
 is counted from the install date against the same limit, and the reason reads
 .RB \(dq "never upgraded since install on" " DATE " ( "N days" )\(dq;
 with neither date known it is

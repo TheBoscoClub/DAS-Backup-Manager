@@ -2588,7 +2588,7 @@ impl HelperInterface {
         tokio::task::spawn_blocking(move || {
             let state = recovery_os::load_state(&recovery_os::state_path());
             let host = recovery_os::host_versions();
-            let today = buttered_dasd::caldate::today();
+            let today = buttered_dasd::caldate::local_today();
             let reads = SystemPanelReads {
                 script: PathBuf::from(session::SCRIPT),
                 running_job,

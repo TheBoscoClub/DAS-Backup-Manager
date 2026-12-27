@@ -2196,7 +2196,7 @@ fn run_recovery_os(action: RecoveryOsAction, json: bool) -> i32 {
             eprintln!("Error: cannot read {}: {e}", config.display());
         })
     };
-    let today = buttered_dasd::caldate::today();
+    let today = buttered_dasd::caldate::local_today();
     match action {
         RecoveryOsAction::HoldDisk { device } => {
             if let Some(why) = hold_disk_json_refusal(json) {

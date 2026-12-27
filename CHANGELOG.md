@@ -260,6 +260,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A recovery drive's age is counted from the host's local date** (bd `DAS-Backup-Manager-eg4j.44`): it was counted from the UTC date, so in the evening west of UTC a drive updated the same day read `1 day`, and in the morning east of UTC it read stale, its upgrade dated after today
+  - An upgrade dated one day ahead is age 0, since the drive's OS may keep a time zone ahead of the host's; two days ahead still reads as a wrong clock. Snapshot expiry keeps to the UTC date as before
+
 - **A recovery-OS session job ends when its script ends** (bd `DAS-Backup-Manager-vrij`): the helper waited for the script's output to close, so a process left behind holding it would have kept the GUI's job open for as long as that process lived
   - Once the script has ended, the job reads on until the output is silent for 1 s, at most 5 s, and logs a warning naming the reason; the outcome is still the script's exit status
   - A cancel asked for after the script ended signals nothing: its process number may already belong to another program

@@ -87,6 +87,19 @@ pub fn today() -> String {
     date_of(secs.div_euclid(86_400))
 }
 
+/// Today on this host's own calendar, for an age shown to the operator and
+/// counted from a date a log wrote in local time (bd
+/// DAS-Backup-Manager-eg4j.44). Expiry keeps to [`today`]. The UTC date when
+/// the C library cannot convert the time.
+pub fn local_today() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| local_datetime(d.as_secs() as i64))
+        .and_then(|t| t.get(..10).map(String::from))
+        .unwrap_or_else(today)
+}
+
 /// The earliest date this code accepts from the system clock. Nothing was
 /// retired before this feature existed, so an earlier reading is a clock
 /// that was never set, or was reset — a dead RTC battery reads 1970.

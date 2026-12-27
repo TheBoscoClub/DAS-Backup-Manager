@@ -1537,7 +1537,7 @@ pub fn get_health_with(
             config,
             &crate::recovery_os::load_state(&crate::recovery_os::state_path()),
             &crate::recovery_os::host_versions,
-            &crate::caldate::today(),
+            &crate::caldate::local_today(),
             &is_mountpoint,
             targets_busy,
         )
