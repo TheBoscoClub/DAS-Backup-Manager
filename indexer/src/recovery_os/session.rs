@@ -18,7 +18,7 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{Config, TargetRole};
 use crate::progress::{self, LogLevel, ProgressCallback};
@@ -36,6 +36,12 @@ const SCRIPT_ENV: [(&str, &str); 3] = [
 
 /// How often a silent script is checked for a cancel.
 const CANCEL_TICK: Duration = Duration::from_millis(250);
+
+/// Once the script has ended, how long its output must be silent before the
+/// job stops waiting for the streams to end, and the most it waits in all.
+/// They stay open only when a process the script left behind inherited them.
+const DRAIN_QUIET: Duration = Duration::from_secs(1);
+const DRAIN_MAX: Duration = Duration::from_secs(5);
 
 /// Human lines the outcome keeps for its summary.
 const LAST_LINES: usize = 12;
@@ -134,10 +140,15 @@ pub trait SessionChild {
     /// `stderr: `, without the `\n` (or `\r\n`). The channel disconnects when
     /// both streams have ended. Handed out once.
     fn lines(&mut self) -> io::Result<mpsc::Receiver<String>>;
+    /// Whether the script itself has ended, whatever still holds its output.
+    /// `true` means it is reaped: its pid must not be signalled any more.
+    fn ended(&mut self) -> io::Result<bool>;
     /// Reap the script. An error reading its output is reported here, after
-    /// the script is reaped.
-    fn wait(&mut self) -> io::Result<ExitStatus>;
+    /// the script is reaped. With `abandon_output`, a stream that has not
+    /// ended is left to its reader instead of being waited for.
+    fn wait(&mut self, abandon_output: bool) -> io::Result<ExitStatus>;
     /// SIGINT to the script's process group, as a terminal's Ctrl-C sends it.
+    /// Never after [`ended`](Self::ended) said `true`.
     fn interrupt(&self) -> io::Result<()>;
 }
 
@@ -232,10 +243,18 @@ impl SessionChild for SystemChild {
             .ok_or_else(|| io::Error::other("the script's lines were already handed out"))
     }
 
-    fn wait(&mut self) -> io::Result<ExitStatus> {
+    fn ended(&mut self) -> io::Result<bool> {
+        Ok(self.child.try_wait()?.is_some())
+    }
+
+    fn wait(&mut self, abandon_output: bool) -> io::Result<ExitStatus> {
         let status = self.child.wait()?;
         let mut failed = None;
         for reader in self.readers.drain(..) {
+            if abandon_output && !reader.is_finished() {
+                // Detached: it ends with the process that holds the stream.
+                continue;
+            }
             match reader.join() {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => failed = Some(e.to_string()),
@@ -258,7 +277,8 @@ impl SessionChild for SystemChild {
         // a pid-only signal let a two-drive run go on to drive 2, exit 0.
         // The script leads its group (`script_command`'s process_group(0)).
         // SAFETY: kill(2) takes plain integers; the child is not reaped yet
-        // (wait() has not returned), so the group id is still the script's.
+        // (neither wait() nor ended() has said so), so the group id is still
+        // the script's.
         if unsafe { libc::kill(-pid, libc::SIGINT) } == 0 {
             Ok(())
         } else {
@@ -425,7 +445,10 @@ fn take_line(line: &str, out: &mut SessionOutcome, progress: &dyn ProgressCallba
 /// logged verbatim and kept for the summary. When a cancel is asked for —
 /// checked on every line, and every 250 ms when none arrives — the script
 /// gets one SIGINT and the job reads on to its end; the job counts as cut
-/// short by the cancel only when the script then does not exit 0. The
+/// short by the cancel only when the script then does not exit 0. A process
+/// the script left behind holding its output does not keep the job open: once
+/// the script has ended, the job reads on until the output is silent for
+/// [`DRAIN_QUIET`], at most [`DRAIN_MAX`], and says so. The
 /// outcome is the script's exit status, never the lines. `Err` only when the request is
 /// refused or the script could not be run or reaped.
 pub fn run_session(
@@ -444,7 +467,7 @@ pub fn run_session(
         Err(e) => {
             // Never leave it running unwatched: stop it and reap it.
             let _ = child.interrupt();
-            let _ = child.wait();
+            let _ = child.wait(false);
             return Err(format!("could not read {}: {e}", script.display()));
         }
     };
@@ -457,11 +480,33 @@ pub fn run_session(
         last_lines: Vec::new(),
     };
     let mut interrupted = false;
+    let mut last_line = Instant::now();
+    let mut ended_at: Option<Instant> = None;
+    let mut abandoned = false;
     loop {
         match rx.recv_timeout(CANCEL_TICK) {
-            Ok(line) => take_line(&line, &mut out, progress),
+            Ok(line) => {
+                take_line(&line, &mut out, progress);
+                last_line = Instant::now();
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        // An error here is `wait`'s to report, when the streams end.
+        if ended_at.is_none() && matches!(child.ended(), Ok(true)) {
+            ended_at = Some(Instant::now());
+        }
+        if let Some(at) = ended_at {
+            if at.max(last_line).elapsed() >= DRAIN_QUIET || at.elapsed() >= DRAIN_MAX {
+                abandoned = true;
+                progress.on_log(
+                    LogLevel::Warning,
+                    "the session script ended, but a process it left behind still holds its output open: not waiting for that process",
+                );
+                break;
+            }
+            // Too late for a cancel: the script's pid is no longer its own.
+            continue;
         }
         if !interrupted && progress::cancel_requested(progress) {
             interrupted = true;
@@ -478,7 +523,7 @@ pub fn run_session(
         }
     }
     let status = child
-        .wait()
+        .wait(abandoned)
         .map_err(|e| format!("{}: {e}", script.display()))?;
     out.exit = status.code();
     out.signal = status.signal();
@@ -667,8 +712,11 @@ pub(crate) mod tests {
         fn lines(&mut self) -> io::Result<mpsc::Receiver<String>> {
             self.inner.lines()
         }
-        fn wait(&mut self) -> io::Result<ExitStatus> {
-            self.inner.wait()
+        fn ended(&mut self) -> io::Result<bool> {
+            self.inner.ended()
+        }
+        fn wait(&mut self, abandon_output: bool) -> io::Result<ExitStatus> {
+            self.inner.wait(abandon_output)
         }
         fn interrupt(&self) -> io::Result<()> {
             self.interrupts.fetch_add(1, Ordering::SeqCst);
@@ -1131,6 +1179,96 @@ exit 0"#,
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
+    /// Runs `body` with a cancel asked for `cancel_after` the first stage,
+    /// and says how long the job took.
+    fn timed_run(body: &str, cancel_after: Option<Duration>) -> TimedRun {
+        let dir = tempfile::tempdir().unwrap();
+        let script = stub_script(dir.path(), body);
+        let sink = CapturingProgress::default();
+        let spawner = CountingSpawner::default();
+        let started = std::time::Instant::now();
+        let out = std::thread::scope(|s| {
+            if let Some(after) = cancel_after {
+                let sink = &sink;
+                s.spawn(move || {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while sink.stages().is_empty() {
+                        assert!(std::time::Instant::now() < deadline, "no stage within 10 s");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    std::thread::sleep(after);
+                    sink.cancel.cancel();
+                });
+            }
+            run_session(
+                &spawner,
+                &script,
+                &two_mirrors_and_a_primary(),
+                &one_drive(),
+                &sink,
+            )
+            .unwrap()
+        });
+        TimedRun {
+            out,
+            took: started.elapsed(),
+            interrupts: spawner.interrupts.load(Ordering::SeqCst),
+            logs: sink.logs.lock().unwrap().clone(),
+        }
+    }
+
+    struct TimedRun {
+        out: SessionOutcome,
+        took: Duration,
+        interrupts: usize,
+        logs: Vec<String>,
+    }
+
+    const LEFT_BEHIND: &str = "still holds its output open";
+
+    #[test]
+    fn a_process_left_holding_the_output_does_not_keep_the_job_open() {
+        let run = timed_run(
+            r#"
+echo "PROGRESS system-recovery-A-2tb wait start"
+sleep 9 &
+echo "last words"
+exit 5"#,
+            // Asked for after the script ended: its pid is no longer ours.
+            Some(Duration::from_millis(600)),
+        );
+        assert!(run.took < Duration::from_secs(6), "took {:?}", run.took);
+        assert_eq!(run.out.exit, Some(5));
+        assert_eq!(run.out.last_lines, ["last words"]);
+        assert_eq!(run.interrupts, 0, "signalled a script that had ended");
+        assert!(run.logs.iter().any(|l| l.contains(LEFT_BEHIND)));
+    }
+
+    #[test]
+    fn a_process_left_talking_into_the_output_does_not_keep_the_job_open() {
+        let run = timed_run(
+            r#"
+(for ((i = 0; i < 90; i++)); do echo "chatter"; sleep 0.1; done) &
+exit 0"#,
+            None,
+        );
+        assert!(run.took < Duration::from_secs(8), "took {:?}", run.took);
+        assert_eq!(run.out.exit, Some(0));
+        assert!(run.logs.iter().any(|l| l.contains(LEFT_BEHIND)));
+    }
+
+    #[test]
+    fn output_that_ends_soon_after_the_script_is_read_to_its_end() {
+        let run = timed_run(
+            r#"
+(sleep 0.5; echo "a late line") &
+exit 0"#,
+            None,
+        );
+        assert_eq!(run.out.last_lines, ["a late line"]);
+        assert!(!run.logs.iter().any(|l| l.contains(LEFT_BEHIND)));
+    }
+
     #[test]
     fn a_result_line_is_logged_at_the_level_its_exit_status_earns() {
         let dir = tempfile::tempdir().unwrap();
@@ -1217,7 +1355,7 @@ exit 7"#,
         cmd.args(["-c", "exec sleep 5"]).process_group(0);
         let mut child = SystemSpawner.spawn(cmd).unwrap();
         child.interrupt().unwrap();
-        let status = child.wait().unwrap();
+        let status = child.wait(false).unwrap();
         assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
         // The same child once reaped: its group is gone, kill says so.
         let err = child.interrupt().unwrap_err();

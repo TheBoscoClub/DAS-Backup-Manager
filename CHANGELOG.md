@@ -257,6 +257,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A recovery-OS session job ends when its script ends** (bd `DAS-Backup-Manager-vrij`): the helper waited for the script's output to close, so a process left behind holding it would have kept the GUI's job open for as long as that process lived
+  - Once the script has ended, the job reads on until the output is silent for 1 s, at most 5 s, and logs a warning naming the reason; the outcome is still the script's exit status
+  - A cancel asked for after the script ended signals nothing: its process number may already belong to another program
+
 - **A recovery drive's boot shows its progress messages, and no longer dumps core over them** (`das-recovery-state-sync.sh` 2.1.2, bd `DAS-Backup-Manager-eg4j.11`): plymouth's client takes at most 254 bytes of text and aborts above 255, and the fixed header alone was over 200, so almost every message aborted it, three or four core dumps a boot; the header is shorter, and a longer text is cut
 
 - **A provision whose live system was started no longer reports it as not booted** (`recovery-os-vm.sh` 2.9.1, bd `DAS-Backup-Manager-eg4j.40`): when its guest agent never answered, the summary's `Live system` row read `not booted`; it now reads `started; its guest agent never answered`
