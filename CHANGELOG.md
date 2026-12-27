@@ -172,6 +172,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A short step of an unattended recovery-drive session no longer costs 10 seconds** (`recovery-os-vm.sh` 2.9.2, bd `DAS-Backup-Manager-xmbl`): each step was first looked at 5 s after its start, and one that printed anything once more 5 s later; the looks now come 0.5, 2 and 5 s after the start, then every 5 s, and the look that finds a step ended also takes the rest of its output
+  - The claim, the guard and `--timeout` are checked before every look, the early ones too; time limits and the wait for a silent agent are unchanged
+
 - **`softprops/action-gh-release` v3.0.4 to v3.1.0** in `release-packages.yml` (Dependabot, #17), pinned to its release commit
 
 - **`forget` and `purge` exit 75 when another job holds the lock** (bd `DAS-Backup-Manager-eg4j.28`): they used to exit 0 with nothing deleted; under `--json` the deferral is now JSON

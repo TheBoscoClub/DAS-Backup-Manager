@@ -1,6 +1,6 @@
 #!/bin/bash
 # recovery-os-vm.sh - update a recovery drive's own OS by booting it in a VM
-# Version: 2.9.1
+# Version: 2.9.2
 # Date: 2026-12-26
 #
 # Each role = "mirror" target (a 2 TB recovery drive) carries a fully
@@ -4349,8 +4349,9 @@ cmd_console_socket() {
 # installed and starts at boot, and never on a "will" record. Each step runs
 # in the recovery OS as a transient systemd unit of its own, so a restart of
 # the agent (pacman upgrading it) or of systemd does not end it; this script
-# looks at its exit status and output every POLL_SECS, and between two looks
-# watches the claim and the guard as an attended session does. Anything
+# looks at its exit status and output soon after its start, then every
+# POLL_SECS (stage_waits), and before each look watches the claim and the
+# guard as an attended session does. Anything
 # unexpected stops the update: the recovery OS is asked to power off
 # (through its agent, and by ACPI until it has; never destroyed), the disk is
 # given back, and the session exits 7 naming the step.
@@ -4477,11 +4478,23 @@ stage_output() {
     OUT_PART=$data
 }
 
+# The waits before a step's first looks, into STAGE_WAITS: a tenth, three
+# tenths and six tenths of POLL_SECS -- one interval in all, so a one-line
+# step is found ended within a second and every look after them falls where it
+# always did. A step that runs on is looked at every POLL_SECS from then on,
+# never faster, so a long one costs the agent what it did before (bd xmbl).
+stage_waits() {
+    mapfile -t STAGE_WAITS < <(LC_ALL=C awk -v p="$POLL_SECS" 'BEGIN { printf "%.3f\n%.3f\n%.3f\n", p * 0.1, p * 0.3, p * 0.6 }')
+}
+
+# How much of a step's output one look takes, in bytes.
+readonly STAGE_CHUNK=65536
+
 # Run step $1 in the recovery OS, $2 seconds at most, as the sh script $3:
 # a transient unit of its own (it outlives a restart of the agent), its
 # output and exit status in /run/das-vm-update. 0 when it ended with 0.
 run_stage() {
-    local stage=$1 limit=$2 n unit dir=/run/das-vm-update b64 runb64 start=$SECONDS last_ok=$SECONDS off=0 rc chunk bytes tmp
+    local stage=$1 limit=$2 n unit dir=/run/das-vm-update b64 runb64 start=$SECONDS last_ok=$SECONDS off=0 rc chunk bytes tmp looks=0
     STAGE_N=$((STAGE_N + 1))
     n=$STAGE_N
     unit="das-vm-update-$n-$stage"
@@ -4503,8 +4516,10 @@ run_stage() {
         return 1
     fi
     tmp="$STATE_DIR/$LABEL.stage.chunk"
+    stage_waits
     while :; do
-        sleep "$POLL_SECS"
+        sleep "${STAGE_WAITS[looks]:-$POLL_SECS}"
+        looks=$((looks + 1))
         if ! watch_tick; then
             stage_failed "$stage" "$UNATTENDED_WHY"
             return 1
@@ -4520,7 +4535,7 @@ run_stage() {
         # pacman's pre-transaction hooks and its first package (2026-10-11,
         # drive A: its initramfs already removed, nothing yet installed).
         answered=false
-        if guest_sh 30 "r=; if [ -e $dir/$n.rc ]; then r=\$(cat $dir/$n.rc); fi; printf 'rc=%s\\n' \"\$r\"; tail -c +$((off + 1)) $dir/$n.out 2>/dev/null | head -c 65536 | base64 -w0; echo" &&
+        if guest_sh 30 "r=; if [ -e $dir/$n.rc ]; then r=\$(cat $dir/$n.rc); fi; printf 'rc=%s\\n' \"\$r\"; tail -c +$((off + 1)) $dir/$n.out 2>/dev/null | head -c $STAGE_CHUNK | base64 -w0; echo" &&
             [[ "$GSH_RC" == 0 && "$GSH_OUT" == rc=* ]]; then
             rc=${GSH_OUT%%$'\n'*}
             rc=${rc#rc=}
@@ -4542,6 +4557,7 @@ run_stage() {
         fi
         if [[ "$answered" == true ]]; then
             last_ok=$SECONDS
+            bytes=0
             if [[ -n "$chunk" ]]; then
                 bytes=$(wc -c <"$tmp")
                 off=$((off + bytes))
@@ -4551,8 +4567,11 @@ run_stage() {
                 )"
                 OUT_PART=${OUT_PART%x}
                 rm -f -- "${tmp:?}"
-            elif [[ -n "$rc" ]]; then
-                # Ended, and all it printed has been read.
+            fi
+            # The status was read before the output, so a look that did not
+            # fill up has read all an ended step printed; a full one may have
+            # left some, and the next look takes it.
+            if [[ -n "$rc" ]] && ((bytes < STAGE_CHUNK)); then
                 [[ -z "$OUT_PART" ]] || stage_output "$stage" $'\n'
                 if [[ "$rc" == 0 ]]; then
                     progress "$stage" ok "${OUT_LAST:+$OUT_LAST}"

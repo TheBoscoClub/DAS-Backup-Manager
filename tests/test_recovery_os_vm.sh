@@ -838,6 +838,10 @@ case "$cmd" in
                     printf '%s' "$b64" | base64 -d >"$STUB/stage.$stage.sh" 2>/dev/null || :
                     echo 0 >"$S/ge/probes.$k"
                     if [[ -f "$STUB/stage.$stage.launch_fails" ]]; then rc=1 out="Failed to start transient service unit"; fi
+                    # What goes wrong as the step starts: found at the next look.
+                    [[ ! -f "$STUB/stage.$stage.powers_off" ]] || touch "$S/ge/then_off"
+                    [[ ! -f "$STUB/stage.$stage.breaks_guard" ]] || echo "no report line" >>"$(cat "$S/guard_port")"
+                    [[ ! -f "$STUB/stage.$stage.kills_holder" ]] || kill -KILL "$(tail -n 1 "$STUB/holder.pids")"
                     case "$stage" in
                         guard-lift) echo lifted >"$S/guest.mode" ;;
                         guard-engage) echo engaged >"$S/guest.mode" ;;
@@ -902,6 +906,7 @@ case "$cmd" in
             guest-exec-status)
                 pid=$(jq -r '.arguments.pid' <<<"$json")
                 cat "$S/ge/$pid.json" 2>/dev/null || { echo "error: internal error: Invalid parameter 'pid'" >&2; exit 1; }
+                if [[ -f "$S/ge/then_off" ]]; then rm -f "$S/ge/then_off"; printf 'shut off\n' >"$S/states"; fi
                 ;;
             *) echo "UNEXPECTED agent $what" >>"$STUB/forbidden"; exit 99 ;;
         esac
@@ -5667,6 +5672,78 @@ echo 3 >"$S/stage.upgrade.polls"
 run_driver session A --unattended
 check "probe garbage, then a real status 3: exit 7" "$RC" "7"
 has "probe garbage, then a real status 3: that status" "$OUT" "PROGRESS system-recovery-A-2tb upgrade fail exit status 3"
+
+echo "--- a step's looks: soon at first, then every interval (bd xmbl)"
+# The driver's own waits, by step, in place of the time they take: a sleep
+# that logs what the driver asked for and hardly sleeps. Every other sleep (a
+# stub's, the driver's 0.x s ones) is the real one.
+log_waits() {
+    cat >"$T/bin/sleep" <<'SLEEP'
+#!/bin/bash
+if [[ "$1" != 0.? && -s "$STUB/stages.log" && "$(tr '\0' '\n' <"/proc/$PPID/cmdline" | sed -n 2p)" == */recovery-os-vm.sh ]]; then
+    printf '%s %s %s\n' "$(tail -n 1 "$STUB/stages.log")" "$1" "$(grep -c domstate "$STUB/virsh.calls")" >>"$STUB/waits"
+    exec /usr/bin/sleep 0.02
+fi
+exec /usr/bin/sleep "$@"
+SLEEP
+    chmod +x "$T/bin/sleep"
+}
+waits_of() { awk -v s="$1" '$1 == s { printf "%s ", $2 }' "$S/waits"; }
+unattended_fixture
+log_waits
+for step in $STEPS; do echo 1 >"$S/stage.$step.polls"; done
+echo 9 >"$S/stage.keyrings.polls"
+: >"$S/stage.keyrings.out"
+echo 9 >"$S/stage.upgrade.polls"
+POLL=5 run_driver session A --unattended
+check "short and long steps: exit 0" "$RC" "0"
+check "a step over at the first look: one short wait, its output read with its end" "$(waits_of snapshot)" "0.500 "
+has "a step over at the first look: its output" "$OUT" "OUTPUT system-recovery-A-2tb snapshot did snapshot"
+has "a step over at the first look: its last line in its end" "$OUT" "PROGRESS system-recovery-A-2tb snapshot ok did snapshot"
+check "a long step: the waits grow to the interval, on its beat, and stay there" "$(waits_of upgrade)" "0.500 1.500 3.000 5 5 5 5 5 5 "
+check "a long step that prints nothing: the same" "$(waits_of keyrings)" "0.500 1.500 3.000 5 5 5 5 5 5 "
+# The claim, the guard and the domain's state are looked at after every wait, a short one too.
+check "every wait is followed by a look at the domain before the next" \
+    "$(awk '$1 == "upgrade" { if (seen && $3 <= last) bad++; seen = 1; last = $3 } END { print bad + 0 }' "$S/waits")" "0"
+# More than one probe carries (64 KiB): a step that has ended is read to its end.
+unattended_fixture
+log_waits
+echo 1 >"$S/stage.snapshot.polls"
+{ for ((i = 0; i < 1400; i++)); do printf 'line %04d %s\n' "$i" "........................................"; done; echo "the very last line"; } >"$S/stage.snapshot.out"
+POLL=5 run_driver session A --unattended
+check "over at the first look with more than a probe carries: exit 0" "$RC" "0"
+has "over at the first look with more than a probe carries: read to its end" "$OUT" "PROGRESS system-recovery-A-2tb snapshot ok the very last line"
+check "over at the first look with more than a probe carries: every line" "$(grep -c '^OUTPUT system-recovery-A-2tb snapshot line ' <<<"$OUT")" "1400"
+# The refusing direction, inside the short waits: a recovery OS that powers
+# off, a guard that fails, a claim lost -- each found at the first look.
+unattended_fixture
+log_waits
+touch "$S/stage.snapshot.hangs" "$S/stage.snapshot.powers_off"
+POLL=5 run_driver session A --unattended
+check "powered off during the first short wait: exit 7" "$RC" "7"
+has "powered off during the first short wait: said" "$OUT" "PROGRESS system-recovery-A-2tb snapshot fail the recovery OS powered off by itself"
+check "powered off during the first short wait: seen at the first look" "$(waits_of snapshot)" "0.500 "
+unattended_fixture may
+log_waits
+touch "$S/stage.snapshot.hangs" "$S/stage.snapshot.breaks_guard"
+printf 'shut off\n' >"$S/states.after_shutdown"
+POLL=5 run_driver session A --unattended
+check "the guard fails during the first short wait, may: exit 6" "$RC" "6"
+has "the guard fails during the first short wait: the step stopped" "$OUT" "PROGRESS system-recovery-A-2tb snapshot fail the session guard did not confirm"
+unattended_fixture
+log_waits
+touch "$S/stage.snapshot.kills_holder"
+echo 1 >"$S/stage.snapshot.polls"
+POLL=5 run_driver session A --unattended
+check "the claim lost during the first short wait: claimed again (exit 5)" "$RC" "5"
+check "the claim lost during the first short wait: seen before the step's end" \
+    "$([[ "$OUT" == *"claiming it again"*"snapshot ok"* ]] && echo yes || echo no)" "yes"
+# An agent gone silent: the step ends after the same grace, on the clock.
+unattended_fixture
+echo 999 >"$S/stage.snapshot.probe_garbage"
+DAS_RECOVERY_VM_AGENT_GRACE_SECS=2 POLL=1 run_driver session A --unattended
+check "no readable answer, growing waits: exit 7 after the grace" "$RC" "7"
+matches "no readable answer, growing waits: never before it" "$OUT" "snapshot fail no readable answer about it for 0h 00m 0[2-9]s"
 
 echo "--- the unit around a session: never one cachyos-sentinel would run again (01ne)"
 fixture
