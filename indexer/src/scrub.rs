@@ -3468,7 +3468,9 @@ fn btrfs_scrub_args(
 /// Run a scrub of `mount_point` in the foreground, resuming an interrupted pass
 /// when one exists and otherwise starting fresh.
 ///
-/// The resume-or-start decision is [`decide_scrub_start_mode`]. On the resume
+/// The resume-or-start decision is [`decide_scrub_start_mode`]; a resume that
+/// would not pay a scrub owed is a fresh start
+/// ([`afresh_if_resume_pays_nothing`]). On the resume
 /// path, if the kernel turns out to have no resumable state after all, this
 /// falls back to `btrfs scrub start -B -f` — the pre-resume behaviour, which
 /// clears a genuinely stale aborted record. The exit status is logged but never

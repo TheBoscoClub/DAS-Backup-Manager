@@ -1155,7 +1155,8 @@ on is a split brain and is refused, as is one whose record cannot be read;
 every member present again mounts normally and the record says a scrub is
 owed
 .RB ( SCRUB\-OWED )
-until a completed scrub begun after the rejoin clears it;
+until a completed scrub begun once every member is back clears it (one
+interrupted before that is started over, not resumed);
 a job that persists nothing derived from the target's contents (restore
 file, restore snapshot, browse, the GUI's restores, the doctor) is given a
 split\-brain member read\-only instead
