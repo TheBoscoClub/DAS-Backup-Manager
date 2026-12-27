@@ -172,6 +172,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A short step of an unattended recovery-drive session no longer costs 10 seconds** (`recovery-os-vm.sh` 2.9.2, bd `DAS-Backup-Manager-xmbl`): each step was first looked at 5 s after its start, and one that printed anything once more 5 s later; the looks now come 0.5, 2 and 5 s after the start, then every 5 s, and the look that finds a step ended also takes the rest of its output
+  - The claim, the guard and `--timeout` are checked before every look, the early ones too; time limits and the wait for a silent agent are unchanged
+
 - **`softprops/action-gh-release` v3.0.4 to v3.1.0** in `release-packages.yml` (Dependabot, #17), pinned to its release commit
 
 - **`forget` and `purge` exit 75 when another job holds the lock** (bd `DAS-Backup-Manager-eg4j.28`): they used to exit 0 with nothing deleted; under `--json` the deferral is now JSON
@@ -271,6 +274,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A mount that would not unmount was reported as "held by another program"; it now reads "not taken down". What is mounted, unmounted or refused is unchanged
 
 - **A recovery drive's boot shows its progress messages, and no longer dumps core over them** (`das-recovery-state-sync.sh` 2.1.2, bd `DAS-Backup-Manager-eg4j.11`): plymouth's client takes at most 254 bytes of text and aborts above 255, and the fixed header alone was over 200, so almost every message aborted it, three or four core dumps a boot; the header is shorter, and a longer text is cut
+
+- **A recovery-drive session refused because of the other drive's kept session names that session** (`recovery-os-vm.sh` 2.9.2, bd `DAS-Backup-Manager-56lh`): after a two-drive run that left both sessions, with the holder the lock's record names since killed, `session-end`, `session`, `--wait-lock` and `status` said the lock was held by the process that was gone; they now name the session whose holder has it, and the refusal says to end that one first
+
+- **A recovery-OS session test no longer fails on a loaded machine** (tests only, bd `DAS-Backup-Manager-4haj`): the stub guest powered off some looks after it was asked, so with slow looks the power-off grace passed first and the session was kept, exit 3 for the 6 expected; it now goes off when asked, and a case with looks of 4 s holds that
 
 - **A provision whose live system was started no longer reports it as not booted** (`recovery-os-vm.sh` 2.9.1, bd `DAS-Backup-Manager-eg4j.40`): when its guest agent never answered, the summary's `Live system` row read `not booted`; it now reads `started; its guest agent never answered`
 

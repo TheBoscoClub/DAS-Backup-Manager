@@ -552,6 +552,8 @@ case "$cmd" in
     domstate)
         [[ -f "$S/defined" ]] || nodomain
         if [[ -f "$S/domstate_fail" ]]; then echo "error: failed to connect to the hypervisor" >&2; exit 1; fi
+        # A loaded host: each look at the running guest takes that many seconds.
+        if [[ -f "$S/domstate_takes" && -f "$S/resumed" ]]; then sleep "$(cat "$S/domstate_takes")"; fi
         if [[ -f "$S/started" ]]; then
             # What the lock's record says while the session runs.
             line=$(head -n 1 "$DAS_RECOVERY_VM_TEST_ROOT/run/das-maintenance.lock")
@@ -732,6 +734,12 @@ case "$cmd" in
         elif [[ -f "$S/shutdown_takes" ]]; then
             # A slow power-off: the domain reads off that many seconds later.
             (sleep "$(cat "$S/shutdown_takes")" && printf 'shut off\n' >"$S/states") >/dev/null 2>&1 &
+        elif [[ "$(tail -n 1 "$S/states")" == "shut off" ]]; then
+            # A guest that ends by itself goes at once when asked: not some
+            # looks later, which on a loaded host is past the driver's grace,
+            # a kept session (exit 3) for the end the test expects (bd 4haj).
+            # One whose states never end ignores the request.
+            printf 'shut off\n' >"$S/states"
         fi
         echo "Domain 'recovery-os-updater' is being shutdown"
         ;;
@@ -830,6 +838,10 @@ case "$cmd" in
                     printf '%s' "$b64" | base64 -d >"$STUB/stage.$stage.sh" 2>/dev/null || :
                     echo 0 >"$S/ge/probes.$k"
                     if [[ -f "$STUB/stage.$stage.launch_fails" ]]; then rc=1 out="Failed to start transient service unit"; fi
+                    # What goes wrong as the step starts: found at the next look.
+                    [[ ! -f "$STUB/stage.$stage.powers_off" ]] || touch "$S/ge/then_off"
+                    [[ ! -f "$STUB/stage.$stage.breaks_guard" ]] || echo "no report line" >>"$(cat "$S/guard_port")"
+                    [[ ! -f "$STUB/stage.$stage.kills_holder" ]] || kill -KILL "$(tail -n 1 "$STUB/holder.pids")"
                     case "$stage" in
                         guard-lift) echo lifted >"$S/guest.mode" ;;
                         guard-engage) echo engaged >"$S/guest.mode" ;;
@@ -894,6 +906,7 @@ case "$cmd" in
             guest-exec-status)
                 pid=$(jq -r '.arguments.pid' <<<"$json")
                 cat "$S/ge/$pid.json" 2>/dev/null || { echo "error: internal error: Invalid parameter 'pid'" >&2; exit 1; }
+                if [[ -f "$S/ge/then_off" ]]; then rm -f "$S/ge/then_off"; printf 'shut off\n' >"$S/states"; fi
                 ;;
             *) echo "UNEXPECTED agent $what" >>"$STUB/forbidden"; exit 99 ;;
         esac
@@ -1249,10 +1262,9 @@ STUB
 
 driver_env() {
     # GUARD_SECS=default: the knob left unset, so the driver's own default runs.
-    # GRACE 3, not 1: the driver's power-off deadline is whole seconds
-    # (SECONDS), so a 1 s grace can expire within a fraction of a second,
-    # and a loaded CI runner then keeps a session the test expects ended
-    # (exit 3 for 6, 2026-10-12). A test that wants the expiry sets GRACE.
+    # GRACE: how long a guest that ignores the shutdown request is waited for.
+    # No other test depends on it: a stub guest that obeys is off at the first
+    # look after the request, however long that look takes (bd 4haj).
     local guard=(DAS_RECOVERY_VM_GUARD_SECS="${GUARD_SECS:-2}")
     if [[ "${GUARD_SECS:-}" == default ]]; then guard=(); fi
     env -u DAS_RECOVERY_OS_STATE -u DAS_RECOVERY_VM_GUARD_SECS ${OS_STATE:+DAS_RECOVERY_OS_STATE="$OS_STATE"} \
@@ -3861,6 +3873,16 @@ write_state 3 "$(record_json system-recovery-A-2tb may)"
 run_driver session A
 check "a heartbeat with another digest, may: exit 6" "$RC" "6"
 has "a heartbeat with another digest, may: said" "$OUT" "a report line that is no report: 'das-vm-guard engaged 4 masks sha256:0000000000000000 seq 2"
+# The same on a host so loaded that every look takes 4 s (bd 4haj): a guest
+# that powers off when asked is off at the first look after the request, so
+# the grace -- whole seconds -- never decides which exit this is.
+fixture
+write_state 3 "$(record_json system-recovery-A-2tb may)"
+{ line "$ENG4"; line "das-vm-guard engaged 4 masks sha256:0000000000000000" "$BOOT_A" 2; } >"$S/guard_reply"
+echo 4 >"$S/domstate_takes"
+run_driver session A
+check "a heartbeat with another digest, on a loaded host: exit 6" "$RC" "6"
+has "a heartbeat with another digest, on a loaded host: off when asked" "$OUT" "the recovery OS shut down on request"
 # Lines of a boot that never arrived: noted, never a failure.
 fixture
 write_state 3 "$(record_json system-recovery-A-2tb may)"
@@ -5443,6 +5465,60 @@ check "kept pair, B first, then A: exit 0" "$RC" "0"
 check "kept pair, B first, then A: lock free" "$(lock_state)" "free"
 check "kept pair, B first, then A: the record is empty" "$(file "$LOCK")" ""
 
+# bd 56lh: both kept, and the holder the record names is killed (out of
+# memory, say). The other drive's holder keeps the lock, so ending the first
+# must refuse -- naming the session to end, not the process that is gone.
+unattended_fixture
+touch "$S/stage.egress.hangs"
+# shellcheck disable=SC2016 # expanded by run_interrupted's eval, at the signal
+BEFORE_SIG='for ((k = 0; k < 400; k++)); do [[ "$(grep -c . "$S/stages.log" 2>/dev/null)" -ge 2 ]] && break; sleep 0.05; done' \
+    run_interrupted session A B --unattended --mode parallel
+check "kept pair, A's holder killed: precondition, the run exits 3" "$RC" "3"
+pid_a="$(holder_pid A)"
+pid_b="$(holder_pid B)"
+run_driver status
+has "kept pair, both holders live: status gives the record as it is" "$OUT" \
+    "Maintenance lock  held by: recovery-os VM session system-recovery-A-2tb pid $pid_a"$'\n'
+kill -KILL "$pid_a"
+for ((i = 0; i < 200; i++)); do [[ "$(alive "$pid_a")" == gone ]] && break; sleep 0.05; done
+printf 'shut off\n' >"$S/states"
+printf 'shut off\n' >"$S/domB/states"
+run_driver status
+has "kept pair, A's holder killed: status names the session that holds the lock" "$OUT" \
+    "Maintenance lock  held by: recovery-os VM session system-recovery-B-2tb pid $pid_b (its record names 'recovery-os VM session system-recovery-A-2tb pid $pid_a', which does not hold it)"
+run_driver session-end A
+check "kept pair, A's holder killed, A ended first: refused" "$RC" "1"
+has "kept pair, A's holder killed, A ended first: names the session to end" "$OUT" \
+    "is held by: recovery-os VM session system-recovery-B-2tb pid $pid_b"
+has "kept pair, A's holder killed, A ended first: and how" "$OUT" "recovery-os-vm.sh session-end system-recovery-B-2tb"
+check "kept pair, A's holder killed, A ended first: B's holder untouched" "$(alive "$pid_b")" "alive"
+check "kept pair, A's holder killed, A ended first: the lock still held" "$(lock_state)" "held"
+lacks "kept pair, A's holder killed, A ended first: nothing detached" "$(events)" "virsh detach"
+run_driver session-end B
+check "kept pair, A's holder killed, B ended: exit 0" "$RC" "0"
+check "kept pair, A's holder killed, B ended: lock free" "$(lock_state)" "free"
+run_driver session-end A
+check "kept pair, A's holder killed, then A: ended" "$((RC == 0 || RC == 5))" "1"
+has "kept pair, A's holder killed, then A: given back" "$(events)" "virsh detach"
+
+# A live holder WITHOUT the lock open is never named for it: another job
+# holds the lock, its record says who, dead pid or not.
+fixture
+setsid env STUB="$S" REAL_FLOCK="$REAL_FLOCK" DAS_RECOVERY_VM_TEST_ROOT="$T" \
+    "$T/bin/btrdasd" recovery-os hold-disk --device "$DISK_B" </dev/null >"$S/stray.out" 2>&1 &
+stray=$!
+for ((i = 0; i < 200; i++)); do grep -q '^held ' "$S/stray.out" 2>/dev/null && break; sleep 0.05; done
+mkdir -p "$STATE"
+printf '%s\n%s\n' "$stray" "$DISK_B" >"$STATE/system-recovery-B-2tb.holder"
+start_blocker
+printf 'backup-run.sh pid 999999999\n' >"$LOCK"
+run_driver status
+has "a holder without the lock: status gives the record as it is" "$OUT" "Maintenance lock  held by: backup-run.sh pid 999999999"$'\n'
+stop_blocker
+kill -TERM "$stray" 2>/dev/null || :
+wait "$stray" 2>/dev/null || :
+rm -f "${STATE:?}/system-recovery-B-2tb.holder"
+
 # ...but only a holder that has the lock open is handed the record: a live
 # holder without it (started by hand, or left behind by a run whose lock went
 # with it) holds nothing, and naming it would name the wrong process.
@@ -5650,6 +5726,78 @@ echo 3 >"$S/stage.upgrade.polls"
 run_driver session A --unattended
 check "probe garbage, then a real status 3: exit 7" "$RC" "7"
 has "probe garbage, then a real status 3: that status" "$OUT" "PROGRESS system-recovery-A-2tb upgrade fail exit status 3"
+
+echo "--- a step's looks: soon at first, then every interval (bd xmbl)"
+# The driver's own waits, by step, in place of the time they take: a sleep
+# that logs what the driver asked for and hardly sleeps. Every other sleep (a
+# stub's, the driver's 0.x s ones) is the real one.
+log_waits() {
+    cat >"$T/bin/sleep" <<'SLEEP'
+#!/bin/bash
+if [[ "$1" != 0.? && -s "$STUB/stages.log" && "$(tr '\0' '\n' <"/proc/$PPID/cmdline" | sed -n 2p)" == */recovery-os-vm.sh ]]; then
+    printf '%s %s %s\n' "$(tail -n 1 "$STUB/stages.log")" "$1" "$(grep -c domstate "$STUB/virsh.calls")" >>"$STUB/waits"
+    exec /usr/bin/sleep 0.02
+fi
+exec /usr/bin/sleep "$@"
+SLEEP
+    chmod +x "$T/bin/sleep"
+}
+waits_of() { awk -v s="$1" '$1 == s { printf "%s ", $2 }' "$S/waits"; }
+unattended_fixture
+log_waits
+for step in $STEPS; do echo 1 >"$S/stage.$step.polls"; done
+echo 9 >"$S/stage.keyrings.polls"
+: >"$S/stage.keyrings.out"
+echo 9 >"$S/stage.upgrade.polls"
+POLL=5 run_driver session A --unattended
+check "short and long steps: exit 0" "$RC" "0"
+check "a step over at the first look: one short wait, its output read with its end" "$(waits_of snapshot)" "0.500 "
+has "a step over at the first look: its output" "$OUT" "OUTPUT system-recovery-A-2tb snapshot did snapshot"
+has "a step over at the first look: its last line in its end" "$OUT" "PROGRESS system-recovery-A-2tb snapshot ok did snapshot"
+check "a long step: the waits grow to the interval, on its beat, and stay there" "$(waits_of upgrade)" "0.500 1.500 3.000 5 5 5 5 5 5 "
+check "a long step that prints nothing: the same" "$(waits_of keyrings)" "0.500 1.500 3.000 5 5 5 5 5 5 "
+# The claim, the guard and the domain's state are looked at after every wait, a short one too.
+check "every wait is followed by a look at the domain before the next" \
+    "$(awk '$1 == "upgrade" { if (seen && $3 <= last) bad++; seen = 1; last = $3 } END { print bad + 0 }' "$S/waits")" "0"
+# More than one probe carries (64 KiB): a step that has ended is read to its end.
+unattended_fixture
+log_waits
+echo 1 >"$S/stage.snapshot.polls"
+{ for ((i = 0; i < 1400; i++)); do printf 'line %04d %s\n' "$i" "........................................"; done; echo "the very last line"; } >"$S/stage.snapshot.out"
+POLL=5 run_driver session A --unattended
+check "over at the first look with more than a probe carries: exit 0" "$RC" "0"
+has "over at the first look with more than a probe carries: read to its end" "$OUT" "PROGRESS system-recovery-A-2tb snapshot ok the very last line"
+check "over at the first look with more than a probe carries: every line" "$(grep -c '^OUTPUT system-recovery-A-2tb snapshot line ' <<<"$OUT")" "1400"
+# The refusing direction, inside the short waits: a recovery OS that powers
+# off, a guard that fails, a claim lost -- each found at the first look.
+unattended_fixture
+log_waits
+touch "$S/stage.snapshot.hangs" "$S/stage.snapshot.powers_off"
+POLL=5 run_driver session A --unattended
+check "powered off during the first short wait: exit 7" "$RC" "7"
+has "powered off during the first short wait: said" "$OUT" "PROGRESS system-recovery-A-2tb snapshot fail the recovery OS powered off by itself"
+check "powered off during the first short wait: seen at the first look" "$(waits_of snapshot)" "0.500 "
+unattended_fixture may
+log_waits
+touch "$S/stage.snapshot.hangs" "$S/stage.snapshot.breaks_guard"
+printf 'shut off\n' >"$S/states.after_shutdown"
+POLL=5 run_driver session A --unattended
+check "the guard fails during the first short wait, may: exit 6" "$RC" "6"
+has "the guard fails during the first short wait: the step stopped" "$OUT" "PROGRESS system-recovery-A-2tb snapshot fail the session guard did not confirm"
+unattended_fixture
+log_waits
+touch "$S/stage.snapshot.kills_holder"
+echo 1 >"$S/stage.snapshot.polls"
+POLL=5 run_driver session A --unattended
+check "the claim lost during the first short wait: claimed again (exit 5)" "$RC" "5"
+check "the claim lost during the first short wait: seen before the step's end" \
+    "$([[ "$OUT" == *"claiming it again"*"snapshot ok"* ]] && echo yes || echo no)" "yes"
+# An agent gone silent: the step ends after the same grace, on the clock.
+unattended_fixture
+echo 999 >"$S/stage.snapshot.probe_garbage"
+DAS_RECOVERY_VM_AGENT_GRACE_SECS=2 POLL=1 run_driver session A --unattended
+check "no readable answer, growing waits: exit 7 after the grace" "$RC" "7"
+matches "no readable answer, growing waits: never before it" "$OUT" "snapshot fail no readable answer about it for 0h 00m 0[2-9]s"
 
 echo "--- the unit around a session: never one cachyos-sentinel would run again (01ne)"
 fixture
