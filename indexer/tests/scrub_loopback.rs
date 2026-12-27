@@ -526,9 +526,7 @@ fn loopback_full_pass_then_forced_recovery_from_aborted_record() {
         );
         match scrub::decide_scrub_start_mode(&rig.uuid, mnt.to_str().unwrap()) {
             ScrubStartMode::Resume { reason } => println!("  decision: RESUME — {reason}"),
-            ScrubStartMode::Normal => {
-                panic!("aborted record with nothing running must resume")
-            }
+            other => panic!("aborted record with nothing running must resume, not {other:?}"),
         }
     });
 
@@ -678,7 +676,7 @@ fn interrupted_scrub_resumes_across_unmount() {
     //      picked up the remainder rather than re-doing the whole filesystem
     match scrub::decide_scrub_start_mode(&rig.uuid, &mnt) {
         ScrubStartMode::Resume { .. } => println!("  decision: RESUME (correct)"),
-        ScrubStartMode::Normal => panic!("a genuine interrupted scrub must resume"),
+        other => panic!("a genuine interrupted scrub must resume, not {other:?}"),
     }
     must("btrfs", &["scrub", "resume", "-B", &mnt]);
 
@@ -764,9 +762,7 @@ fn live_scrub_is_never_force_restarted() {
     rig.forge_aborted_record(1_700_000_000);
     match scrub::decide_scrub_start_mode(&rig.uuid, &mnt) {
         ScrubStartMode::Normal => println!("  decision: NORMAL (correct — a scrub is running)"),
-        ScrubStartMode::Resume { reason } => {
-            panic!("must not resume over a running scrub, but chose to: {reason}")
-        }
+        other => panic!("must not resume over a running scrub, but chose {other:?}"),
     }
 
     // And confirm why that matters: btrfs itself refuses a plain start here.

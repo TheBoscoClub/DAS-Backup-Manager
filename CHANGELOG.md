@@ -260,6 +260,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The scrub owed after a RAID-1 drive comes back is paid by the first pass that finishes** (bd `DAS-Backup-Manager-su1b.38`): a pass interrupted before the drive returned was resumed, ran to its end and paid nothing, without saying so, and the warning stayed until the next monthly pass; such a pass is now started over and the log says why
+  - A pass whose own mount is the rejoin pays too: it was refused when it began in the same second
+
 - **A scrub paused from the GUI names the user who paused it** (bd `DAS-Backup-Manager-su1b.28`): the record, and the tooltip built from it, gave the caller's D-Bus address (`:1.234`), which names nobody; it now gives the user name, else the uid, as `btrdasd scrub pause` does through sudo
 
 - **A recovery drive's age is counted from the host's local date** (bd `DAS-Backup-Manager-eg4j.44`): it was counted from the UTC date, so in the evening west of UTC a drive updated the same day read `1 day`, and in the morning east of UTC it read stale, its upgrade dated after today

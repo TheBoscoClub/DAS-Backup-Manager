@@ -2253,6 +2253,37 @@ pub enum ScrubStartMode {
     /// back to a fresh `start -B -f`, which is what this branch did before
     /// resume-awareness and still clears a genuinely stale record.
     Resume { reason: String },
+    /// `btrfs scrub start -B -f`: an interrupted pass is there to resume, but
+    /// it began before a RAID-1 member came back, so resuming it would not pay
+    /// the scrub owed (bd DAS-Backup-Manager-su1b.38).
+    Afresh { reason: String },
+}
+
+/// `mode`, with a resume that would skip what the scrub owed on
+/// `mount_point` must read turned into a fresh start. `first_started` is the
+/// interrupted record's original start.
+fn afresh_if_resume_pays_nothing(
+    mode: ScrubStartMode,
+    record_dir: &Path,
+    mount_point: &str,
+    fsuuid: &str,
+    first_started: i64,
+) -> ScrubStartMode {
+    let ScrubStartMode::Resume { .. } = mode else {
+        return mode;
+    };
+    match crate::raid_guard::resume_misses_rejoin(record_dir, mount_point, fsuuid, first_started) {
+        None => mode,
+        Some(rejoined) => ScrubStartMode::Afresh {
+            reason: format!(
+                "the interrupted scrub of {fsuuid} began before every RAID-1 member was \
+                 present again ({}): a scrub is owed, and only one that reads everything \
+                 since then pays it",
+                crate::caldate::local_datetime(rejoined)
+                    .unwrap_or_else(|| format!("epoch {rejoined}"))
+            ),
+        },
+    }
 }
 
 /// Decide whether this filesystem's next scrub should resume or start fresh.
@@ -3449,7 +3480,13 @@ fn run_btrfs_scrub(
     progress: &dyn ProgressCallback,
     claimed: &dyn Fn() -> bool,
 ) -> ScrubRunOutcome {
-    let mode = decide_scrub_start_mode(fsuuid, mount_point);
+    let mode = afresh_if_resume_pays_nothing(
+        decide_scrub_start_mode(fsuuid, mount_point),
+        &crate::raid_guard::record_dir(),
+        mount_point,
+        fsuuid,
+        read_scrub_status(fsuuid).map_or(0, |r| r.t_start()),
+    );
     run_btrfs_scrub_with(
         mode,
         &choose_scrub_io_class(Path::new(SYSFS_ROOT), fsuuid),
@@ -3478,6 +3515,14 @@ fn run_btrfs_scrub_with(
             class,
             mount_point,
         )),
+        ScrubStartMode::Afresh { reason } => {
+            progress.on_log(LogLevel::Info, &format!("Starting a fresh scrub: {reason}"));
+            run(&btrfs_scrub_args(
+                ScrubInvocation::ForcedStart,
+                class,
+                mount_point,
+            ))
+        }
         ScrubStartMode::Resume { reason } => {
             progress.on_log(
                 LogLevel::Info,
@@ -6077,6 +6122,44 @@ mod tests {
         );
         assert!(matches!(outcome, ScrubRunOutcome::Launched(Ok(()))));
         assert_eq!(calls, vec![argv(ScrubInvocation::Start)]);
+    }
+
+    /// bd DAS-Backup-Manager-su1b.38: with a scrub owed since a rejoin, an
+    /// interrupted pass begun before it is started over (`-f`), one begun
+    /// after it is resumed, and so is one where nothing is owed.
+    #[test]
+    fn a_resume_that_would_not_pay_the_scrub_owed_is_a_fresh_start() {
+        use crate::raid_guard::{PeriodMember, Record, State, primary_path, write_copy};
+        const FS: &str = "5eed0042-0000-4000-8000-000000000042";
+        let records = tempfile::TempDir::new().unwrap();
+        let mount = tempfile::TempDir::new().unwrap();
+        let ran = |first_started| {
+            let mode = afresh_if_resume_pays_nothing(
+                ScrubStartMode::Resume { reason: "r".into() },
+                records.path(),
+                mount.path().to_str().unwrap(),
+                FS,
+                first_started,
+            );
+            drive_scrub(mode, vec![ScrubRunOutcome::Launched(Ok(()))]).1
+        };
+        assert_eq!(ran(100), vec![argv(ScrubInvocation::Resume)], "no debt");
+        let owed = Record {
+            fsid: FS.into(),
+            state: State::ScrubOwed,
+            members: vec![PeriodMember {
+                devid: 1,
+                dev_uuid: "5eed0043-0000-4000-8000-000000000043".into(),
+                generation: 9,
+            }],
+            since: 100,
+            last: 200,
+            rejoined: Some(300),
+            rejected: Vec::new(),
+        };
+        write_copy(&primary_path(records.path(), FS), &owed, true).unwrap();
+        assert_eq!(ran(299), vec![argv(ScrubInvocation::ForcedStart)]);
+        assert_eq!(ran(300), vec![argv(ScrubInvocation::Resume)]);
     }
 
     #[test]

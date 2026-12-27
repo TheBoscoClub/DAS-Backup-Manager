@@ -940,10 +940,32 @@ pub fn rejoin(primary: &Copy, witness: &Copy, now: i64) -> Rejoin {
 }
 
 /// Whether a scrub that began at `scrub_started` and completed with nothing
-/// uncorrectable pays the debt in `record`: only a scrub begun after every
-/// member was present again.
+/// uncorrectable pays the debt in `record`: only a scrub begun once every
+/// member was present again. The rejoin's own second counts: a pass mounts
+/// (the rejoin) before it scrubs (bd DAS-Backup-Manager-su1b.38).
 pub fn scrub_clears(record: &Record, scrub_started: i64) -> bool {
-    record.state == State::ScrubOwed && record.rejoined.is_some_and(|r| scrub_started > r)
+    record.state == State::ScrubOwed && record.rejoined.is_some_and(|r| scrub_started >= r)
+}
+
+/// The rejoin a scrub begun at `first_started` came too early for, when the
+/// filesystem mounted at `mount` owes one: resumed, it would skip what it had
+/// read before the rejoin and pay nothing (bd DAS-Backup-Manager-su1b.38).
+/// `None` when nothing is owed, when it would pay, and when a copy cannot be
+/// read: no scrub clears such a record, and starting over after every pause
+/// could keep the pass from ever ending.
+pub fn resume_misses_rejoin(
+    record_dir: &Path,
+    mount: &str,
+    fsid: &str,
+    first_started: i64,
+) -> Option<i64> {
+    let primary = read_copy(&primary_path(record_dir, fsid), fsid);
+    let witness = read_copy(&witness_path(mount), fsid);
+    let record = merged(&primary, &witness).ok()??;
+    if record.state != State::ScrubOwed || scrub_clears(&record, first_started) {
+        return None;
+    }
+    record.rejoined
 }
 
 /// After a completed scrub (finished, nothing uncorrectable) of the
@@ -5379,8 +5401,9 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("REJOINED") && w.contains("a scrub is owed"))
         );
-        assert!(!scrub_clears(&owed, 8999) && !scrub_clears(&owed, 9000));
-        assert!(scrub_clears(&owed, 9001));
+        assert!(!scrub_clears(&owed, 8999));
+        // The scrub whose own mount is the rejoin starts in its second.
+        assert!(scrub_clears(&owed, 9000));
     }
 
     #[test]
@@ -5628,11 +5651,10 @@ mod tests {
         put(&owed);
         let clear =
             |started, missing| clear_after_scrub(records.path(), mount, FS, started, missing);
-        assert_eq!(
-            clear(300, Ok(vec![])),
-            Ok(None),
-            "begun at the rejoin, not after"
-        );
+        assert_eq!(clear(299, Ok(vec![])), Ok(None), "begun before the rejoin");
+        let misses = |started| resume_misses_rejoin(records.path(), mount, FS, started);
+        assert_eq!(misses(299), Some(300), "begun before the rejoin");
+        assert_eq!(misses(300), None, "a resume of this one pays");
         assert!(clear(301, Ok(vec![2])).is_err(), "a member missing");
         assert!(clear(301, Err("no sysfs".into())).is_err());
         assert_eq!(
@@ -5642,6 +5664,7 @@ mod tests {
         );
         assert_eq!(clear(301, Ok(vec![])), Ok(Some(owed.clone())));
         assert_eq!(read_copy(&primary, FS), Copy::Absent);
+        assert_eq!(misses(299), None, "nothing owed");
         assert_eq!(read_copy(&witness_path(mount), FS), Copy::Absent);
         assert_eq!(clear(301, Ok(vec![])), Ok(None), "nothing left to clear");
         // Still degraded: a scrub never clears that.
