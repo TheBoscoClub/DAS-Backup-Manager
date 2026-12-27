@@ -55,7 +55,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::{
-    Entry as OnDisk, FileRead, Listing, MountFlags, Mounts, entry_at, list_dir, read_file, shadowed,
+    Entry as OnDisk, FileRead, Listing, MountFlags, Mounts, Steps, entry_at, list_dir, read_file,
+    shadowed,
 };
 
 /// Where tmpfiles.d is read, highest precedence first (`tmpfiles.d(5)`,
@@ -104,6 +105,9 @@ struct Outside {
 #[derive(Debug)]
 pub(super) struct Declared {
     lines: Vec<Line>,
+    /// What the reading of these files may still take: each lookup of a
+    /// declared path takes a step per line.
+    steps: Steps,
 }
 
 /// What reading the image's tmpfiles.d gave: lines, or why none can be
@@ -114,22 +118,42 @@ pub(super) enum Declarations {
     /// A file or directory that could not be read, or a line that could not
     /// be parsed: nothing is declared.
     Unread,
+    /// They take more than this many steps to read (bd
+    /// DAS-Backup-Manager-eg4j.38): nothing is declared.
+    Spent(usize),
 }
 
 impl Declarations {
+    /// The budget, when it ran out while they were read or looked in.
+    pub(super) fn spent(&self) -> Option<usize> {
+        match self {
+            Declarations::Read(declared) => declared.steps.spent().then_some(declared.steps.most),
+            Declarations::Spent(most) => Some(*most),
+            Declarations::Unread => None,
+        }
+    }
+
     /// What the image declares at `rel` (root-relative, `run/…`), if it can be
     /// told.
     pub(super) fn entry(&self, rel: &str) -> Option<Entry> {
         match self {
             Declarations::Read(declared) => declared.entry(rel),
-            Declarations::Unread => None,
+            Declarations::Unread | Declarations::Spent(_) => None,
         }
     }
 }
 
 /// The image's tmpfiles.d lines about `/run`: each `*.conf`, a higher
-/// directory's replacing the same name in a lower one.
-pub(super) fn read_declarations(root: &Path, probe: MountFlags, mounts: &Mounts) -> Declarations {
+/// directory's replacing the same name in a lower one. Reading them takes at
+/// most `most` steps: a name looked at on disk, or a path compared (more for
+/// long ones) — their own budget, so that what the units run is read in full
+/// whatever these hold.
+pub(super) fn read_declarations(
+    root: &Path,
+    probe: MountFlags,
+    mounts: &Mounts,
+    most: usize,
+) -> Declarations {
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     for dir in DIRS {
         match list_dir(root, dir) {
@@ -158,16 +182,30 @@ pub(super) fn read_declarations(root: &Path, probe: MountFlags, mounts: &Mounts)
             FileRead::Unread(_) | FileRead::Unknown(_) => return Declarations::Unread,
         }
     }
-    if through_a_link(&lines) || !outside_is_plain(root, &outside, mounts) {
+    let steps = Steps::new(most);
+    let refused =
+        through_a_link(&lines, &steps) || !outside_is_plain(root, &outside, mounts, &steps);
+    if steps.spent() {
+        return Declarations::Spent(most);
+    }
+    if refused {
         return Declarations::Unread;
     }
-    Declarations::Read(Declared { lines })
+    Declarations::Read(Declared { lines, steps })
+}
+
+/// The steps one comparison of two paths takes: one, and more for long ones,
+/// which may cost their lengths multiplied.
+fn compare_cost(a: &str, b: &str) -> usize {
+    1 + a.len() * b.len() / 4096
 }
 
 /// Whether a line under `/run` is, or may be (a glob), at or under the path
 /// of another that makes a link there (`L`) or copies a tree that may hold
 /// one (`C`): it would land where the link leads.
-fn through_a_link(lines: &[Line]) -> bool {
+///
+/// Past the budget the answer is yes.
+fn through_a_link(lines: &[Line], steps: &Steps) -> bool {
     lines
         .iter()
         .enumerate()
@@ -176,9 +214,11 @@ fn through_a_link(lines: &[Line]) -> bool {
             let names = [link.path.clone(), alias(&link.path)];
             let through = |line: &Line| {
                 parents(&line.path).any(|at| {
-                    names
-                        .iter()
-                        .any(|name| may_match(name, at) || may_match(at, name))
+                    names.iter().any(|name| {
+                        !steps.take(compare_cost(name, at))
+                            || may_match(name, at)
+                            || may_match(at, name)
+                    })
                 })
             };
             lines
@@ -230,7 +270,9 @@ fn leads_where_read(path: &str, target: Option<&str>) -> bool {
 /// - on the image's disk no parent is a link (each name a glob may stand for
 ///   is looked at), nor, for a line that writes, it, unless it ends in a
 ///   glob: the names that glob matches are not followed.
-fn outside_is_plain(root: &Path, outside: &[Outside], mounts: &Mounts) -> bool {
+///
+/// Past the budget the answer is no.
+fn outside_is_plain(root: &Path, outside: &[Outside], mounts: &Mounts, steps: &Steps) -> bool {
     let links: Vec<(usize, &Outside)> = outside
         .iter()
         .enumerate()
@@ -240,6 +282,9 @@ fn outside_is_plain(root: &Path, outside: &[Outside], mounts: &Mounts) -> bool {
     let mut plain: BTreeMap<usize, bool> = BTreeMap::new();
     for (own, line) in outside.iter().enumerate() {
         let path = line.path.as_str();
+        if !steps.take(1) {
+            return false;
+        }
         if ["/sys/", "/proc/sys/"]
             .iter()
             .any(|dir| path.starts_with(dir))
@@ -255,6 +300,9 @@ fn outside_is_plain(root: &Path, outside: &[Outside], mounts: &Mounts) -> bool {
         while !at.is_empty() {
             for (i, link) in &links {
                 // Either may be the glob. A copy is no link on its own way.
+                if !steps.take(compare_cost(&link.path, at)) {
+                    return false;
+                }
                 if (link.kind == 'C' && *i == own)
                     || !(may_match(&link.path, at) || may_match(at, &link.path))
                 {
@@ -263,14 +311,14 @@ fn outside_is_plain(root: &Path, outside: &[Outside], mounts: &Mounts) -> bool {
                 let no_link = link.kind == 'C'
                     && *plain
                         .entry(*i)
-                        .or_insert_with(|| copies_no_link(root, link, mounts));
+                        .or_insert_with(|| copies_no_link(root, link, mounts, steps));
                 if !no_link {
                     return false;
                 }
             }
             at = at.rsplit_once('/').map_or("", |(up, _)| up);
         }
-        if parent_is_link(root, parent) {
+        if parent_is_link(root, parent, steps) {
             return false;
         }
         if writes && !has_glob(name) && is_link(root, path) {
@@ -285,7 +333,7 @@ fn outside_is_plain(root: &Path, outside: &[Outside], mounts: &Mounts) -> bool {
 /// of them) and as boot sees it ([`shadowed`]). Its source is its argument,
 /// else its own path under `/usr/share/factory` (`tmpfiles.d(5)`). One with a
 /// specifier or an escape in it, or that is not here, may hold one.
-fn copies_no_link(root: &Path, copy: &Outside, mounts: &Mounts) -> bool {
+fn copies_no_link(root: &Path, copy: &Outside, mounts: &Mounts, steps: &Steps) -> bool {
     let source = match copy.argument.as_deref() {
         Some(named) => named.to_string(),
         None => format!("/usr/share/factory{}", copy.path),
@@ -299,7 +347,7 @@ fn copies_no_link(root: &Path, copy: &Outside, mounts: &Mounts) -> bool {
     let mut left = MAX_NAMES;
     let mut todo = vec![source.trim_start_matches('/').to_string()];
     while let Some(rel) = todo.pop() {
-        if shadowed(Some(mounts), &rel).is_some() {
+        if !steps.take(1) || shadowed(Some(mounts), &rel).is_some() {
             return false;
         }
         match entry_at(root, &rel) {
@@ -339,7 +387,7 @@ const MAX_PATH: usize = 4096;
 /// Whether `parent`, a directory path (a glob in any name), or a directory on
 /// its way is a link on the image's disk, or cannot be told: each name a glob
 /// matches on disk is looked at.
-fn parent_is_link(root: &Path, parent: &str) -> bool {
+fn parent_is_link(root: &Path, parent: &str, steps: &Steps) -> bool {
     let mut layer = vec![String::new()];
     for part in parent.split('/').filter(|p| !p.is_empty()) {
         let mut next = Vec::new();
@@ -351,7 +399,9 @@ fn parent_is_link(root: &Path, parent: &str) -> bool {
                     Listing::Names(names) => next.extend(
                         names
                             .into_iter()
-                            .filter(|name| may_match(part, name))
+                            .filter(|name| {
+                                steps.take(compare_cost(part, name)) && may_match(part, name)
+                            })
                             .map(|name| format!("{base}/{name}").trim_start_matches('/').into()),
                     ),
                 }
@@ -359,7 +409,10 @@ fn parent_is_link(root: &Path, parent: &str) -> bool {
                 next.push(format!("{base}/{part}").trim_start_matches('/').to_string());
             }
         }
-        if next.len() > MAX_NAMES || next.iter().any(|rel| is_link(root, rel)) {
+        if next.len() > MAX_NAMES
+            || next.iter().any(|rel| !steps.take(1) || is_link(root, rel))
+            || steps.spent()
+        {
             return true;
         }
         layer = next;
@@ -673,6 +726,9 @@ impl Declared {
         if path != "/run" && !path.starts_with("/run/") {
             return None;
         }
+        if !self.steps.take(self.lines.len()) {
+            return None;
+        }
         let mut own = None;
         let mut appended = None;
         for line in &self.lines {
@@ -782,7 +838,11 @@ mod tests {
     fn only_the_modifiers_plus_minus_and_bang_leave_a_line_declared() {
         let declared = |kind: &str| {
             let (lines, _) = parse(&format!("{kind} /run/x 0644 root root - A\n")).unwrap();
-            Declared { lines }.entry("run/x")
+            Declared {
+                lines,
+                steps: Steps::new(super::super::MAX_STEPS),
+            }
+            .entry("run/x")
         };
         assert_eq!(declared("f+!"), Some(Entry::File("A".into())));
         assert_eq!(declared("d-"), Some(Entry::Dir));
@@ -817,7 +877,10 @@ mod tests {
     #[test]
     fn run_itself_can_be_declared_and_nothing_beside_it() {
         let (lines, _) = parse("d /run 0755\n").unwrap();
-        let declared = Declared { lines };
+        let declared = Declared {
+            lines,
+            steps: Steps::new(super::super::MAX_STEPS),
+        };
         assert_eq!(declared.entry("run"), Some(Entry::Dir));
         assert_eq!(declared.entry("runner"), None);
     }
@@ -830,9 +893,17 @@ mod tests {
         for n in 0..MAX_NAMES {
             std::fs::write(root.join(format!("d/{n}")), "").unwrap();
         }
-        assert!(!parent_is_link(root, "/d/*"));
+        assert!(!parent_is_link(
+            root,
+            "/d/*",
+            &Steps::new(super::super::MAX_STEPS)
+        ));
         std::fs::write(root.join("d/more"), "").unwrap();
-        assert!(parent_is_link(root, "/d/*"));
+        assert!(parent_is_link(
+            root,
+            "/d/*",
+            &Steps::new(super::super::MAX_STEPS)
+        ));
     }
 
     /// The most names a copied tree may hold is counted over the whole tree,
@@ -853,7 +924,7 @@ mod tests {
                 path: "/etc/d".to_string(),
                 argument: Some(source.to_string()),
             };
-            copies_no_link(root, &line, &mounts)
+            copies_no_link(root, &line, &mounts, &Steps::new(super::super::MAX_STEPS))
         };
         let fill = |rel: &str, names: usize| {
             std::fs::create_dir_all(root.join(rel)).unwrap();

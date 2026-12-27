@@ -16,7 +16,8 @@
 //! once by name, in systemd's precedence order (an instance falls back to
 //! its template), with its drop-ins; a unit reached again sooner than
 //! before passes that on; at most [`MAX_UNITS`] are read and [`MAX_PULLS`]
-//! starts followed, and [`MAX_STEPS`] steps taken over their commands (more is
+//! starts followed, and [`MAX_STEPS`] steps taken over their commands, the
+//! image's `tmpfiles.d` having as many of its own (more is
 //! unknown). Beside the trees ([`Findings::beside_the_trees`]): a unit
 //! `etc/kernel/cmdline` names with `systemd.wants=` or `systemd.unit=` starts
 //! at every boot too; a generator in `/etc` or `/usr/local`, or root's own
@@ -127,6 +128,7 @@
 
 mod tmpfiles;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -313,6 +315,9 @@ const MAX_NESTED: usize = 8;
 /// ordinary OS the tests make takes 90; the 413 units of the host this
 /// was written on, each that heavy, would take 37170.
 const MAX_STEPS: usize = 1 << 19;
+/// What the reason for a spent step budget holds, by which the `btrbk at boot`
+/// row knows it (bd DAS-Backup-Manager-eg4j.38).
+pub(super) const STEPS_SPENT: &str = " steps to read: ";
 /// Where systemd looks for a program named without a path, on a system
 /// that merged sbin into bin as Arch has: systemd.service(5), "Command
 /// lines" — "/usr/local/bin/, /usr/bin/, and their sbin/ counterparts (only
@@ -1262,6 +1267,7 @@ fn read_mounts(
     enabled: &EnabledUnits,
     probe: MountFlags,
     fs_uuid: Option<&str>,
+    steps: usize,
 ) -> Mounts {
     let mut siblings = Vec::new();
     // Every mount point as written, and whether as an fstab writes it:
@@ -1326,7 +1332,7 @@ fn read_mounts(
         declared: None,
         siblings,
     };
-    mounts.declared = Some(tmpfiles::read_declarations(root, probe, &mounts));
+    mounts.declared = Some(tmpfiles::read_declarations(root, probe, &mounts, steps));
     mounts
 }
 
@@ -2293,7 +2299,8 @@ fn real_name(
 /// [`ENABLE_TREE`] enables — `display-manager.service`, a display manager's
 /// only link (bd DAS-Backup-Manager-7a3p) — whose directory is then that
 /// tree. Left out there: the default target, a template (no instance of it is
-/// named), and an alias of a unit that is masked or has no file. For the
+/// named), and an alias of a unit that is masked or has no file. A timer named
+/// so is dropped again unless the boot starts it ([`read_core`]). For the
 /// record alone: the walk starts from what the dependency directories name,
 /// since an alias link starts nothing.
 fn by_real_name(
@@ -4588,10 +4595,31 @@ struct At<'s> {
     functions: &'s BTreeSet<String>,
 }
 
-/// How many steps one reading may take ([`MAX_STEPS`]), and how many it has.
+/// How many steps one part of a reading may take ([`MAX_STEPS`]), and how
+/// many it has.
+#[derive(Debug)]
 struct Steps {
     most: usize,
-    taken: usize,
+    taken: Cell<usize>,
+}
+
+impl Steps {
+    fn new(most: usize) -> Self {
+        Self {
+            most,
+            taken: Cell::new(0),
+        }
+    }
+
+    /// `steps` more taken; whether that is within the budget.
+    fn take(&self, steps: usize) -> bool {
+        self.taken.set(self.taken.get().saturating_add(steps));
+        !self.spent()
+    }
+
+    fn spent(&self) -> bool {
+        self.taken.get() > self.most
+    }
 }
 
 /// Everything found about btrbk in one OS.
@@ -4621,16 +4649,15 @@ impl Findings<'_> {
     /// `steps` more taken; whether that is within [`MAX_STEPS`]. Past it no
     /// command is read further, and that is unknown, said once.
     fn step(&mut self, steps: usize) -> bool {
-        if self.steps.taken > self.steps.most {
+        if self.steps.spent() {
             return false;
         }
-        self.steps.taken += steps;
-        if self.steps.taken <= self.steps.most {
+        if self.steps.take(steps) {
             return true;
         }
         self.unknown(
             format!(
-                "the commands it runs at boot take more than {} steps to read: the rest were \
+                "the commands it runs at boot take more than {}{STEPS_SPENT}the rest were \
                  not read",
                 self.steps.most
             ),
@@ -5117,7 +5144,7 @@ impl Findings<'_> {
                 }
             };
             runs.extend(self.program(at, path, &word, &how));
-            if self.steps.taken > self.steps.most {
+            if self.steps.spent() {
                 break;
             }
         }
@@ -6222,7 +6249,7 @@ fn read_core(
         })
         .collect();
     let units = read_enabled_units(root, &trees);
-    let mounts = read_mounts(root, &trees, &units, probe, fs_uuid);
+    let mounts = read_mounts(root, &trees, &units, probe, fs_uuid, steps);
     let config = read_btrbk_config(root, &mounts, probe);
     let owned = match &units {
         EnabledUnits::Listed { units } => dependency_dirs(units),
@@ -6243,10 +6270,7 @@ fn read_core(
         scripts: BTreeMap::new(),
         capped: false,
         pulls: 0..pulls,
-        steps: Steps {
-            most: steps,
-            taken: 0,
-        },
+        steps: Steps::new(steps),
         runners: Vec::new(),
         unknowns: Vec::new(),
         problems: Vec::new(),
@@ -6267,14 +6291,40 @@ fn read_core(
     if let BtrbkConfig::Unreadable { reason } = &config {
         problems.push(reason.clone());
     }
+    if let Some(most) = mounts.declared.as_ref().and_then(|d| d.spent()) {
+        findings.unknown(
+            format!(
+                "its tmpfiles.d takes more than {most}{STEPS_SPENT}none of what it declares \
+                 was read"
+            ),
+            None,
+        );
+    }
+    // What the walk asked for by name, and whether it was cut short.
+    let whole = !findings.capped && !findings.steps.spent();
+    let reached: BTreeSet<String> = findings.units.keys().cloned().collect();
     let (at_boot, found) = findings.verdict();
     for problem in found {
         if !problems.contains(&problem) {
             problems.push(problem);
         }
     }
+    let mut units = by_real_name(root, &trees, &units, probe, &mounts);
+    // An alias link starts nothing: a timer only such a link names is listed
+    // when the boot asked for it, or when what it asked for is not all known
+    // (bd DAS-Backup-Manager-eg4j.38).
+    if whole
+        && problems.is_empty()
+        && let EnabledUnits::Listed { units } = &mut units
+    {
+        units.retain(|u| {
+            !u.name.ends_with(".timer")
+                || u.dirs.iter().any(|dir| is_dependency_dir(dir))
+                || reached.contains(&u.name)
+        });
+    }
     Reading {
-        units: by_real_name(root, &trees, &units, probe, &mounts),
+        units,
         config,
         at_boot,
         problems,
@@ -9304,6 +9354,96 @@ mod tests {
                 (BootVerdict::May, vec![capped(steps)])
             );
         }
+    }
+
+    /// The image's tmpfiles.d is read within the step budget too (bd
+    /// DAS-Backup-Manager-eg4j.38): each line outside `/run` is looked up on
+    /// its disk.
+    #[test]
+    fn tmpfiles_work_past_the_step_budget_is_may_and_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lines: String = (0..50).map(|i| format!("d /var/lib/a{i}/b\n")).collect();
+        write(root, "usr/lib/tmpfiles.d/many.conf", &lines);
+        assert_eq!(read_with(root, FOLLOW).at_boot, nothing());
+        let short = read_steps(root, 10).at_boot;
+        assert_eq!(
+            (short.verdict, short.reasons),
+            (
+                BootVerdict::May,
+                vec![
+                    "its tmpfiles.d takes more than 10 steps to read: none of what it declares \
+                     was read"
+                        .to_string()
+                ]
+            )
+        );
+        // What the units run is still read in full: a `will` stays one.
+        configure(root);
+        runs_line(root, "btrbk run");
+        assert_eq!(read_steps(root, 10).at_boot.verdict, BootVerdict::Will);
+    }
+
+    /// With no btrbk config there is no WARNING row, so a spent budget is
+    /// said in the `btrbk at boot` row (bd DAS-Backup-Manager-eg4j.38).
+    #[test]
+    fn a_spent_budget_without_a_btrbk_config_is_said_in_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let wide = format!("/usr/local/bin/{{{}}} ", ["e"; 16].join(","));
+        runs_line(root, &format!("{}true", wide.repeat(8)));
+        let entry = crate::recovery_os::inspect_drive(
+            "A",
+            root,
+            &crate::recovery_os::HostVersions::default(),
+            "2026-01-01",
+            60,
+        );
+        let text = crate::recovery_os::format_section(&[entry], &Default::default());
+        assert!(
+            text.contains(&format!(
+                "    btrbk at boot       may — the commands it runs at boot take more than \
+                 {MAX_STEPS} steps to read: the rest were not read\n"
+            )),
+            "{text}"
+        );
+    }
+
+    /// An `Alias=` link starts nothing by itself: its timer is listed only
+    /// when the boot asks for it by that name (bd DAS-Backup-Manager-eg4j.38).
+    #[test]
+    fn a_timer_only_an_alias_link_names_is_listed_only_when_the_boot_starts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["idle.timer", "asked.timer"] {
+            unit(root, VENDOR, name, "[Timer]\nOnCalendar=daily\n");
+        }
+        for (alias, real) in [
+            ("old-idle.timer", "idle.timer"),
+            ("old-asked.timer", "asked.timer"),
+        ] {
+            link(
+                root,
+                &format!("{ETC}/{alias}"),
+                &format!("/{VENDOR}/{real}"),
+            );
+        }
+        unit(
+            root,
+            ETC,
+            "default.target",
+            "[Unit]\nWants=old-asked.timer\n",
+        );
+        let names = |r: Reading| match r.units {
+            EnabledUnits::Listed { units } => units.into_iter().map(|u| u.name).collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(names(read(root)), ["asked.timer"]);
+        // The boot cut short: what starts it may not have been reached.
+        assert_eq!(
+            names(read_within(root, FOLLOW, 0)),
+            ["asked.timer", "idle.timer"]
+        );
     }
 
     #[test]
