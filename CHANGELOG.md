@@ -260,6 +260,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A scrub paused from the GUI names the user who paused it** (bd `DAS-Backup-Manager-su1b.28`): the record, and the tooltip built from it, gave the caller's D-Bus address (`:1.234`), which names nobody; it now gives the user name, else the uid, as `btrdasd scrub pause` does through sudo
+
 - **A recovery drive's age is counted from the host's local date** (bd `DAS-Backup-Manager-eg4j.44`): it was counted from the UTC date, so in the evening west of UTC a drive updated the same day read `1 day`, and in the morning east of UTC it read stale, its upgrade dated after today
   - An upgrade dated one day ahead is age 0, since the drive's OS may keep a time zone ahead of the host's; two days ahead still reads as a wrong clock. Snapshot expiry keeps to the UTC date as before
 

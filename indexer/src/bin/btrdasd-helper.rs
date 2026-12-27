@@ -345,6 +345,43 @@ fn config_text_at(path: &Path) -> Result<String, fdo::Error> {
 const SCRUB_PAUSE_ACTION: &str = "org.dasbackup.scrub.pause";
 const SCRUB_RESUME_ACTION: &str = "org.dasbackup.scrub.resume";
 
+/// The uid of the process behind `sender`, from the bus.
+async fn caller_uid(conn: &Connection, sender: &str) -> fdo::Result<u32> {
+    let no_uid = |e: String| fdo::Error::Failed(format!("Cannot name the caller's uid: {e}"));
+    let bus_name = zbus::names::BusName::try_from(sender).map_err(|e| no_uid(e.to_string()))?;
+    fdo::DBusProxy::new(conn)
+        .await
+        .map_err(|e| no_uid(e.to_string()))?
+        .get_connection_unix_user(bus_name)
+        .await
+        .map_err(|e| no_uid(e.to_string()))
+}
+
+/// Who a pause asked for through the GUI is recorded under: a person, as the
+/// command line records `SUDO_USER`. The bus address alone names nobody once
+/// the caller has left the bus.
+fn pause_requester(sender: &str, uid: Option<u32>, user: Option<&str>) -> String {
+    let who = match (user, uid) {
+        (Some(user), _) => user.to_string(),
+        (None, Some(uid)) => format!("uid {uid}"),
+        (None, None) => sender.to_string(),
+    };
+    format!(
+        "btrdasd-helper ScrubPause pid {}, by {who}",
+        std::process::id()
+    )
+}
+
+/// The account name of `uid`, `None` when there is none or `id` cannot run.
+fn user_name(uid: u32) -> Option<String> {
+    let out = std::process::Command::new("id")
+        .args(["-nu", "--", &uid.to_string()])
+        .output()
+        .ok()?;
+    let name = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !name.is_empty()).then_some(name)
+}
+
 /// `btrdasd scrub pause` for the GUI: the library call and the text the
 /// dialog shows. Informational outcomes are `Ok`; a pass that did not end
 /// within `bound`, or a failure, is an error (the request file stays, as on
@@ -2340,11 +2377,10 @@ impl HelperInterface {
     ) -> fdo::Result<String> {
         let sender = sender_from_header(&header)?;
         check_polkit(&self.conn, &sender, SCRUB_PAUSE_ACTION).await?;
-        let by = format!(
-            "btrdasd-helper ScrubPause pid {}, by {sender}",
-            std::process::id()
-        );
+        // The name is for the record: a lookup that fails never stops a pause.
+        let uid = caller_uid(&self.conn, &sender).await.ok();
         tokio::task::spawn_blocking(move || {
+            let by = pause_requester(&sender, uid, uid.and_then(user_name).as_deref());
             let paths = buttered_dasd::scrub::PausePaths::production();
             let text = scrub_pause_text(
                 &paths,
@@ -2927,15 +2963,7 @@ impl HelperInterface {
         let label = configured_mirror_label(label)?;
         // The caller's uid, from the bus; a failed lookup is an error, never
         // uid 0.
-        let no_uid = |e: String| fdo::Error::Failed(format!("Cannot name the caller's uid: {e}"));
-        let bus_name =
-            zbus::names::BusName::try_from(sender.as_str()).map_err(|e| no_uid(e.to_string()))?;
-        let uid = fdo::DBusProxy::new(&self.conn)
-            .await
-            .map_err(|e| no_uid(e.to_string()))?
-            .get_connection_unix_user(bus_name)
-            .await
-            .map_err(|e| no_uid(e.to_string()))?;
+        let uid = caller_uid(&self.conn, &sender).await?;
 
         tokio::task::spawn_blocking(move || {
             let uid = uid.to_string();
@@ -4831,6 +4859,25 @@ mod tests {
             request: dir.join("pause"),
             state: dir.join("state.json"),
         }
+    }
+
+    /// bd DAS-Backup-Manager-su1b.28: the record names the user; without a
+    /// name the uid, and the bus address only when the bus gave no uid.
+    #[test]
+    fn a_pause_from_the_gui_is_recorded_under_the_user_who_asked() {
+        let by = |uid, user| {
+            let text = pause_requester(":1.234", uid, user);
+            text.split_once(", by ").unwrap().1.to_string()
+        };
+        assert_eq!(by(Some(1000), Some("user")), "user");
+        assert_eq!(by(Some(1000), None), "uid 1000");
+        assert_eq!(by(None, None), ":1.234");
+    }
+
+    #[test]
+    fn a_uid_no_account_has_gives_no_user_name() {
+        assert_eq!(user_name(0).as_deref(), Some("root"));
+        assert_eq!(user_name(4_294_000_000), None);
     }
 
     #[test]
