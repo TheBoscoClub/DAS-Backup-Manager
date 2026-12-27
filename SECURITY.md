@@ -46,7 +46,6 @@ If you discover a security vulnerability in this project, please report it respo
 
 | Tool | Purpose | Command |
 | --- | --- | --- |
-| **shfmt** | Shell formatting validation | `shfmt -d scripts/*.sh` |
 | **shellcheck** | Shell script static analysis | `shellcheck scripts/*.sh` |
 
 ### General
