@@ -260,6 +260,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The recovery-drive VMs can be defined on Debian and Fedora** (`recovery-os-vm.sh` 2.10.0, bd `DAS-Backup-Manager-vv0`): `define` accepted only the firmware paths of Arch Linux's `edk2-ovmf`, though the Debian and Fedora packages suggest the VM's tools
+  - Where the template's own pair is not installed, the first fitting pair of QEMU's firmware descriptors is used: x86_64, no Secure Boot, code and variables in two raw files. A host with the template's pair keeps it
+  - Packaging names what the VM's NAT network needs: `dnsmasq` and `iptables-nft` (Arch), `libvirt-daemon-config-network` (Fedora)
+
 - **The nightly report names the next run** (`backup-run.sh` 4.29.1, bd `DAS-Backup-Manager-3gzs.17`): `Next scheduled:` read `unknown` in every timer-fired report, because systemd gives no next run while the timer's own service is running
   - It is worked out from the timer's `OnCalendar=` rules with `systemd-analyze calendar`, the earliest of several, and names the random delay: `Mon 2026-12-28 03:00:00 plus up to 30min`
   - The report of `btrdasd backup run` and the GUI could print the line blank; it now says `unknown` when there is no reading

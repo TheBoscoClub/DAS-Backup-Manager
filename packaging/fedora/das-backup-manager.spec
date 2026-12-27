@@ -21,7 +21,7 @@ Recommends:     tigervnc
 # recovery-os-vm.sh provision builds its payload cdrom with xorriso.
 Recommends:     xorriso
 # The recovery-os-updater VM (recovery-os-vm.sh): optional, and heavy.
-Suggests:       libvirt-daemon-kvm libvirt-client qemu-kvm edk2-ovmf virt-viewer ImageMagick jq
+Suggests:       libvirt-daemon-kvm libvirt-daemon-config-network libvirt-client qemu-kvm edk2-ovmf virt-viewer ImageMagick jq
 Requires:       qt6-qtbase qt6-qtcharts kf6-kcoreaddons kf6-ki18n kf6-kxmlgui
 Requires:       kf6-kconfigwidgets kf6-kcolorscheme kf6-kiconthemes kf6-kcrash kf6-kio
 Requires:       kf6-knotifications kf6-kstatusnotifieritem

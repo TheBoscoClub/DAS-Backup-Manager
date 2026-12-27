@@ -1,7 +1,7 @@
 #!/bin/bash
 # recovery-os-vm.sh - update a recovery drive's own OS by booting it in a VM
-# Version: 2.9.2
-# Date: 2026-12-26
+# Version: 2.10.0
+# Date: 2026-12-27
 #
 # Each role = "mirror" target (a 2 TB recovery drive) carries a fully
 # independent install: its own ESP on partition 1, its own root as subvolume
@@ -594,7 +594,8 @@ readonly SOURCE_RE="<source (dev|file)='([^']*)'"
 readonly HELD_RE="^held (.+) pid ([[:digit:]]+)$"
 # The template's lines each drive's domain makes its own (render_domain_xml).
 readonly UUID_LINE_RE="^  <uuid>[^<]+</uuid>$"
-readonly NVRAM_LINE_RE="^( +<nvram template='[^']+'>)[^<]+(</nvram>)$"
+readonly NVRAM_LINE_RE="^( +<nvram template=')[^']+('>)[^<]+(</nvram>)$"
+readonly LOADER_LINE_RE="^( +<loader [^>]*>)[^<]+(</loader>)$"
 readonly MAC_LINE_RE="^( +)<mac address='[^']+'/>$"
 # libvirt's network address, and the live domain's VNC socket.
 readonly NET_ADDR_RE="address='([^']+)'"
@@ -768,6 +769,7 @@ STAGE_N=0 OUT_PART="" OUT_LAST=""
 GSH_RC="" GSH_OUT="" GSH_WHY="" AGENT_OUT=""
 CONSOLE_FILE="" # the console bridge's record: pid, directory
 RENDER_FAILURE=""
+FW_CODE="" FW_VARS="" FW_FAILURE=""
 D_UUID="" D_MAC=""
 LOG_PREFIX=""       # "[label] " in a drive's session of a two-drive run
 LOG_TO_STDERR=false # console-socket prints only the socket path on stdout
@@ -1289,19 +1291,75 @@ domain_identity() {
     D_MAC="52:54:00:${h:32:2}:${h:34:2}:${h:36:2}"
 }
 
+# The UEFI firmware of the VMs, into FW_CODE and FW_VARS: the pair the
+# template names when both files are installed, else the first pair QEMU's
+# firmware descriptors offer (docs/interop/firmware.json: read in file-name
+# order, one in /etc replacing the packaged one of its name) that fits the
+# template's <loader>: x86_64, q35, no Secure Boot, code and variables in two
+# raw flash files, both installed (bd DAS-Backup-Manager-vv0). 1 when there is
+# none, with FW_FAILURE set; FW_CODE and FW_VARS are then the template's own.
+readonly FW_DESCRIPTOR_JQ='
+    select((."interface-types" // []) | index("uefi"))
+    | select(any(.targets[]?; .architecture == "x86_64" and any(.machines[]?; startswith("pc-q35"))))
+    | select(any(.features[]?; . == "secure-boot" or . == "requires-smm" or . == "enrolled-keys") | not)
+    | .mapping
+    | select(.device == "flash" and ((.mode // "split") == "split"))
+    | select(.executable.format == "raw" and ."nvram-template".format == "raw")
+    | .executable.filename, ."nvram-template".filename'
+readonly FW_PATH_RE='^/[[:alnum:]._/+-]+$'
+pick_firmware() {
+    local dir file name out code vars names=()
+    local -A descriptor=()
+    FW_FAILURE=""
+    FW_CODE="$(xml_value "$LOADER_RE" "$DOMAIN_TEMPLATE")" || FW_CODE=""
+    FW_VARS="$(xml_value "$TEMPLATE_RE" "$DOMAIN_TEMPLATE")" || FW_VARS=""
+    if [[ -z "$FW_CODE" || -z "$FW_VARS" ]]; then
+        FW_FAILURE="$DOMAIN_TEMPLATE names no firmware loader or no NVRAM template"
+        return 1
+    fi
+    if [[ -r "$TEST_ROOT$FW_CODE" && -r "$TEST_ROOT$FW_VARS" ]]; then
+        return 0
+    fi
+    for dir in "$TEST_ROOT/usr/share/qemu/firmware" "$TEST_ROOT/etc/qemu/firmware"; do
+        for file in "$dir"/*.json; do
+            [[ ! -e "$file" ]] || descriptor["${file##*/}"]="$file"
+        done
+    done
+    if ((${#descriptor[@]} > 0)); then
+        mapfile -t names < <(printf '%s\n' "${!descriptor[@]}" | LC_ALL=C sort)
+    fi
+    for name in "${names[@]}"; do
+        # An empty or broken descriptor offers nothing; the next one may.
+        out="$(jq -r "$FW_DESCRIPTOR_JQ" 2>/dev/null <"${descriptor[$name]}")" || continue
+        code="${out%%$'\n'*}" vars="${out#*$'\n'}"
+        if [[ "$code" =~ $FW_PATH_RE && "$vars" =~ $FW_PATH_RE && -r "$TEST_ROOT$code" && -r "$TEST_ROOT$vars" ]]; then
+            FW_CODE="$code" FW_VARS="$vars"
+            return 0
+        fi
+    done
+    [[ ! -r "$TEST_ROOT$FW_CODE" ]] || code="$FW_VARS"
+    [[ -r "$TEST_ROOT$FW_CODE" ]] || code="$FW_CODE"
+    FW_FAILURE="the UEFI firmware $code is not installed (Arch, Fedora: edk2-ovmf; Debian: ovmf) -- $DOMAIN_TEMPLATE names it, and no descriptor in /usr/share/qemu/firmware or /etc/qemu/firmware offers another for x86_64 without Secure Boot (raw code and variable files, both installed; read with jq)"
+    return 1
+}
+
 # Drive $LABEL's definition, rendered from the template into DOMAIN_XML: its
-# name, UUID, NVRAM file and MAC address are its own; nothing else differs.
+# name, UUID, NVRAM file and MAC address are its own, and the firmware is the
+# installed one (pick_firmware); nothing else differs.
 # Each line replaced must be in the template exactly once, and the network
 # must be LIBVIRT_NETWORK, or nothing is written: 1, with RENDER_FAILURE set.
 # Never a refusal itself: giving a disk back renders it too, and must go on.
 render_domain_xml() {
-    local line n_name=0 n_uuid=0 n_nvram=0 n_mac=0 n_net=0 out
+    local line n_name=0 n_uuid=0 n_nvram=0 n_loader=0 n_mac=0 n_net=0 out
     RENDER_FAILURE=""
     if [[ ! -r "$DOMAIN_TEMPLATE" ]]; then
         RENDER_FAILURE="the domain template $DOMAIN_TEMPLATE is missing -- install the project (cmake --install) first"
         return 1
     fi
     domain_identity "$LABEL"
+    # None installed is define's refusal, never this one's: the template's own
+    # paths stay, as they did before there was a choice.
+    pick_firmware || log "$FW_FAILURE"
     out=""
     while IFS= read -r line || [[ -n "$line" ]]; do
         if [[ "$line" == "  <name>$DOMAIN_BASE</name>" ]]; then
@@ -1309,7 +1367,9 @@ render_domain_xml() {
         elif [[ "$line" =~ $UUID_LINE_RE ]]; then
             n_uuid=$((n_uuid + 1)) line="  <uuid>$D_UUID</uuid>"
         elif [[ "$line" =~ $NVRAM_LINE_RE ]]; then
-            n_nvram=$((n_nvram + 1)) line="${BASH_REMATCH[1]}/var/lib/libvirt/qemu/nvram/${DOMAIN}_VARS.fd${BASH_REMATCH[2]}"
+            n_nvram=$((n_nvram + 1)) line="${BASH_REMATCH[1]}$FW_VARS${BASH_REMATCH[2]}/var/lib/libvirt/qemu/nvram/${DOMAIN}_VARS.fd${BASH_REMATCH[3]}"
+        elif [[ "$line" =~ $LOADER_LINE_RE ]]; then
+            n_loader=$((n_loader + 1)) line="${BASH_REMATCH[1]}$FW_CODE${BASH_REMATCH[2]}"
         elif [[ "$line" =~ $MAC_LINE_RE ]]; then
             n_mac=$((n_mac + 1)) line="${BASH_REMATCH[1]}<mac address='$D_MAC'/>"
         elif [[ "$line" == "  <title>DAS recovery OS updater</title>" ]]; then
@@ -1318,8 +1378,8 @@ render_domain_xml() {
         [[ "$line" != *"<source network='$LIBVIRT_NETWORK'/>"* ]] || n_net=$((n_net + 1))
         out+="$line"$'\n'
     done <"$DOMAIN_TEMPLATE"
-    if ((n_name != 1 || n_uuid != 1 || n_nvram != 1 || n_mac != 1 || n_net != 1)); then
-        RENDER_FAILURE="$DOMAIN_TEMPLATE is not of the shape this script renders each drive's domain from: <name>$DOMAIN_BASE</name>, <uuid>, <nvram>, one <mac> and <source network='$LIBVIRT_NETWORK'/> each once (found $n_name, $n_uuid, $n_nvram, $n_mac, $n_net)"
+    if ((n_name != 1 || n_uuid != 1 || n_nvram != 1 || n_loader != 1 || n_mac != 1 || n_net != 1)); then
+        RENDER_FAILURE="$DOMAIN_TEMPLATE is not of the shape this script renders each drive's domain from: <name>$DOMAIN_BASE</name>, <uuid>, <nvram>, <loader>, one <mac> and <source network='$LIBVIRT_NETWORK'/> each once (found $n_name, $n_uuid, $n_nvram, $n_loader, $n_mac, $n_net)"
         return 1
     fi
     if ! make_state_dir || ! (umask 077 && printf '%s' "$out" >"$DOMAIN_XML.new" && mv -f -- "$DOMAIN_XML.new" "$DOMAIN_XML"); then
@@ -6806,7 +6866,7 @@ check_redefinable() {
 # check, of every domain, comes before the first change. Only these names are
 # ever touched: no other VM, and none of their snapshots, is read or changed.
 cmd_define() {
-    local label loader template labels=() name out ids=() id legacy=false
+    local label labels=() name out ids=() id legacy=false
     require_root
     # Both locks before the first check, the singleton first; given back on
     # every way out, refusals included (bd DAS-Backup-Manager-o1re). define
@@ -6821,12 +6881,9 @@ cmd_define() {
     if [[ "$name" != "$DOMAIN_BASE" ]]; then
         refuse "$DOMAIN_TEMPLATE defines '$name', not $DOMAIN_BASE"
     fi
-    loader="$(xml_value "$LOADER_RE" "$DOMAIN_TEMPLATE")" || refuse "$DOMAIN_TEMPLATE names no firmware loader"
-    # libvirt creates each VM's variable store from this template at its
-    # first start, and keeps it afterwards; define never touches it.
-    template="$(xml_value "$TEMPLATE_RE" "$DOMAIN_TEMPLATE")" || refuse "$DOMAIN_TEMPLATE names no NVRAM template"
-    [[ -r "$TEST_ROOT$loader" ]] || refuse "the UEFI firmware $loader is not installed (Arch: edk2-ovmf) -- $DOMAIN_TEMPLATE names it"
-    [[ -r "$TEST_ROOT$template" ]] || refuse "the UEFI variable template $template is not installed (Arch: edk2-ovmf)"
+    # libvirt creates each VM's variable store from the firmware's template at
+    # its first start, and keeps it afterwards; define never touches it.
+    pick_firmware || refuse "$FW_FAILURE"
     load_targets
     for label in "${TARGET_LABELS[@]}"; do
         [[ "${T_ROLE[$label]}" != mirror ]] || labels+=("$label")

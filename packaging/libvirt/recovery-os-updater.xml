@@ -25,7 +25,9 @@
   hand: the session is what keeps the host from mounting the drive while the
   VM has it.
 
-  The firmware paths are those of Arch Linux's edk2-ovmf package.
+  The firmware paths are those of Arch Linux's edk2-ovmf package. Where they
+  are not installed, recovery-os-vm.sh writes in the pair QEMU's firmware
+  descriptors offer (Debian's ovmf, Fedora's edk2-ovmf).
 -->
 <domain type='kvm'>
   <name>recovery-os-updater</name>

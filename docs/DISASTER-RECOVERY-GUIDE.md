@@ -1261,7 +1261,7 @@ The host never writes to the drive: no mount, no chroot, no copy. The script nev
 
 #### Running it
 
-As root. The script is in `/usr/lib/das-backup/` on a `/usr` install, `${prefix}/lib/das-backup/` otherwise; it needs libvirt with KVM, the UEFI firmware (`edk2-ovmf`), libvirt's NAT network `default`, `systemd-run`, `jq` (a session refuses without it), `ip` (iproute2, for the egress rule), for `screenshot` ImageMagick's `magick`, and for `console-socket` `socat` — see [INSTALL.md](INSTALL.md#recovery-os-vm-optional). Once after installing, and again whenever an upgrade of this project changes the VM's definition (every drive's VM must be shut off, with no disk). The first `define` after upgrading from a release with one shared VM retires that VM:
+As root. The script is in `/usr/lib/das-backup/` on a `/usr` install, `${prefix}/lib/das-backup/` otherwise; it needs libvirt with KVM, the UEFI firmware (`edk2-ovmf`; Debian: `ovmf`), libvirt's NAT network `default`, `systemd-run`, `jq` (a session refuses without it), `ip` (iproute2, for the egress rule), for `screenshot` ImageMagick's `magick`, and for `console-socket` `socat` — see [INSTALL.md](INSTALL.md#recovery-os-vm-optional). Once after installing, and again whenever an upgrade of this project changes the VM's definition (every drive's VM must be shut off, with no disk). The first `define` after upgrading from a release with one shared VM retires that VM:
 
 ```bash
 sudo /usr/lib/das-backup/recovery-os-vm.sh define

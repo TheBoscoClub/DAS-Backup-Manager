@@ -10,10 +10,13 @@ depends=('btrbk' 'btrfs-progs' 'smartmontools' 'bash' 'util-linux'
          'qt6-base' 'qt6-charts' 'kcoreaddons' 'ki18n' 'kxmlgui'
          'kconfigwidgets' 'kcolorscheme' 'kiconthemes' 'kcrash' 'kio'
          'knotifications' 'kstatusnotifieritem' 'hicolor-icon-theme')
-# The last six are for recovery-os-vm.sh; its VM names edk2-ovmf's Arch paths.
+# All from libvirt on are for recovery-os-vm.sh; dnsmasq and iptables-nft are
+# what libvirt's NAT network `default` needs, which its VM is on.
 optdepends=('s-nail: email backup reports (mailx)'
             'mbuffer: buffered btrbk stream transfers'
             'libvirt: recovery-os-vm.sh, a recovery drive updated in a VM'
+            'dnsmasq: network of the recovery-os-updater VM'
+            'iptables-nft: network of the recovery-os-updater VM'
             'qemu-base: the recovery-os-updater VM'
             'edk2-ovmf: UEFI firmware for the recovery-os-updater VM'
             'virt-viewer: console of the recovery-os-updater VM'

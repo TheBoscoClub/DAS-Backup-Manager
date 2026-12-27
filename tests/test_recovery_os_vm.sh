@@ -4877,6 +4877,78 @@ run_driver define
 check "define without the firmware: refused" "$RC" "1"
 has "define without the firmware: names it" "$OUT" "/usr/share/edk2/x64/OVMF_CODE.4m.fd is not installed"
 
+# Another distribution's firmware (bd DAS-Backup-Manager-vv0): found through
+# QEMU's firmware descriptors when the template's own paths are not there. The
+# descriptors below are those of Debian's ovmf 2025.02 and Fedora's edk2-ovmf
+# 20261117, cut to the keys that matter.
+fw_descriptor() { # <file> <code> <vars> <format> <features, JSON>
+    mkdir -p "$(dirname "$T$1")"
+    printf '{"interface-types":["uefi"],"mapping":{"device":"flash","executable":{"filename":"%s","format":"%s"},"nvram-template":{"filename":"%s","format":"%s"}},"targets":[{"architecture":"x86_64","machines":["pc-i440fx-*","pc-q35-*"]}],"features":%s}\n' \
+        "$2" "$4" "$3" "$4" "$5" >"$T$1"
+}
+fw_file() {
+    mkdir -p "$(dirname "$T$1")"
+    printf 'FW' >"$T$1"
+}
+fw_debian() {
+    rm "${T:?}/usr/share/edk2/x64/OVMF_CODE.4m.fd" "${T:?}/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+    fw_file /usr/share/OVMF/OVMF_CODE_4M.secboot.fd
+    fw_file /usr/share/OVMF/OVMF_CODE_4M.fd
+    fw_file /usr/share/OVMF/OVMF_VARS_4M.fd
+    fw_descriptor /usr/share/qemu/firmware/50-edk2-x86_64-secure.json /usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
+        /usr/share/OVMF/OVMF_VARS_4M.fd raw '["requires-smm","secure-boot"]'
+    fw_descriptor /usr/share/qemu/firmware/60-edk2-x86_64.json /usr/share/OVMF/OVMF_CODE_4M.fd \
+        /usr/share/OVMF/OVMF_VARS_4M.fd raw '["acpi-s3","amd-sev","verbose-dynamic"]'
+}
+
+fixture
+fw_debian
+run_driver define
+check "define with Debian's firmware: exit 0" "$RC" "0"
+has "define with Debian's firmware: its code, never the Secure Boot one" "$(file "$S/defined.xml")" \
+    "<loader readonly='yes' secure='no' type='pflash'>/usr/share/OVMF/OVMF_CODE_4M.fd</loader>"
+has "define with Debian's firmware: its variable template, this drive's own store" "$(file "$S/defined.xml")" \
+    "<nvram template='/usr/share/OVMF/OVMF_VARS_4M.fd'>/var/lib/libvirt/qemu/nvram/recovery-os-updater-"
+lacks "define with Debian's firmware: no path of the template's left" "$(file "$S/defined.xml")" "/usr/share/edk2/x64/"
+
+fixture
+rm "${T:?}/usr/share/edk2/x64/OVMF_CODE.4m.fd" "${T:?}/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+for f in OVMF_CODE_4M.qcow2 OVMF_VARS_4M.qcow2 OVMF_CODE.fd OVMF_VARS.fd; do fw_file "/usr/share/edk2/ovmf/$f"; done
+fw_descriptor /usr/share/qemu/firmware/50-edk2-ovmf-4m-qcow2-x64-nosb.json /usr/share/edk2/ovmf/OVMF_CODE_4M.qcow2 \
+    /usr/share/edk2/ovmf/OVMF_VARS_4M.qcow2 qcow2 '["acpi-s3"]'
+fw_descriptor /usr/share/qemu/firmware/51-edk2-ovmf-2m-raw-x64-nosb.json /usr/share/edk2/ovmf/OVMF_CODE.fd \
+    /usr/share/edk2/ovmf/OVMF_VARS.fd raw '["acpi-s3"]'
+printf '{"interface-types":["uefi"],"mapping":{"device":"memory","filename":"/x"},"targets":[{"architecture":"x86_64","machines":["pc-q35-*"]}],"features":[]}\n' \
+    >"$T/usr/share/qemu/firmware/45-stateless.json"
+run_driver define
+check "define with Fedora's firmware: exit 0" "$RC" "0"
+has "define with Fedora's firmware: the raw pair, not the qcow2 one" "$(file "$S/defined.xml")" \
+    "type='pflash'>/usr/share/edk2/ovmf/OVMF_CODE.fd</loader>"
+
+fixture
+fw_debian
+rm "${T:?}/usr/share/OVMF/OVMF_VARS_4M.fd"
+run_driver define
+check "define with a descriptor whose files are missing: refused" "$RC" "1"
+has "define with a descriptor whose files are missing: says where it looked" "$OUT" "/usr/share/qemu/firmware"
+lacks "define with a descriptor whose files are missing: nothing defined" "$(file "$S/virsh.calls")" "define --validate"
+
+fixture
+fw_debian
+fw_file /opt/fw/CODE.fd
+fw_file /opt/fw/VARS.fd
+fw_descriptor /etc/qemu/firmware/60-edk2-x86_64.json /opt/fw/CODE.fd /opt/fw/VARS.fd raw '[]'
+run_driver define
+has "define: a descriptor in /etc replaces the packaged one of its name" "$(file "$S/defined.xml")" ">/opt/fw/CODE.fd</loader>"
+
+fixture
+fw_descriptor /usr/share/qemu/firmware/10-other.json /opt/fw/CODE.fd /opt/fw/VARS.fd raw '[]'
+fw_file /opt/fw/CODE.fd
+fw_file /opt/fw/VARS.fd
+run_driver define
+has "define: the template's own firmware, when installed, is kept" "$(file "$S/defined.xml")" \
+    ">/usr/share/edk2/x64/OVMF_CODE.4m.fd</loader>"
+
 echo "--- screenshot"
 fixture
 run_driver screenshot A "$T/shot.png"
