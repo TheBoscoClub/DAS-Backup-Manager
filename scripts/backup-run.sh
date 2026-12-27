@@ -4740,6 +4740,8 @@ next_scheduled() {
     if rules=$(systemctl show das-backup.timer --property=TimersCalendar --value 2>/dev/null); then
         while IFS= read -r line; do
             [[ $line == *"OnCalendar="*" ; next_elapse="* ]] || continue
+            # A timer that is switched off: it has rules and no next run.
+            [[ $line != *" ; next_elapse=(null) }" ]] || continue
             line=${line#*OnCalendar=}
             specs+=("${line% ; next_elapse=*}")
         done <<<"$rules"

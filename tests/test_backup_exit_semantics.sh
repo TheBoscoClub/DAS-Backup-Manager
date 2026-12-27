@@ -1243,6 +1243,10 @@ fresh
 knob timer_calendar "{ OnCalendar=nonsense ; next_elapse=n/a }"
 run_backup
 check "next scheduled, a rule systemd refuses: unknown" "$(next_line)" "unknown"
+fresh
+knob timer_calendar "{ OnCalendar=*-*-* 03:00:00 ; next_elapse=(null) }"
+run_backup
+check "next scheduled, a timer switched off: unknown" "$(next_line)" "unknown"
 
 # A source that mounts with something to say — util-linux's "source
 # write-protected, mounted read-only" — still says it: mount_sources()
