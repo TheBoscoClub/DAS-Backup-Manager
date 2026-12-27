@@ -1106,7 +1106,8 @@ lock_report() {
     if (flock -n 9) 9<"$MAINTENANCE_LOCK"; then
         printf 'free%s\n' "${first:+ (last holder: $first)}"
     else
-        printf 'held by: %s\n' "${first:-(no holder line)}"
+        name_lock_holder "$first"
+        printf 'held by: %s\n' "$LOCK_HOLDER"
     fi
 }
 
@@ -1482,7 +1483,8 @@ wait_for_lock() {
                 return 0
             fi
             holder="$(head -n 1 -- "$MAINTENANCE_LOCK" 2>/dev/null)" || holder=""
-            busy="the DAS maintenance lock (held by: ${holder:-(no holder line)})"
+            name_lock_holder "$holder"
+            busy="the DAS maintenance lock (held by: $LOCK_HOLDER)"
         fi
         if ((SECONDS >= deadline)); then
             refuse "waited $WAIT_LOCK_MIN min for $busy -- nothing held; try again, or let it finish"
@@ -3518,7 +3520,8 @@ take_lock() {
         holder="$(head -n 1 -- "$MAINTENANCE_LOCK" 2>/dev/null)" || holder=""
         exec {LOCK_FD}>&-
         LOCK_FD=""
-        refuse "the DAS maintenance lock $MAINTENANCE_LOCK is held by: ${holder:-(no holder line)} -- try again when it is free"
+        name_lock_holder "$holder"
+        refuse "the DAS maintenance lock $MAINTENANCE_LOCK is held by: $LOCK_HOLDER -- ${LOCK_HOLDER_LABEL:+end that session first ($SELF session-end $LOCK_HOLDER_LABEL), then }try again when it is free"
     fi
     write_lock_record "$$"
     row lock "held: $MAINTENANCE_LOCK -- backups and scrubs wait for this ${LOCK_JOB:-session}"
@@ -3589,21 +3592,54 @@ holds_lock_open() {
     return 1
 }
 
+# The first drive whose recorded disk holder lives and has the maintenance
+# lock open, into LIVE_LABEL and LIVE_PID; 1 when there is none. $1: a holder
+# record to pass over.
+live_lock_holder() {
+    local f REC_PID REC_DEV REC_UNIT
+    LIVE_LABEL="" LIVE_PID=""
+    for f in "$STATE_DIR"/*.holder; do
+        [[ -e "$f" && "$f" != "${1:-}" ]] || continue
+        if read_record "$f" && holder_alive "$REC_PID" "$REC_DEV" && holds_lock_open "$REC_PID"; then
+            LIVE_LABEL="$(basename -- "$f" .holder)" LIVE_PID=$REC_PID
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Who holds the held maintenance lock, in words, into LOCK_HOLDER: its record
+# ($1, the lock file's first line) -- unless the process it names does not
+# have the lock open and a kept session's disk holder does (two sessions
+# kept, the recorded one's holder killed): then that session, LOCK_HOLDER_LABEL
+# its drive, and what the record says beside it (bd 56lh).
+name_lock_holder() {
+    LOCK_HOLDER=${1:-(no holder line)} LOCK_HOLDER_LABEL=""
+    if [[ "$1" =~ \ pid\ ([[:digit:]]+)$ ]] && holds_lock_open "${BASH_REMATCH[1]}"; then
+        return 0
+    fi
+    if live_lock_holder; then
+        LOCK_HOLDER_LABEL=$LIVE_LABEL
+        LOCK_HOLDER="recovery-os VM session $LIVE_LABEL pid $LIVE_PID"
+        if [[ -n "$1" ]]; then
+            LOCK_HOLDER+=" (its record names '$1', which does not hold it)"
+        else
+            LOCK_HOLDER+=" (its record is empty)"
+        fi
+    fi
+}
+
 # The record as this session's holder is about to let the lock go: another
 # drive's live holder that has it open holds it on, so the record names that
 # session; with none, it is emptied (bd qld5: two kept sessions, the first
 # one ended left an empty record on a lock still held). Same rule as
 # clear_lock_record: only while the lock is provably this session's.
 hand_on_lock_record() {
-    local f REC_PID REC_DEV REC_UNIT
     [[ "$LOCK_INHERITED" != true ]] || return 0
-    for f in "$STATE_DIR"/*.holder; do
-        [[ -e "$f" && "$f" != "$HOLDER_FILE" ]] || continue
-        if read_record "$f" && holder_alive "$REC_PID" "$REC_DEV" && holds_lock_open "$REC_PID"; then
-            write_lock_record "$REC_PID" "$(basename -- "$f" .holder)"
-            return 0
-        fi
-    done
+    if live_lock_holder "$HOLDER_FILE"; then
+        write_lock_record "$LIVE_PID" "$LIVE_LABEL"
+        return 0
+    fi
     clear_lock_record
 }
 

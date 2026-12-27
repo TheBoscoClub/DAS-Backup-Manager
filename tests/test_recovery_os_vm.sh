@@ -5465,6 +5465,60 @@ check "kept pair, B first, then A: exit 0" "$RC" "0"
 check "kept pair, B first, then A: lock free" "$(lock_state)" "free"
 check "kept pair, B first, then A: the record is empty" "$(file "$LOCK")" ""
 
+# bd 56lh: both kept, and the holder the record names is killed (out of
+# memory, say). The other drive's holder keeps the lock, so ending the first
+# must refuse -- naming the session to end, not the process that is gone.
+unattended_fixture
+touch "$S/stage.egress.hangs"
+# shellcheck disable=SC2016 # expanded by run_interrupted's eval, at the signal
+BEFORE_SIG='for ((k = 0; k < 400; k++)); do [[ "$(grep -c . "$S/stages.log" 2>/dev/null)" -ge 2 ]] && break; sleep 0.05; done' \
+    run_interrupted session A B --unattended --mode parallel
+check "kept pair, A's holder killed: precondition, the run exits 3" "$RC" "3"
+pid_a="$(holder_pid A)"
+pid_b="$(holder_pid B)"
+run_driver status
+has "kept pair, both holders live: status gives the record as it is" "$OUT" \
+    "Maintenance lock  held by: recovery-os VM session system-recovery-A-2tb pid $pid_a"$'\n'
+kill -KILL "$pid_a"
+for ((i = 0; i < 200; i++)); do [[ "$(alive "$pid_a")" == gone ]] && break; sleep 0.05; done
+printf 'shut off\n' >"$S/states"
+printf 'shut off\n' >"$S/domB/states"
+run_driver status
+has "kept pair, A's holder killed: status names the session that holds the lock" "$OUT" \
+    "Maintenance lock  held by: recovery-os VM session system-recovery-B-2tb pid $pid_b (its record names 'recovery-os VM session system-recovery-A-2tb pid $pid_a', which does not hold it)"
+run_driver session-end A
+check "kept pair, A's holder killed, A ended first: refused" "$RC" "1"
+has "kept pair, A's holder killed, A ended first: names the session to end" "$OUT" \
+    "is held by: recovery-os VM session system-recovery-B-2tb pid $pid_b"
+has "kept pair, A's holder killed, A ended first: and how" "$OUT" "recovery-os-vm.sh session-end system-recovery-B-2tb"
+check "kept pair, A's holder killed, A ended first: B's holder untouched" "$(alive "$pid_b")" "alive"
+check "kept pair, A's holder killed, A ended first: the lock still held" "$(lock_state)" "held"
+lacks "kept pair, A's holder killed, A ended first: nothing detached" "$(events)" "virsh detach"
+run_driver session-end B
+check "kept pair, A's holder killed, B ended: exit 0" "$RC" "0"
+check "kept pair, A's holder killed, B ended: lock free" "$(lock_state)" "free"
+run_driver session-end A
+check "kept pair, A's holder killed, then A: ended" "$((RC == 0 || RC == 5))" "1"
+has "kept pair, A's holder killed, then A: given back" "$(events)" "virsh detach"
+
+# A live holder WITHOUT the lock open is never named for it: another job
+# holds the lock, its record says who, dead pid or not.
+fixture
+setsid env STUB="$S" REAL_FLOCK="$REAL_FLOCK" DAS_RECOVERY_VM_TEST_ROOT="$T" \
+    "$T/bin/btrdasd" recovery-os hold-disk --device "$DISK_B" </dev/null >"$S/stray.out" 2>&1 &
+stray=$!
+for ((i = 0; i < 200; i++)); do grep -q '^held ' "$S/stray.out" 2>/dev/null && break; sleep 0.05; done
+mkdir -p "$STATE"
+printf '%s\n%s\n' "$stray" "$DISK_B" >"$STATE/system-recovery-B-2tb.holder"
+start_blocker
+printf 'backup-run.sh pid 999999999\n' >"$LOCK"
+run_driver status
+has "a holder without the lock: status gives the record as it is" "$OUT" "Maintenance lock  held by: backup-run.sh pid 999999999"$'\n'
+stop_blocker
+kill -TERM "$stray" 2>/dev/null || :
+wait "$stray" 2>/dev/null || :
+rm -f "${STATE:?}/system-recovery-B-2tb.holder"
+
 # ...but only a holder that has the lock open is handed the record: a live
 # holder without it (started by hand, or left behind by a run whose lock went
 # with it) holds nothing, and naming it would name the wrong process.
