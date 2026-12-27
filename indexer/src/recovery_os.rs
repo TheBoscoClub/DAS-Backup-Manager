@@ -620,10 +620,42 @@ pub fn boot_warning(os: &RecoveryOs) -> Option<String> {
 }
 
 /// The warning that a drive's ESP was not read, another program's mount of it
-/// being held. `check_recovery_os` in `scripts/backup-run.sh` knows it by its
+/// not having been taken down. `check_recovery_os` in `scripts/backup-run.sh` knows it by its
 /// first words, and `tests/test_recovery_os.sh` reads this line for it.
 const ESP_NOT_READ_WARNING: &str =
-    "the ESP was not read: another program holds its mount (see the ESP row)";
+    "the ESP was not read: another program's mount of it was not taken down (see the ESP row)";
+
+/// The warning for a "not read" ESP's text, when what stopped the reading is a
+/// finding about this machine; `None` for a missing setting and the like,
+/// which the `ESP` row alone says (bd DAS-Backup-Manager-eg4j.22).
+fn esp_warning(why: &str) -> Option<&'static str> {
+    use crate::mount::{
+        ESP_CLONED, ESP_DEVICE_UNKNOWN, ESP_DEVICE_UNREAD, ESP_NOT_TAKEN_DOWN, ESP_OTHER_MOUNT,
+    };
+    [
+        (ESP_NOT_TAKEN_DOWN, ESP_NOT_READ_WARNING),
+        (
+            ESP_DEVICE_UNKNOWN,
+            "the ESP was not read: another program has it mounted and its device could not be \
+             read (see the ESP row)",
+        ),
+        (
+            ESP_DEVICE_UNREAD,
+            "the ESP was not read: its device could not be read (see the ESP row)",
+        ),
+        (
+            ESP_CLONED,
+            "the ESP was not read: another partition carries its PARTUUID (see the ESP row)",
+        ),
+        (
+            ESP_OTHER_MOUNT,
+            "the ESP was not read: something else is mounted where it was looked for (see the \
+             ESP row)",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(marker, warning)| why.contains(marker).then_some(warning))
+}
 
 /// One reason per kind of warning among `warnings`, for the one-line detail
 /// of a run: a boot warning's names btrbk, the ESP's names the ESP, and one of
@@ -1794,19 +1826,12 @@ pub fn status_noting_until(
                             assessment.esp_left_mounted = found.left_mounted;
                         }
                         Some(Err(why)) => {
-                            // Another program's mount of the ESP, held by a
-                            // process: a finding, a WARNING (bd
-                            // DAS-Backup-Manager-eg4j.19); a key not
-                            // configured stays a said row.
-                            if why.contains(crate::mount::ESP_HELD) {
-                                assessment.warnings.push(ESP_NOT_READ_WARNING.to_string());
-                            } else if why.contains(crate::mount::ESP_DEVICE_UNKNOWN) {
-                                assessment.warnings.push(
-                                    "the ESP was not read: another program has it mounted and \
-                                     its device could not be read (see the ESP row)"
-                                        .to_string(),
-                                );
-                            }
+                            // What stopped the reading may be a finding, a
+                            // WARNING (bd DAS-Backup-Manager-eg4j.19); a key
+                            // not configured stays a said row.
+                            assessment
+                                .warnings
+                                .extend(esp_warning(&why).map(String::from));
                             assessment.esp = Some(format!("not checked: {why}"));
                         }
                         None => {}
@@ -5009,7 +5034,7 @@ mod tests {
         let held: &'static str = Box::leak(
             format!(
                 "PARTUUID=x is mounted at /run/media/u/E: pid 300 kate holds it — not read ({})",
-                crate::mount::ESP_HELD
+                crate::mount::ESP_NOT_TAKEN_DOWN
             )
             .into_boxed_str(),
         );
@@ -5018,7 +5043,7 @@ mod tests {
         assert!(
             a3.warnings
                 .iter()
-                .any(|w| w.contains("another program holds its mount")),
+                .any(|w| w.contains("another program's mount of it was not taken down")),
             "{:?}",
             a3.warnings
         );
@@ -5055,11 +5080,42 @@ mod tests {
             a4.warnings
         );
         assert!(
-            !a4.warnings.iter().any(|w| w.contains("holds its mount")),
+            !a4.warnings.iter().any(|w| w.contains("was not taken down")),
             "{:?}",
             a4.warnings
         );
         assert_eq!(classify(&entries, None).0, RecordStatus::Warn);
+        // The other ways it goes unread for what is on this machine: each a
+        // WARNING that says which (bd DAS-Backup-Manager-eg4j.22).
+        for (why, row) in [
+            (
+                "PARTUUID=x: another partition carries the same PARTUUID; not read",
+                "another partition carries its PARTUUID",
+            ),
+            (
+                "PARTUUID=x is mounted at /media/x — another partition with that PARTUUID, or \
+                 another filesystem, is mounted there; not read",
+                "something else is mounted where it was looked for",
+            ),
+            (
+                "PARTUUID=x: /dev/disk/by-partuuid/x is not a block device — not read (its \
+                 device could not be read)",
+                "its device could not be read",
+            ),
+            (
+                "PARTUUID=x is mounted at /run/media/u/E: /run/media/u/E will not unmount — not \
+                 read (another program's mount of it was not taken down)",
+                "another program's mount of it was not taken down",
+            ),
+        ] {
+            let entries = read(&listed, &|_, _| Some(Err(why.to_string())));
+            let a = assessment(&entries);
+            assert_eq!(
+                a.warnings,
+                [format!("the ESP was not read: {row} (see the ESP row)")]
+            );
+            assert_eq!(classify(&entries, None).0, RecordStatus::Warn);
+        }
         // Read and complete: said, so it is never mistaken for not asked.
         let entries = read(&listed, &|_, _| {
             Some(Ok(esp::Findings {

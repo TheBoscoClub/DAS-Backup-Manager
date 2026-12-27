@@ -3431,7 +3431,7 @@ pub const ESP_MOUNT_ROOT: &str = "/run/das-backup/esp";
 /// another program (udisks, a unit, by hand) it is cleared by the stop policy
 /// as a job that writes nothing clears it (bd DAS-Backup-Manager-eg4j.19): an
 /// idle mount is unmounted and the reading goes on; one something uses is not
-/// read, the user named, nothing signalled ([`ESP_HELD`]). Mounted at its own
+/// read, the user named, nothing signalled ([`ESP_NOT_TAKEN_DOWN`]). Mounted at its own
 /// directory, an earlier reading left it, and it is taken down as a target an
 /// earlier job left is (bd jgm).
 ///
@@ -3456,14 +3456,26 @@ pub fn read_recovery_esp<T>(
 }
 
 /// What a "not read" ESP's text says when another program's mount of it was
-/// held by something: a finding of the reading (a WARN row), not a missing
-/// setting (bd DAS-Backup-Manager-eg4j.19).
-pub const ESP_HELD: &str = "held by another program";
+/// not taken down — something holds it, or the unmount was refused: a finding
+/// of the reading (a WARN row), not a missing setting (bd
+/// DAS-Backup-Manager-eg4j.19).
+pub const ESP_NOT_TAKEN_DOWN: &str = "another program's mount of it was not taken down";
 
 /// The same when the ESP is mounted by another program and the device of its
 /// partition could not be read, so nothing was cleared: a WARN row too, but
 /// not "held", which nobody looked at (bd DAS-Backup-Manager-eg4j.22).
 pub const ESP_DEVICE_UNKNOWN: &str = "mounted by another program, its device unknown";
+
+/// The same with the ESP mounted nowhere.
+pub const ESP_DEVICE_UNREAD: &str = "its device could not be read";
+
+/// The same when the partition answering to the ESP's PARTUUID is not the
+/// drive's own (a cloned GPT).
+pub const ESP_CLONED: &str = "another partition carries the same PARTUUID";
+
+/// The same when the mount found where the PARTUUID was said to be mounted is
+/// another device's: a clone's, or an unrelated filesystem's.
+pub const ESP_OTHER_MOUNT: &str = "or another filesystem, is mounted there";
 
 /// A reading of a recovery drive's ESP ([`read_recovery_esp`]): what `read`
 /// said, or why it was not asked, and — when the ESP could not be taken down
@@ -3541,7 +3553,7 @@ fn mount_read_unmount<T>(
     let is_drive_s = |where_: &str| -> Result<(), String> {
         let dev = (clear.block_dev)(part_s).map_err(|e| {
             if where_.is_empty() {
-                format!("{spec}: {e} — not read")
+                format!("{spec}: {e} — not read ({ESP_DEVICE_UNREAD})")
             } else {
                 format!("{spec}{where_}: {e} — not read ({ESP_DEVICE_UNKNOWN})")
             }
@@ -3551,7 +3563,7 @@ fn mount_read_unmount<T>(
         } else {
             Err(format!(
                 "{spec}{where_}: {part_s} is device {dev}, but this drive's partition with that \
-                 PARTUUID is {}:{} — another partition carries the same PARTUUID; not read",
+                 PARTUUID is {}:{} — {ESP_CLONED}; not read",
                 drive_dev.0, drive_dev.1
             ))
         }
@@ -3573,8 +3585,8 @@ fn mount_read_unmount<T>(
                 // by the stop policy of a job that writes nothing. The
                 // partition by the drive's own device number for it, once
                 // by-partuuid is shown to be that device (review B1).
-                let held = |why: &str| {
-                    format!("{spec} is mounted at {there}: {why} — not read ({ESP_HELD})")
+                let kept = |why: &str| {
+                    format!("{spec} is mounted at {there}: {why} — not read ({ESP_NOT_TAKEN_DOWN})")
                 };
                 is_drive_s(&format!(" is mounted at {there}"))?;
                 let id = crate::holders::PartitionId {
@@ -3589,7 +3601,7 @@ fn mount_read_unmount<T>(
                     None,
                     &crate::progress::NullProgress,
                 )
-                .map_err(|why| held(&why))?
+                .map_err(|why| kept(&why))?
                 {
                     // findmnt saw the PARTUUID mounted there, yet no mount of
                     // the drive's partition is: another partition's, and the
@@ -3607,8 +3619,8 @@ fn mount_read_unmount<T>(
                         return Err(match other {
                             Some(n) => format!(
                                 "{spec} is mounted at {there}, but that mount is device {}, not \
-                                 this drive's partition ({}:{}) — another partition carries the \
-                                 same PARTUUID; not read",
+                                 this drive's partition ({}:{}) — another partition with that \
+                                 PARTUUID, {ESP_OTHER_MOUNT}; not read",
                                 n.dev, drive_dev.0, drive_dev.1
                             ),
                             None => format!(
@@ -3702,7 +3714,7 @@ fn mount_read_unmount<T>(
         }
         Some((Some(_), Some(d))) if majmin(&d) == Some(drive_dev) => read(&dir),
         Some((Some(_), Some(d))) => Err(format!(
-            "{dir_s} holds device {d}, not this drive's partition {}:{} — not read",
+            "{dir_s} holds device {d}, not this drive's partition {}:{} — {ESP_CLONED}; not read",
             drive_dev.0, drive_dev.1
         )),
         _ => Err(format!(
@@ -9949,7 +9961,7 @@ mod tests {
         assert!(
             why.contains("pid 300")
                 && why.contains("never stops a process")
-                && why.contains(ESP_HELD),
+                && why.contains(ESP_NOT_TAKEN_DOWN),
             "{why}"
         );
         assert!(!read_ran);
@@ -10045,7 +10057,10 @@ mod tests {
     fn esp_mounted_elsewhere_held_by_a_writer_is_not_read_and_not_signalled() {
         let (r, runner, host, read_ran) = read_esp_elsewhere(Some(esp_user(301, "0100002")));
         let why = r.unwrap_err();
-        assert!(why.contains("pid 301") && why.contains(ESP_HELD), "{why}");
+        assert!(
+            why.contains("pid 301") && why.contains(ESP_NOT_TAKEN_DOWN),
+            "{why}"
+        );
         assert!(!read_ran);
         assert!(host.signals().is_empty());
         assert!(argvs(&runner, "umount").is_empty());
@@ -10071,13 +10086,75 @@ mod tests {
             why.contains("/media/someone") && why.contains("not a block device"),
             "{why}"
         );
-        assert!(!why.contains(ESP_HELD), "{why}");
+        assert!(!why.contains(ESP_NOT_TAKEN_DOWN), "{why}");
         assert!(
             why.contains("mounted by another program, its device unknown"),
             "{why}"
         );
         assert!(argvs(&runner, "mount").is_empty() && argvs(&runner, "umount").is_empty());
         assert!(!ran);
+    }
+
+    /// Mounted nowhere and the partition's device not told: said as that
+    /// (bd DAS-Backup-Manager-eg4j.22).
+    #[test]
+    fn an_esp_mounted_nowhere_whose_partition_is_no_block_device_says_so() {
+        let scratch = tempfile::tempdir().unwrap();
+        let [s, q] = unmounted_host();
+        let runner = ScriptedRunner::with_rules(&[s, q, verified()]);
+        let (r, ran) = read_esp_on(&Host::default(), &runner, scratch.path(), &esp_drive_ids());
+        let why = r.read.unwrap_err();
+        assert!(why.contains("its device could not be read"), "{why}");
+        assert!(!ran && argvs(&runner, "mount").is_empty() && argvs(&runner, "umount").is_empty());
+    }
+
+    /// Another program's idle mount that will not come down is not "held by
+    /// another program": nothing was seen holding it (bd
+    /// DAS-Backup-Manager-eg4j.22).
+    #[test]
+    fn an_esp_mounted_elsewhere_that_will_not_unmount_is_not_said_to_be_held() {
+        let scratch = tempfile::tempdir().unwrap();
+        let pdir = scratch.path().join("by-partuuid");
+        let mut host = esp_mounted_by_udisks(None);
+        host.read_only_job = true;
+        host.block_devs.push((
+            pdir.join(ESP_PU).to_str().unwrap().to_string(),
+            "8:17".to_string(),
+        ));
+        let [_, q] = unmounted_host();
+        let runner = ScriptedRunner::with_rules(&[
+            (
+                "-S",
+                Reply::Exit {
+                    code: 0,
+                    stdout: leak(format!("{ESP_AT}\n")),
+                    stderr: "",
+                },
+            ),
+            ("--no-canonicalize", Reply::exit(32)),
+            q,
+            verified(),
+        ]);
+        let read = |_: &Path| Ok(vec!["found".to_string()]);
+        let r = host.with_clear(&runner, |c| {
+            read_recovery_esp_with(
+                &*runner,
+                scratch.path(),
+                c,
+                &pdir,
+                &esp_target(Some(ESP_PU)),
+                &esp_drive_ids(),
+                &read,
+            )
+        });
+        let why = r.read.unwrap_err();
+        assert!(
+            why.contains("will not unmount")
+                && why.contains("another program's mount of it was not taken down"),
+            "{why}"
+        );
+        assert!(!why.contains("held by another program"), "{why}");
+        assert!(argvs(&runner, "mount").is_empty());
     }
 
     // --- review B1 (bd eg4j.19): the ESP is the drive's own partition by
@@ -10213,7 +10290,7 @@ mod tests {
         let why = r.read.unwrap_err();
         assert!(why.contains("/boot") && why.contains("not read"), "{why}");
         assert!(
-            why.contains("259:5") && why.contains("another partition carries the same PARTUUID"),
+            why.contains("259:5") && why.contains("or another filesystem, is mounted there"),
             "{why}"
         );
         assert!(!ran);
@@ -10263,6 +10340,10 @@ mod tests {
         let (r, ran) = read_esp_on(&host, &runner, scratch.path(), &esp_drive_ids());
         let why = r.read.unwrap_err();
         assert!(why.contains("259:5") && why.contains("not read"), "{why}");
+        assert!(
+            why.contains("another partition carries the same PARTUUID"),
+            "{why}"
+        );
         assert!(!ran);
         assert_eq!(argvs(&runner, "umount").len(), 1);
     }

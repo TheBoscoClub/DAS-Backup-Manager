@@ -258,6 +258,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - With no btrbk config there is no `WARNING` row, so the `btrbk at boot` row now gives a spent budget's reason
   - A timer only an `Alias=` link names is no longer listed under `Enabled timers` unless the boot asks for it by that name, or not all of the boot could be read
 
+- **Every unread recovery ESP that means something is wrong now has a `WARNING` row** (bd `DAS-Backup-Manager-eg4j.22`)
+  - A cloned PARTUUID, something else mounted where the ESP was looked for, and an unreadable device with the ESP mounted nowhere said so only in the `ESP` row
+  - A mount that would not unmount was reported as "held by another program"; it now reads "not taken down". What is mounted, unmounted or refused is unchanged
+
 - **A recovery drive's boot shows its progress messages, and no longer dumps core over them** (`das-recovery-state-sync.sh` 2.1.2, bd `DAS-Backup-Manager-eg4j.11`): plymouth's client takes at most 254 bytes of text and aborts above 255, and the fixed header alone was over 200, so almost every message aborted it, three or four core dumps a boot; the header is shorter, and a longer text is cut
 
 - **A provision whose live system was started no longer reports it as not booted** (`recovery-os-vm.sh` 2.9.1, bd `DAS-Backup-Manager-eg4j.40`): when its guest agent never answered, the summary's `Live system` row read `not booted`; it now reads `started; its guest agent never answered`

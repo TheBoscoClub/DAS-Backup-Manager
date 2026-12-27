@@ -3341,7 +3341,11 @@ exit 1 is WARN, its detail saying
 .BR stale ,
 .BR "btrbk may run at boot" ,
 .B its ESP was not read
-(another program holds its mount) or several of them, as the section's
+(and, in its
+.B WARNING
+row, why: another program's mount of it not taken down,
+another partition with its PARTUUID, something else mounted where it was
+looked for, or its device unread) or several of them, as the section's
 .B Result
 and
 .B WARNING
