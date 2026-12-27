@@ -112,7 +112,8 @@ pub const EARLIEST_TRUSTED_DATE: &str = "2026-01-01";
 /// unit in `expire::longest_window_days`, the smallest one above a single
 /// day: a forward jump inside it brings an expiry forward by at most a week,
 /// and a refusal costs one night, since the run that refused then records a
-/// row of its own (bd DAS-Backup-Manager-12k).
+/// row of its own (bd DAS-Backup-Manager-12k). That run reports it as a
+/// warning, not a failure (bd DAS-Backup-Manager-su1b.37).
 pub const MAX_DAYS_PAST_LAST_RUN: i64 = 7;
 
 /// Why `today` cannot be trusted because it is too far past the newest

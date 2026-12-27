@@ -184,8 +184,15 @@ pub struct ExpireOutcome {
     /// Why a fully expired entry could not be removed from the config.
     pub config_error: Option<String>,
     /// Why nothing was judged expired: the system clock cannot be trusted
-    /// (`caldate::untrusted_clock`, `caldate::clock_far_past_last_run`, or an index that cannot be read). Set only when a retired entry exists.
+    /// (`caldate::untrusted_clock`), or an index that cannot be read leaves it
+    /// unchecked. Set only when a retired entry exists.
     pub clock_error: Option<String>,
+    /// Why nothing was judged expired: the clock is far past the newest
+    /// recorded run (`caldate::clock_far_past_last_run`), as it is after a PC
+    /// was off that long. As strict as `clock_error` about deleting, but a
+    /// warning, not a failure (operator, bd DAS-Backup-Manager-su1b.37). Set
+    /// only when a retired entry exists.
+    pub clock_gap: Option<String>,
 }
 
 impl ExpireOutcome {
@@ -199,6 +206,11 @@ impl ExpireOutcome {
                 .iter()
                 .flat_map(|e| &e.locations)
                 .any(|l| matches!(l.state, LocationState::DeleteFailed { .. }))
+    }
+
+    /// Nothing failed, and nothing was deleted because of `clock_gap`.
+    pub fn held_by_clock_gap(&self) -> bool {
+        !self.failed() && self.clock_gap.is_some()
     }
 
     /// Every snapshot path actually deleted, for pruning the index.
@@ -463,16 +475,20 @@ pub fn expire_retired(
     // A clock before 2026, or far past the newest recorded backup run (bd
     // DAS-Backup-Manager-12k). An index that is there but cannot be read
     // leaves the second unchecked, so it refuses too.
-    let clock_error = untrusted_clock(today).or_else(|| {
-        match crate::db::newest_backup_run_read_only(db) {
-            Ok(newest) => clock_far_past_last_run(today, newest),
-            Err(e) => Some(format!(
-                "the newest backup run could not be read from the index ({e}) — the system clock cannot be checked against it"
-            )),
-        }
-    });
+    let (clock_error, clock_gap) = match untrusted_clock(today) {
+        Some(why) => (Some(why), None),
+        None => match crate::db::newest_backup_run_read_only(db) {
+            Ok(newest) => (None, clock_far_past_last_run(today, newest)),
+            Err(e) => (
+                Some(format!(
+                    "the newest backup run could not be read from the index ({e}) — the system clock cannot be checked against it"
+                )),
+                None,
+            ),
+        },
+    };
     // `None`: nothing may be judged expired against this clock.
-    let trusted_today = clock_error.is_none().then_some(today);
+    let trusted_today = (clock_error.is_none() && clock_gap.is_none()).then_some(today);
     let mut entries = Vec::new();
 
     for source in &config.sources {
@@ -653,8 +669,9 @@ pub fn expire_retired(
         }
     }
     Ok(ExpireOutcome {
-        // Only worth a failure when there was something it stopped.
+        // Only worth reporting when there was something it stopped.
         clock_error: clock_error.filter(|_| !entries.is_empty()),
+        clock_gap: clock_gap.filter(|_| !entries.is_empty()),
         entries,
         config_error,
     })
@@ -703,7 +720,7 @@ pub fn format_expire_report(outcome: &ExpireOutcome, dry_run: bool) -> String {
     }
     let plural = |n: usize| if n == 1 { "snapshot" } else { "snapshots" };
     let mut r = String::from("RETIRED SUBVOLUMES\n");
-    if let Some(why) = &outcome.clock_error {
+    if let Some(why) = outcome.clock_error.as_ref().or(outcome.clock_gap.as_ref()) {
         r.push_str(&format!("  NOTHING DELETED: {why}\n"));
     }
     for entry in &outcome.entries {
@@ -1863,6 +1880,7 @@ mod tests {
             }],
             config_error: None,
             clock_error: None,
+            clock_gap: None,
         };
         for ok in [
             LocationState::Empty,
@@ -1976,6 +1994,7 @@ mod tests {
             }],
             config_error: Some("disk full".into()),
             clock_error: None,
+            clock_gap: None,
         };
         let text = format_expire_report(&out, false);
         for line in [
@@ -2161,6 +2180,7 @@ mod tests {
             }],
             config_error: None,
             clock_error: None,
+            clock_gap: None,
         };
         let text = format_expire_report(&one, false);
         assert!(
@@ -2535,6 +2555,7 @@ mod tests {
             }],
             config_error: None,
             clock_error: None,
+            clock_gap: None,
         };
         assert!(
             format_expire_report(&out, false).contains(
@@ -2838,7 +2859,7 @@ mod tests {
             let out = expire_retired(&rig.config_path, &rig.db(), false, today, &runner, &mounted)
                 .unwrap();
             assert!(small.exists(), "{today}");
-            assert!(out.failed(), "{today}");
+            assert!(out.failed() && !out.held_by_clock_gap(), "{today}");
             assert!(out.deleted_paths().is_empty());
             let text = format_expire_report(&out, false);
             assert!(text.contains("  NOTHING DELETED: "), "{text}");
@@ -2862,7 +2883,7 @@ mod tests {
     /// it would bring every retired series' expiry forward by the jump (bd
     /// DAS-Backup-Manager-12k).
     #[test]
-    fn a_clock_far_ahead_of_the_newest_backup_run_deletes_nothing_and_fails_loudly() {
+    fn a_clock_far_ahead_of_the_newest_backup_run_deletes_nothing_and_warns() {
         let rig = rig();
         let small = rig.snap("small/ssd", "opt.20260930T0323");
         let runner = rig.deleting(&[&small]);
@@ -2879,7 +2900,8 @@ mod tests {
         )
         .unwrap();
         assert!(small.exists());
-        assert!(out.failed());
+        // A warning, not a failure (bd DAS-Backup-Manager-su1b.37).
+        assert!(!out.failed() && out.held_by_clock_gap());
         assert!(out.deleted_paths().is_empty());
         assert!(runner.calls().is_empty(), "{:?}", runner.calls());
         let text = format_expire_report(&out, false);
@@ -2962,7 +2984,7 @@ mod tests {
         )
         .unwrap();
         assert!(small.exists());
-        assert!(out.failed());
+        assert!(out.failed() && !out.held_by_clock_gap());
         assert!(runner.calls().is_empty(), "{:?}", runner.calls());
         let text = format_expire_report(&out, false);
         assert!(text.contains("  NOTHING DELETED: "), "{text}");

@@ -1240,3 +1240,68 @@ fn a_handed_down_singleton_is_proven_before_sync_or_expire_runs() {
     );
     assert!(!db.exists());
 }
+
+/// The clock guard alone (the PC was off for more than 7 days) has an exit
+/// status of its own, which `backup-run.sh` records as WARN; a clock before
+/// 2026 or an index that cannot be read still exits 1 (bd
+/// DAS-Backup-Manager-su1b.37).
+#[test]
+fn expire_held_by_a_gap_since_the_last_run_exits_4_and_an_unreadable_index_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let text = std::fs::read_to_string(&config).unwrap().replace(
+        "name = \"@\"\n",
+        "name = \"@\"\n[[source.subvolumes]]\nname = \"@gone\"\nretired = \"2026-10-01\"\n",
+    );
+    std::fs::write(&config, &text).unwrap();
+    let db = dir.path().join("index.db");
+    let record = |days_ago: i64| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        buttered_dasd::db::Database::open(&db)
+            .unwrap()
+            .insert_backup_run(&buttered_dasd::db::NewBackupRun {
+                timestamp: now - days_ago * 86_400,
+                success: true,
+                mode: "incremental",
+                snaps_created: Some(0),
+                snaps_sent: Some(0),
+                bytes_sent: Some(0),
+                duration_secs: 1,
+                errors: &[],
+            })
+            .unwrap();
+    };
+    let expire = || {
+        btrdasd(&[
+            "subvol",
+            "expire",
+            "--config",
+            config.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+        ])
+    };
+
+    record(30);
+    let out = expire();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(stdout.contains("  NOTHING DELETED: "), "{stdout}");
+    assert_eq!(out.status.code(), Some(4), "{stdout}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+
+    // Once a run is recorded the guard has nothing to say.
+    record(1);
+    let out = expire();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(!stdout.contains("NOTHING DELETED"), "{stdout}");
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+
+    std::fs::write(&db, b"not a sqlite database at all, just text").unwrap();
+    let out = expire();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(stdout.contains("  NOTHING DELETED: "), "{stdout}");
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+}

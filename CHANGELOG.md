@@ -172,6 +172,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The first backup after more than 7 days off is a WARN, no longer FAILED** (`backup-run.sh` 4.30.0, bd `DAS-Backup-Manager-su1b.37`): when the only objection is that the last recorded run is over 7 days old, the `Retired expiry` row reads `WARN` and the run exits 0, from the timers, the command line and the GUI alike
+  - Still nothing of a retired subvolume is deleted on that run; the next one expires as usual
+  - `btrdasd subvol expire` exits 4 in this case; a clock before 2026 or an index that cannot be read still fails with 1
+
 - **A short step of an unattended recovery-drive session no longer costs 10 seconds** (`recovery-os-vm.sh` 2.9.2, bd `DAS-Backup-Manager-xmbl`): each step was first looked at 5 s after its start, and one that printed anything once more 5 s later; the looks now come 0.5, 2 and 5 s after the start, then every 5 s, and the look that finds a step ended also takes the rest of its output
   - The claim, the guard and `--timeout` are checked before every look, the early ones too; time limits and the wait for a silent agent are unchanged
 
@@ -617,7 +621,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A later `target_subdirs` entry is no longer searched: btrbk does not write there, so a snapshot found there is an old series, and a full run used to rebuild `@` from it
   - The one absence left reads `No source lists <subvol>` (was `No source declares target_subdirs for <subvol>`), on both paths
 
-- **The future-clock refusal says when it clears on its own** (bd `DAS-Backup-Manager-5237.11`, operator decision: it stays a FAIL): expiry's `more than 7 days after the newest recorded backup run` reason now adds that if backups were simply off that long, it clears on the next run, once this one is recorded — a real outage and a clock that jumped forward look the same from inside one run
+- **The future-clock refusal says when it clears on its own** (bd `DAS-Backup-Manager-5237.11`): expiry's `more than 7 days after the newest recorded backup run` reason now adds that if backups were simply off that long, it clears on the next run, once this one is recorded — a real outage and a clock that jumped forward look the same from inside one run
 
 - **A slow `HealthQuery` line now accounts for all of its time** (bd `DAS-Backup-Manager-tobl`): the helper's journal line named only the slowest timed steps, and on 2026-11-01, during a DAS scrub, a 15.7 s reply's slowest step was 0.2 s — the wait was somewhere no step covered. The walk for the newest snapshot (`latest_snapshot_time`, which stats every snapshot on every target) is now the `last backup` step, the helper records its `config load` and the `queued` wait for a blocking thread, and the line ends `; untimed N s` with whatever is left
 

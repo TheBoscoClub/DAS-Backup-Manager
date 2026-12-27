@@ -1,9 +1,12 @@
 #!/bin/bash
 # backup-run.sh - Run btrbk backup to DAS drives (config-driven)
-# Version: 4.29.1
+# Version: 4.30.0
 # Date: 2026-12-27
 #
 # Features:
+#   - The first run after more than 7 days without one is a WARN, no longer a
+#     FAIL, when only the expiry's clock guard objects: nothing is deleted, and
+#     the next run expires as usual (v4.30.0, bd DAS-Backup-Manager-su1b.37).
 #   - "Next scheduled:" names a time in a timer-fired report too (v4.29.1, bd
 #     DAS-Backup-Manager-3gzs.17): worked out from the timer's OnCalendar
 #     rules, with its random delay named, when systemd gives no next run.
@@ -2252,11 +2255,16 @@ expire_retired_subvolumes() {
 
     local rc=0
     SUBVOL_EXPIRE_REPORT="$(DAS_BACKUP_LOCK_FD=9 "$BTRDASD_BIN" "${args[@]}")" || rc=$?
-    if [[ $rc -ne 0 ]]; then
+    # 4: held only by the time since the last recorded run
+    # (EXPIRE_HELD_BY_CLOCK_GAP in main.rs); any other nonzero is a failure.
+    if [[ $rc -ne 0 && $rc -ne 4 ]]; then
         record_op "subvol_expire" "FAIL" "exit code $rc — see RETIRED SUBVOLUMES in the report"
         log_error "Expiry of retired subvolumes failed (exit $rc)"
     elif [[ "$held_back" == "true" ]]; then
         record_op "subvol_expire" "SKIP" "not performed: subvolume sync failed this run; dry run shown"
+    elif [[ $rc -eq 4 ]]; then
+        record_op "subvol_expire" "WARN" "nothing deleted: more than 7 days since the last recorded backup run — see RETIRED SUBVOLUMES in the report"
+        log_warn "Retired subvolumes not expired: more than 7 days since the last recorded backup run"
     else
         record_op "subvol_expire" "OK"
     fi
@@ -4941,7 +4949,7 @@ RESULT
   $overall_status  ($n_ops operations: $n_fail FAIL, $n_warn WARN, $((n_ops - n_fail - n_warn)) OK or not applicable)
 
 ===============================================================
-  backup-run.sh v4.29.1
+  backup-run.sh v4.30.0
   Next scheduled: $(next_scheduled)
 ===============================================================
 REPORT

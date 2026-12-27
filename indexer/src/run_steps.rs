@@ -208,6 +208,10 @@ pub enum ExpireRun {
         section: String,
         failure: Option<String>,
     },
+    /// It ran and deleted nothing, held only by the time since the last
+    /// recorded run (`expire::ExpireOutcome::held_by_clock_gap`); the section
+    /// says so.
+    HeldByClockGap { section: String },
     /// It could not be asked at all.
     Unavailable(String),
 }
@@ -235,6 +239,9 @@ pub fn expire_at(
             }
         };
     let mut section = crate::expire::format_expire_report(&outcome, dry_run);
+    if outcome.held_by_clock_gap() {
+        return ExpireRun::HeldByClockGap { section };
+    }
     let mut failure = outcome.failed().then(|| "exit code 1".to_string());
     // Snapshots are gone and the index still lists them: the run's history
     // would show backups that no longer exist.
@@ -257,11 +264,12 @@ pub fn expire_at(
     ExpireRun::Performed { section, failure }
 }
 
-/// Why a step that ran is `Skip`, `Ok` or `Fail`.
+/// Why a step that ran is `Skip`, `Ok`, `Warn` or `Fail`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpiryStatus {
     Ok,
     Skip,
+    Warn,
     Fail,
 }
 
@@ -270,6 +278,7 @@ impl ExpiryStatus {
         match self {
             Self::Ok => "OK",
             Self::Skip => "SKIP",
+            Self::Warn => "WARN",
             Self::Fail => "FAIL",
         }
     }
@@ -294,12 +303,27 @@ pub const NARROW_SELECTION: &str = "not performed: a run of a selection (the nig
 /// Why a run whose sync failed only shows what it would expire.
 pub const SYNC_FAILED: &str = "not performed: subvolume sync failed this run; dry run shown";
 
+/// Why an expiry held only by the time since the last recorded run is a
+/// warning, worded as `backup-run.sh` words it (bd DAS-Backup-Manager-su1b.37).
+pub const CLOCK_GAP: &str = "nothing deleted: more than 7 days since the last recorded backup run — see RETIRED SUBVOLUMES in the report";
+
 impl ExpiryStep {
     pub fn failed(&self) -> bool {
         matches!(
             self,
             Self::Ran {
                 status: ExpiryStatus::Fail,
+                ..
+            }
+        )
+    }
+
+    /// Held by the clock gap: the report's overall status says WARNINGS.
+    pub fn has_warnings(&self) -> bool {
+        matches!(
+            self,
+            Self::Ran {
+                status: ExpiryStatus::Warn,
                 ..
             }
         )
@@ -325,7 +349,7 @@ impl ExpiryStep {
     /// The step after the command answered `run`; `held_back` when only a dry
     /// run was allowed because the sync failed.
     pub fn from_run(run: ExpireRun, held_back: bool) -> Self {
-        let (mut section, failure) = match run {
+        let (mut section, failure, clock_gap) = match run {
             ExpireRun::Unavailable(why) => {
                 return Self::Ran {
                     status: ExpiryStatus::Skip,
@@ -333,7 +357,8 @@ impl ExpiryStep {
                     section: String::new(),
                 };
             }
-            ExpireRun::Performed { section, failure } => (section, failure),
+            ExpireRun::Performed { section, failure } => (section, failure, false),
+            ExpireRun::HeldByClockGap { section } => (section, None, true),
         };
         if held_back && !section.is_empty() {
             // After the section's header line, before the dry-run lines.
@@ -348,6 +373,7 @@ impl ExpiryStep {
                 format!("{why} — see RETIRED SUBVOLUMES in the report"),
             ),
             None if held_back => (ExpiryStatus::Skip, SYNC_FAILED.to_string()),
+            None if clock_gap => (ExpiryStatus::Warn, CLOCK_GAP.to_string()),
             None => (ExpiryStatus::Ok, "n/a".to_string()),
         };
         Self::Ran {
@@ -578,6 +604,24 @@ mod tests {
         );
         // A failure stays a failure even when held back.
         assert!(ExpiryStep::from_run(performed("", Some("x")), true).failed());
+    }
+
+    /// The PC was off for more than 7 days: a warning, and still a skip when
+    /// the sync failed too (bd DAS-Backup-Manager-su1b.37).
+    #[test]
+    fn an_expiry_held_by_the_clock_gap_is_a_warning_with_the_scripts_wording() {
+        let held = || ExpireRun::HeldByClockGap {
+            section: "RETIRED SUBVOLUMES\n  NOTHING DELETED: x\n".into(),
+        };
+        let step = ExpiryStep::from_run(held(), false);
+        assert_eq!(step.row(), format!("WARN  ({CLOCK_GAP})"));
+        assert!(!step.failed());
+        assert_eq!(
+            ExpiryStep::from_run(held(), true).row(),
+            format!("SKIP  ({SYNC_FAILED})")
+        );
+        let script = include_str!("../../scripts/backup-run.sh");
+        assert!(script.contains(CLOCK_GAP), "the script words it otherwise");
     }
 
     #[test]

@@ -2167,9 +2167,13 @@ snapshots; nor at a location whose newest snapshot of the series is dated
 more than a day after the retirement date (that date is wrong). Nothing of an
 entry is deleted while a path with its name exists on its mounted source
 volume, and nothing at all while the system clock reads before 2026\-01\-01,
-or more than 7 days after the newest backup run recorded in
-.BR \-\-db ,
-or while that database is there but cannot be read (reported, exit 1). With no
+or while the database named by
+.B \-\-db
+is there but cannot be read (reported, exit 1), or while the clock reads more
+than 7 days after the newest backup run recorded in it (reported, exit 4: the
+PC was off that long, or the clock jumped;
+.B backup\-run.sh
+records a warning, and the next run expires as usual). With no
 database, or no run recorded in it, only the 2026 check applies. Live
 subvolumes are never touched by expiry. Run by hand, it keeps every retired entry whose source
 volume is not mounted. When the run's sync failed,
@@ -2215,7 +2219,10 @@ ran and nothing failed;
 something failed, including deleted snapshots that could not be removed from
 the index;
 .B 2
-the configuration could not be loaded.
+the configuration could not be loaded;
+.B 4
+nothing failed, and nothing was deleted only because the newest recorded
+backup run is more than 7 days old.
 .\"
 .SS health
 Show backup system health \(em drive status, SMART diagnostics,
@@ -4236,6 +4243,11 @@ what was restored stays in place.
 .BR "btrdasd forget" " and " purge :
 some copy was skipped or could not be deleted, or the index could not be
 updated; a dry run too, when a copy could not be reached.
+.TP
+.B 4
+.BR "btrdasd subvol expire" :
+nothing failed, and nothing was deleted only because the newest recorded
+backup run is more than 7 days old.
 .TP
 .B 75
 .B walk

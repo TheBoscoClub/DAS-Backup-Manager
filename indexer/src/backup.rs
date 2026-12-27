@@ -3581,6 +3581,10 @@ fn expiry_step(
                 LogLevel::Error,
                 format!("Expiry of retired subvolumes failed: {detail}"),
             ),
+            run_steps::ExpiryStatus::Warn => (
+                LogLevel::Warning,
+                format!("Expiry of retired subvolumes: {detail}"),
+            ),
             _ => (LogLevel::Info, format!("Retired expiry {}", step.row())),
         };
         progress.on_log(level, &line);
@@ -13709,6 +13713,25 @@ Legend:
                     == "Retired expiry: a delete failed — see RETIRED SUBVOLUMES in the report"),
             "{:?}",
             run.result.errors
+        );
+    }
+
+    #[test]
+    fn an_expiry_held_by_the_clock_gap_warns_and_the_run_succeeds() {
+        let run = run_steps_with(
+            &mirror_live_config(),
+            &whole_selection(),
+            UsbLinkStep::NotChecked,
+            unchanged(),
+            ExpireRun::HeldByClockGap {
+                section: "RETIRED SUBVOLUMES\n  NOTHING DELETED: x\n".into(),
+            },
+            false,
+        );
+        assert!(run.result.success, "{:?}", run.result.errors);
+        assert_eq!(
+            run.result.expiry.row(),
+            format!("WARN  ({})", run_steps::CLOCK_GAP)
         );
     }
 

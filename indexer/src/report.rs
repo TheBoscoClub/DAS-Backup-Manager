@@ -333,6 +333,7 @@ pub fn format_report_from(
     } else if result.boot.has_warnings()
         || result.recovery_os.has_warnings()
         || result.usb_link.has_warnings()
+        || result.expiry.has_warnings()
         || sync.is_some_and(|s| crate::coverage::has_warnings_or_missing(s.coverage.as_ref()))
         || !data.raid_rows.is_empty()
         || !data.clear_rows.is_empty()
@@ -1429,6 +1430,20 @@ mod tests {
             narrow.contains("Status: ALL OPERATIONS SUCCESSFUL"),
             "{narrow}"
         );
+
+        // Held by the clock gap: the header and the mail subject say so too
+        // (bd DAS-Backup-Manager-su1b.37).
+        let mut held = result_with(Some(0), Some(0), 0, &[]);
+        held.expiry = crate::run_steps::ExpiryStep::from_run(
+            crate::run_steps::ExpireRun::HeldByClockGap {
+                section: "RETIRED SUBVOLUMES\n  NOTHING DELETED: x\n".into(),
+            },
+            false,
+        );
+        let held = format_report(&held, &Config::default());
+        assert!(held.contains("Retired expiry        WARN  ("), "{held}");
+        assert!(held.contains("Status: COMPLETED WITH WARNINGS"), "{held}");
+        assert_eq!(subject_status(&held), "SUCCESS WITH WARNINGS");
 
         // A failed expiry is not a btrbk send/receive failure.
         let mut failed = result_with(

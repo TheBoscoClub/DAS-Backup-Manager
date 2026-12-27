@@ -883,7 +883,9 @@ enum SubvolAction {
         action: CoverageAction,
     },
     /// Delete the backups of retired subvolumes that are past their window.
-    /// Expects the targets to be mounted.
+    /// Expects the targets to be mounted. Exits 0 when nothing failed, 1 on a
+    /// failure, 2 when it could not run, 4 when nothing was deleted only
+    /// because the last recorded backup run is more than 7 days old.
     Expire {
         /// Path to config.toml
         #[arg(long, default_value = DEFAULT_CONFIG)]
@@ -2150,6 +2152,11 @@ fn backup_run_line(result: &backup::BackupResult) -> String {
         result.duration_secs
     )
 }
+
+/// `subvol expire`'s exit status when only the time since the last recorded run
+/// held it back: `backup-run.sh` records exactly this one as WARN, every other
+/// nonzero status as FAIL (bd DAS-Backup-Manager-su1b.37).
+const EXPIRE_HELD_BY_CLOCK_GAP: i32 = 4;
 
 /// Whether `subvol expire` failed overall: the expiry itself did, or snapshots
 /// are gone and the index still lists them. The database is not opened at all
@@ -4257,6 +4264,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &db,
                 ) {
                     std::process::exit(1);
+                }
+                if outcome.held_by_clock_gap() {
+                    std::process::exit(EXPIRE_HELD_BY_CLOCK_GAP);
                 }
             }
         },

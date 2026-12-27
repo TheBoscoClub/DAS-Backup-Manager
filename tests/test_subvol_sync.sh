@@ -345,6 +345,19 @@ check "failing expire returns 0" "$rc" "0"
 check "failing expire records FAIL" "${OP_STATUS[subvol_expire]}" "FAIL"
 expire_retired_subvolumes run
 check "bare expire call under set -e survives a failing expire" "ok" "ok"
+# Exit 4: only the clock guard held it, more than 7 days since the last recorded
+# run (bd DAS-Backup-Manager-su1b.37). Any other nonzero status stays a FAIL.
+echo 4 >"$WORK/expire_rc"
+rc=0; expire_retired_subvolumes run || rc=$?
+check "expire held by the clock guard returns 0" "$rc" "0"
+check "expire held by the clock guard records WARN" "${OP_STATUS[subvol_expire]}" "WARN"
+check "the WARN says why" "${OP_STATUS[subvol_expire_detail]}" \
+    "nothing deleted: more than 7 days since the last recorded backup run — see RETIRED SUBVOLUMES in the report"
+for other in 2 3 5 75; do
+    echo "$other" >"$WORK/expire_rc"
+    expire_retired_subvolumes run
+    check "expire exit $other records FAIL" "${OP_STATUS[subvol_expire]}" "FAIL"
+done
 : >"$WORK/expire_out"; echo 0 >"$WORK/expire_rc"
 expire_retired_subvolumes run
 check "empty expire report is empty" "$SUBVOL_EXPIRE_REPORT" ""
@@ -392,6 +405,9 @@ check "failed sync, header-only section: note added, nothing else" "$SUBVOL_EXPI
 echo 1 >"$WORK/expire_rc"
 expire_retired_subvolumes run
 check "failed sync and a failing dry-run expire still records FAIL" "${OP_STATUS[subvol_expire]}" "FAIL"
+echo 4 >"$WORK/expire_rc"
+expire_retired_subvolumes run
+check "failed sync and the clock guard: recorded as not performed" "${OP_STATUS[subvol_expire]}" "SKIP"
 : >"$WORK/expire_out"; echo 0 >"$WORK/expire_rc"
 expire_retired_subvolumes run
 check "failed sync, nothing retired: no section" "$SUBVOL_EXPIRE_REPORT" ""

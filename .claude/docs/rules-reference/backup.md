@@ -236,9 +236,9 @@ entries must exist at all, and the history of the manual regime; the mechanism's
   (`RetiredBeforeNewest`: the clock was wrong at retirement, or the date was edited; one day is
   allowed because snapshot names are local time and `retired` is UTC). A retired entry whose
   source volume is not mounted, or has a path of that name, is kept everywhere (until sync revives it
-  or the path goes). A clock more than `caldate::MAX_DAYS_PAST_LAST_RUN` (7) days past the newest
-  `backup_runs` row, or an index that exists but cannot be read, deletes nothing and fails; no
-  index or no row: only the 2026 floor applies. A jump inside the bound, or one that persists past
+  or the path goes). An index that exists but cannot be read deletes nothing and fails. A clock more
+  than `caldate::MAX_DAYS_PAST_LAST_RUN` (7) days past the newest `backup_runs` row deletes nothing and
+  warns (exit 4, a WARN row; operator 2026-12-27, bd `su1b.37`). No index or no row: only the 2026 floor applies. A jump inside the bound, or one that persists past
   the run that records its row, is not caught; live subvolumes are never touched by expiry.
   `caldate::untrusted_clock` refuses a clock before 2026-01-01: sync stamps no retirement (adoption
   goes on), expiry deletes nothing; both fail loudly. `backup-run.sh` passes `--dry-run` to
