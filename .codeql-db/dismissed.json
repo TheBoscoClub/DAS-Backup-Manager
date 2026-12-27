@@ -1,0 +1,716 @@
+{
+ "_about": "Triage of the local CodeQL (security-extended) scan. Matching is exact on rule, file and line: a moved line returns for triage.",
+ "scanner": "codeql-scan-all",
+ "scan_date": "2026-12-26",
+ "triage_date": "2026-12-26",
+ "issue": "DAS-Backup-Manager-n6k1",
+ "dismissed": [
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/config.rs",
+   "line": 6026,
+   "decision": "dismissed",
+   "reason": "indexer/src/config.rs:3464 `booted_uuid`; indexer/src/config.rs:3474 `booted_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/config.rs",
+   "line": 6032,
+   "decision": "dismissed",
+   "reason": "indexer/src/config.rs:3464 `booted_uuid`; indexer/src/config.rs:3474 `booted_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/config.rs",
+   "line": 6046,
+   "decision": "dismissed",
+   "reason": "indexer/src/config.rs:3464 `booted_uuid`; indexer/src/config.rs:3474 `booted_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-storage-database",
+   "file": "indexer/src/db.rs",
+   "line": 1525,
+   "decision": "dismissed",
+   "reason": "indexer/src/db.rs:1526 `volume_uuid_column` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/health.rs",
+   "line": 3223,
+   "decision": "dismissed",
+   "reason": "indexer/src/health.rs:3222 `device_for_fs_uuid(&uuid)` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/main.rs",
+   "line": 43,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:602 `target.mount_uuid.as_deref()`; indexer/src/mount.rs:700 `target.mount_uuid.as_deref()`; indexer/src/mount.rs:2634 `uuid`; indexer/src/mount.rs:3124 `uuid`; indexer/src/raid_guard.rs:372 `dev_uuid`; indexer/src/raid_guard.rs:3296 `dev_uuid`; indexer/src/scrub.rs:2316 `fsuuid`; indexer/src/scrub.rs:2992 `fsuuid`; indexer/src/scrub.rs:3006 `fsuuid`; indexer/src/scrub.rs:3131 `fsuuid`; indexer/src/scrub.rs:3339 `fsuuid`; indexer/src/scrub.rs:3645 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/main.rs",
+   "line": 44,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:602 `target.mount_uuid.as_deref()`; indexer/src/mount.rs:700 `target.mount_uuid.as_deref()`; indexer/src/mount.rs:2634 `uuid`; indexer/src/mount.rs:3124 `uuid`; indexer/src/raid_guard.rs:372 `dev_uuid`; indexer/src/raid_guard.rs:3296 `dev_uuid`; indexer/src/scrub.rs:2316 `fsuuid`; indexer/src/scrub.rs:2992 `fsuuid`; indexer/src/scrub.rs:3006 `fsuuid`; indexer/src/scrub.rs:3131 `fsuuid`; indexer/src/scrub.rs:3339 `fsuuid`; indexer/src/scrub.rs:3645 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/main.rs",
+   "line": 45,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:602 `target.mount_uuid.as_deref()`; indexer/src/mount.rs:700 `target.mount_uuid.as_deref()`; indexer/src/mount.rs:2634 `uuid`; indexer/src/mount.rs:3124 `uuid`; indexer/src/raid_guard.rs:372 `dev_uuid`; indexer/src/raid_guard.rs:3296 `dev_uuid`; indexer/src/scrub.rs:2316 `fsuuid`; indexer/src/scrub.rs:2992 `fsuuid`; indexer/src/scrub.rs:3006 `fsuuid`; indexer/src/scrub.rs:3131 `fsuuid`; indexer/src/scrub.rs:3339 `fsuuid`; indexer/src/scrub.rs:3645 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/main.rs",
+   "line": 46,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:602 `target.mount_uuid.as_deref()`; indexer/src/mount.rs:700 `target.mount_uuid.as_deref()`; indexer/src/mount.rs:2634 `uuid`; indexer/src/mount.rs:3124 `uuid`; indexer/src/raid_guard.rs:372 `dev_uuid`; indexer/src/raid_guard.rs:3296 `dev_uuid`; indexer/src/scrub.rs:2316 `fsuuid`; indexer/src/scrub.rs:2992 `fsuuid`; indexer/src/scrub.rs:3006 `fsuuid`; indexer/src/scrub.rs:3131 `fsuuid`; indexer/src/scrub.rs:3339 `fsuuid`; indexer/src/scrub.rs:3645 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/main.rs",
+   "line": 3035,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/main.rs",
+   "line": 3071,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/main.rs",
+   "line": 3585,
+   "decision": "dismissed",
+   "reason": "indexer/src/config.rs:3464 `booted_uuid`; indexer/src/config.rs:3474 `booted_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/main.rs",
+   "line": 4478,
+   "decision": "dismissed",
+   "reason": "indexer/src/main.rs:1533 `v.fsuuid.as_deref()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/main.rs",
+   "line": 4494,
+   "decision": "dismissed",
+   "reason": "indexer/src/main.rs:1626 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/main.rs",
+   "line": 5348,
+   "decision": "dismissed",
+   "reason": "indexer/src/main.rs:1533 `v.fsuuid.as_deref()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/main.rs",
+   "line": 5922,
+   "decision": "dismissed",
+   "reason": "indexer/src/main.rs:1626 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/mount.rs",
+   "line": 5070,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:602 `target.mount_uuid.as_deref()`; indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/mount.rs",
+   "line": 5096,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:602 `target.mount_uuid.as_deref()`; indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/mount.rs",
+   "line": 5573,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:3124 `uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/mount.rs",
+   "line": 5574,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:3124 `uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/mount.rs",
+   "line": 5654,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:3124 `uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/mount.rs",
+   "line": 5656,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:3124 `uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/mount.rs",
+   "line": 8759,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:8752 `with_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/mount.rs",
+   "line": 8760,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:8752 `with_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/mount.rs",
+   "line": 8979,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:8979 `uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/mount.rs",
+   "line": 9852,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:3526 `target .esp_partuuid .as_deref()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 3672,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 3698,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 3700,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 3711,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 3875,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 3937,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 4009,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 4080,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 4118,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 4149,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 4280,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 4333,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 4405,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 4498,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 4518,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 4535,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 4958,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5009,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5055,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5102,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5123,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5161,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5215,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5236,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5286,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5321,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5394,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5404,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5421,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5439,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5457,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5475,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5485,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5531,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5907,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5911,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/raid_guard.rs",
+   "line": 5931,
+   "decision": "dismissed",
+   "reason": "indexer/src/raid_guard.rs:583 `m.dev_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/recovery_os.rs",
+   "line": 7680,
+   "decision": "dismissed",
+   "reason": "indexer/src/recovery_os.rs:7680 `uid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 1445,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 1507,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 1998,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2040,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2332,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2337,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2369,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2372,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2410,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2441,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2476,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2479,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2509,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2512,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2667,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2670,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2766,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2820,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/restore.rs",
+   "line": 2885,
+   "decision": "dismissed",
+   "reason": "indexer/src/restore.rs:458 `std::fs::File::from(dir.0.try_clone()?).metadata()?.uid()` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/scrub.rs",
+   "line": 5823,
+   "decision": "dismissed",
+   "reason": "indexer/src/scrub.rs:3339 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/scrub.rs",
+   "line": 5859,
+   "decision": "dismissed",
+   "reason": "indexer/src/scrub.rs:3339 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/scrub.rs",
+   "line": 5901,
+   "decision": "dismissed",
+   "reason": "indexer/src/scrub.rs:3339 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/scrub.rs",
+   "line": 5912,
+   "decision": "dismissed",
+   "reason": "indexer/src/scrub.rs:3339 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/scrub.rs",
+   "line": 5924,
+   "decision": "dismissed",
+   "reason": "indexer/src/scrub.rs:3339 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/scrub.rs",
+   "line": 5933,
+   "decision": "dismissed",
+   "reason": "indexer/src/scrub.rs:3339 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/scrub.rs",
+   "line": 5942,
+   "decision": "dismissed",
+   "reason": "indexer/src/scrub.rs:3339 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/scrub.rs",
+   "line": 5947,
+   "decision": "dismissed",
+   "reason": "indexer/src/scrub.rs:3339 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/scrub.rs",
+   "line": 5962,
+   "decision": "dismissed",
+   "reason": "indexer/src/scrub.rs:3339 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/scrub.rs",
+   "line": 5981,
+   "decision": "dismissed",
+   "reason": "indexer/src/scrub.rs:3339 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/static_send.rs",
+   "line": 2095,
+   "decision": "dismissed",
+   "reason": "indexer/src/static_send.rs:1623 `uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/static_send.rs",
+   "line": 2098,
+   "decision": "dismissed",
+   "reason": "indexer/src/static_send.rs:1623 `uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/src/static_send.rs",
+   "line": 2673,
+   "decision": "dismissed",
+   "reason": "indexer/src/static_send.rs:1098 `shown.received_uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/tests/scrub_loopback.rs",
+   "line": 47,
+   "decision": "dismissed",
+   "reason": "indexer/tests/scrub_loopback.rs:128 `self.uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/tests/scrub_loopback.rs",
+   "line": 417,
+   "decision": "dismissed",
+   "reason": "indexer/src/mount.rs:602 `target.mount_uuid.as_deref()`; indexer/src/mount.rs:700 `target.mount_uuid.as_deref()`; indexer/src/mount.rs:2634 `uuid`; indexer/src/mount.rs:3124 `uuid`; indexer/src/raid_guard.rs:372 `dev_uuid`; indexer/src/raid_guard.rs:3296 `dev_uuid`; indexer/src/scrub.rs:2316 `fsuuid`; indexer/src/scrub.rs:2992 `fsuuid`; indexer/src/scrub.rs:3006 `fsuuid`; indexer/src/scrub.rs:3131 `fsuuid`; indexer/src/scrub.rs:3339 `fsuuid`; indexer/src/scrub.rs:3645 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/tests/scrub_loopback.rs",
+   "line": 455,
+   "decision": "dismissed",
+   "reason": "indexer/tests/scrub_loopback.rs:455 `rig.uuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/tests/scrub_loopback.rs",
+   "line": 528,
+   "decision": "dismissed",
+   "reason": "indexer/src/scrub.rs:2316 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  },
+  {
+   "rule": "rust/cleartext-logging",
+   "file": "indexer/tests/scrub_loopback.rs",
+   "line": 768,
+   "decision": "dismissed",
+   "reason": "indexer/src/scrub.rs:2316 `fsuuid` is a filesystem or device UUID or a numeric user id, matched by name; it is not a credential"
+  }
+ ]
+}
