@@ -600,7 +600,27 @@ if [[ "$1" == start ]]; then
     exit "$rc"
 fi
 if [[ -f "$S/knobs/timer_fails" ]]; then exit 1; fi
-printf '%s\n' "$(knob timer_next '')"
+case " $* " in
+*TimersCalendar*) printf '%s\n' "$(knob timer_calendar '')" ;;
+*RandomizedDelayUSec*) printf '%s\n' "$(knob timer_delay 0)" ;;
+*) printf '%s\n' "$(knob timer_next '')" ;;
+esac
+EOF
+
+# `systemd-analyze calendar <rule>...`: one block per rule, as systemd prints
+# it; a rule this stub does not know is refused, as a bad one is.
+stub systemd-analyze <<'EOF'
+[[ "$1" == calendar ]] || exit 1
+shift
+for rule in "$@"; do
+    case "$rule" in
+    "*-*-* 03:00:00") next="Mon 2026-12-28 03:00:00 CST" ;;
+    "Sun *-*-* 01:00:00") next="Sun 2027-01-03 01:00:00 CST" ;;
+    "2020-01-01 00:00:00") next="never" ;;
+    *) echo "Failed to parse calendar specification '$rule': Invalid argument" >&2; exit 1 ;;
+    esac
+    printf 'Normalized form: %s\n    Next elapse: %s\n       From now: 22h left\n\n' "$rule" "$next"
+done
 EOF
 
 # Keeps each mail: its arguments (the subject follows -s) and its body.
@@ -1201,6 +1221,28 @@ fresh
 knob timer_fails 1
 run_backup
 check "next scheduled, systemctl fails: unknown" "$(next_line)" "unknown"
+# bd DAS-Backup-Manager-3gzs.17: while the timer's own run is going its next
+# time is empty and each rule's next_elapse is the time that just passed
+# (measured), so the line is worked out from the rules themselves.
+fresh
+knob timer_calendar "{ OnCalendar=*-*-* 03:00:00 ; next_elapse=Sun 2026-12-27 03:00:00 CST }"
+knob timer_delay 30min
+run_backup
+check "next scheduled, the timer's own run: from its rule, with the delay" \
+    "$(next_line)" "Mon 2026-12-28 03:00:00 plus up to 30min"
+fresh
+knob timer_calendar "{ OnCalendar=Sun *-*-* 01:00:00 ; next_elapse=n/a }
+{ OnCalendar=*-*-* 03:00:00 ; next_elapse=n/a }"
+run_backup
+check "next scheduled, two rules, no delay: the earlier" "$(next_line)" "Mon 2026-12-28 03:00:00"
+fresh
+knob timer_calendar "{ OnCalendar=2020-01-01 00:00:00 ; next_elapse=n/a }"
+run_backup
+check "next scheduled, a rule that never comes again: unknown" "$(next_line)" "unknown"
+fresh
+knob timer_calendar "{ OnCalendar=nonsense ; next_elapse=n/a }"
+run_backup
+check "next scheduled, a rule systemd refuses: unknown" "$(next_line)" "unknown"
 
 # A source that mounts with something to say — util-linux's "source
 # write-protected, mounted read-only" — still says it: mount_sources()

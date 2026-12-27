@@ -1,9 +1,12 @@
 #!/bin/bash
 # backup-run.sh - Run btrbk backup to DAS drives (config-driven)
-# Version: 4.29.0
-# Date: 2026-12-26
+# Version: 4.29.1
+# Date: 2026-12-27
 #
 # Features:
+#   - "Next scheduled:" names a time in a timer-fired report too (v4.29.1, bd
+#     DAS-Backup-Manager-3gzs.17): worked out from the timer's OnCalendar
+#     rules, with its random delay named, when systemd gives no next run.
 #   - The local recovery documents are refreshed once the targets are mounted
 #     and verified, still before btrbk (v4.29.0, bd DAS-Backup-Manager-riwa.2):
 #     a document may show a target's filesystem, read only while it is mounted.
@@ -4716,18 +4719,47 @@ run_state_pass() {
 # EMAIL REPORT
 # ============================================================================
 
-# next_scheduled: the timer's next run for the report, or "unknown". Empty
-# while the timer's own run is going (measured: see bd hyvh) — the old
-# `… | sed … || echo unknown` could never print unknown: sed exits 0 on
-# empty input, so the blank went into the report.
+# next_scheduled: the timer's next run for the report, or "unknown". systemd
+# names no next run while the timer's own run is going (measured: see bd hyvh),
+# which is every timer-fired report; then it is worked out from the timer's
+# OnCalendar rules, with the random delay named, since that is drawn afresh for
+# each run. TimersCalendar's own next_elapse is never used: during that run it
+# still holds the time that has just passed (measured: see bd 3gzs.17).
 next_scheduled() {
-    local next
+    local next="" rules delay line
+    local -a specs=()
     if ! next=$(systemctl show das-backup.timer --property=NextElapseUSecRealtime --value 2>/dev/null); then
         next=""
     fi
     next=${next% [[:upper:]]*}
-    if [[ -z $next || $next == "n/a" ]]; then
-        next="unknown"
+    if [[ -n $next && $next != "n/a" ]]; then
+        printf '%s' "$next"
+        return 0
+    fi
+    next=""
+    if rules=$(systemctl show das-backup.timer --property=TimersCalendar --value 2>/dev/null); then
+        while IFS= read -r line; do
+            [[ $line == *"OnCalendar="*" ; next_elapse="* ]] || continue
+            line=${line#*OnCalendar=}
+            specs+=("${line% ; next_elapse=*}")
+        done <<<"$rules"
+    fi
+    if ((${#specs[@]} > 0)); then
+        # "    Next elapse: Mon 2026-12-28 03:00:00 CST"; "never" has no date.
+        # The earliest of several rules: sorted by date, then time.
+        if ! next=$(LC_ALL=C systemd-analyze calendar "${specs[@]}" 2>/dev/null |
+            awk '$1 == "Next" && $2 == "elapse:" && NF >= 5 { print $3, $4, $5 }' |
+            sort -k2,3 | awk 'NR == 1'); then
+            next=""
+        fi
+    fi
+    if [[ -z $next ]]; then
+        printf 'unknown'
+        return 0
+    fi
+    if delay=$(systemctl show das-backup.timer --property=RandomizedDelayUSec --value 2>/dev/null) &&
+        [[ -n $delay && $delay != 0 ]]; then
+        next+=" plus up to $delay"
     fi
     printf '%s' "$next"
 }
@@ -4907,7 +4939,7 @@ RESULT
   $overall_status  ($n_ops operations: $n_fail FAIL, $n_warn WARN, $((n_ops - n_fail - n_warn)) OK or not applicable)
 
 ===============================================================
-  backup-run.sh v4.29.0
+  backup-run.sh v4.29.1
   Next scheduled: $(next_scheduled)
 ===============================================================
 REPORT

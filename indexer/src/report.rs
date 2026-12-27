@@ -509,17 +509,8 @@ pub fn format_report_from(
 
     // Footer
     let version = crate::VERSION;
-    // Try to get next scheduled time from systemd.
-    let next_scheduled = Command::new("systemctl")
-        .args([
-            "show",
-            "das-backup.timer",
-            "--property=NextElapseUSecRealtime",
-        ])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| s.split('=').nth(1).map(|v| v.trim().to_string()))
+    // `None` for an empty or unreadable value, so the line is never blank.
+    let next_scheduled = crate::schedule::systemctl_next_elapse("das-backup.timer")
         .unwrap_or_else(|| "unknown".to_string());
 
     r.push_str(&format!(

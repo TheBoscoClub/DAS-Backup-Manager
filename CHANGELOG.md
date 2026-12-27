@@ -260,6 +260,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The nightly report names the next run** (`backup-run.sh` 4.29.1, bd `DAS-Backup-Manager-3gzs.17`): `Next scheduled:` read `unknown` in every timer-fired report, because systemd gives no next run while the timer's own service is running
+  - It is worked out from the timer's `OnCalendar=` rules with `systemd-analyze calendar`, the earliest of several, and names the random delay: `Mon 2026-12-28 03:00:00 plus up to 30min`
+  - The report of `btrdasd backup run` and the GUI could print the line blank; it now says `unknown` when there is no reading
+
 - **The scrub owed after a RAID-1 drive comes back is paid by the first pass that finishes** (bd `DAS-Backup-Manager-su1b.38`): a pass interrupted before the drive returned was resumed, ran to its end and paid nothing, without saying so, and the warning stayed until the next monthly pass; such a pass is now started over and the log says why
   - A pass whose own mount is the rejoin pays too: it was refused when it began in the same second
 

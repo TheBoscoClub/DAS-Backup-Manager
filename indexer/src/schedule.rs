@@ -30,7 +30,7 @@ fn systemctl_is_enabled(unit: &str) -> bool {
 ///
 /// Returns `None` when the timer is not installed, the command fails, or the
 /// timestamp is zero (timer not yet scheduled).
-fn systemctl_next_elapse(unit: &str) -> Option<String> {
+pub(crate) fn systemctl_next_elapse(unit: &str) -> Option<String> {
     let output = Command::new("systemctl")
         .args(["show", unit, "--property=NextElapseUSecRealtime", "--value"])
         .output()
