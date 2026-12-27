@@ -552,6 +552,8 @@ case "$cmd" in
     domstate)
         [[ -f "$S/defined" ]] || nodomain
         if [[ -f "$S/domstate_fail" ]]; then echo "error: failed to connect to the hypervisor" >&2; exit 1; fi
+        # A loaded host: each look at the running guest takes that many seconds.
+        if [[ -f "$S/domstate_takes" && -f "$S/resumed" ]]; then sleep "$(cat "$S/domstate_takes")"; fi
         if [[ -f "$S/started" ]]; then
             # What the lock's record says while the session runs.
             line=$(head -n 1 "$DAS_RECOVERY_VM_TEST_ROOT/run/das-maintenance.lock")
@@ -732,6 +734,12 @@ case "$cmd" in
         elif [[ -f "$S/shutdown_takes" ]]; then
             # A slow power-off: the domain reads off that many seconds later.
             (sleep "$(cat "$S/shutdown_takes")" && printf 'shut off\n' >"$S/states") >/dev/null 2>&1 &
+        elif [[ "$(tail -n 1 "$S/states")" == "shut off" ]]; then
+            # A guest that ends by itself goes at once when asked: not some
+            # looks later, which on a loaded host is past the driver's grace,
+            # a kept session (exit 3) for the end the test expects (bd 4haj).
+            # One whose states never end ignores the request.
+            printf 'shut off\n' >"$S/states"
         fi
         echo "Domain 'recovery-os-updater' is being shutdown"
         ;;
@@ -1249,10 +1257,9 @@ STUB
 
 driver_env() {
     # GUARD_SECS=default: the knob left unset, so the driver's own default runs.
-    # GRACE 3, not 1: the driver's power-off deadline is whole seconds
-    # (SECONDS), so a 1 s grace can expire within a fraction of a second,
-    # and a loaded CI runner then keeps a session the test expects ended
-    # (exit 3 for 6, 2026-10-12). A test that wants the expiry sets GRACE.
+    # GRACE: how long a guest that ignores the shutdown request is waited for.
+    # No other test depends on it: a stub guest that obeys is off at the first
+    # look after the request, however long that look takes (bd 4haj).
     local guard=(DAS_RECOVERY_VM_GUARD_SECS="${GUARD_SECS:-2}")
     if [[ "${GUARD_SECS:-}" == default ]]; then guard=(); fi
     env -u DAS_RECOVERY_OS_STATE -u DAS_RECOVERY_VM_GUARD_SECS ${OS_STATE:+DAS_RECOVERY_OS_STATE="$OS_STATE"} \
@@ -3861,6 +3868,16 @@ write_state 3 "$(record_json system-recovery-A-2tb may)"
 run_driver session A
 check "a heartbeat with another digest, may: exit 6" "$RC" "6"
 has "a heartbeat with another digest, may: said" "$OUT" "a report line that is no report: 'das-vm-guard engaged 4 masks sha256:0000000000000000 seq 2"
+# The same on a host so loaded that every look takes 4 s (bd 4haj): a guest
+# that powers off when asked is off at the first look after the request, so
+# the grace -- whole seconds -- never decides which exit this is.
+fixture
+write_state 3 "$(record_json system-recovery-A-2tb may)"
+{ line "$ENG4"; line "das-vm-guard engaged 4 masks sha256:0000000000000000" "$BOOT_A" 2; } >"$S/guard_reply"
+echo 4 >"$S/domstate_takes"
+run_driver session A
+check "a heartbeat with another digest, on a loaded host: exit 6" "$RC" "6"
+has "a heartbeat with another digest, on a loaded host: off when asked" "$OUT" "the recovery OS shut down on request"
 # Lines of a boot that never arrived: noted, never a failure.
 fixture
 write_state 3 "$(record_json system-recovery-A-2tb may)"

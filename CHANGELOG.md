@@ -255,6 +255,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A recovery drive's boot shows its progress messages, and no longer dumps core over them** (`das-recovery-state-sync.sh` 2.1.2, bd `DAS-Backup-Manager-eg4j.11`): plymouth's client takes at most 254 bytes of text and aborts above 255, and the fixed header alone was over 200, so almost every message aborted it, three or four core dumps a boot; the header is shorter, and a longer text is cut
 
+- **A recovery-OS session test no longer fails on a loaded machine** (tests only, bd `DAS-Backup-Manager-4haj`): the stub guest powered off some looks after it was asked, so with slow looks the power-off grace passed first and the session was kept, exit 3 for the 6 expected; it now goes off when asked, and a case with looks of 4 s holds that
+
 - **A provision whose live system was started no longer reports it as not booted** (`recovery-os-vm.sh` 2.9.1, bd `DAS-Backup-Manager-eg4j.40`): when its guest agent never answered, the summary's `Live system` row read `not booted`; it now reads `started; its guest agent never answered`
 
 - **`forget` and `purge` name a row by the copy that is kept longest** (bd `DAS-Backup-Manager-eg4j.39`): a row whose recorded copy was deleted took the first surviving one in target order, so with a short-retention drive first it was dropped when that copy expired while another target still held one; it now follows `reconcile`'s rule. Which copies are deleted is unchanged
