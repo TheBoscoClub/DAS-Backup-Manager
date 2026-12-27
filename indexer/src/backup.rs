@@ -5163,8 +5163,7 @@ mod tests {
     }
 
     /// How long a test waits for a thread it spawned to reach a lock: long,
-    /// because CI's runner also runs the mutation shards; 5 s timed out there
-    /// once with the code unchanged (CI run on b0ee3395, 2026-11-25).
+    /// because CI's runner also runs the mutation shards.
     const THREAD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
     fn wait_for(limit: std::time::Duration, what: &str, f: impl Fn() -> bool) {
@@ -5365,8 +5364,12 @@ mod tests {
                 BackupLockAttempt::Acquired(_)
             )
         });
+        // Read the holder's record; never probe by taking the lock. A probe
+        // that got it as the thread asked made the backup decline, and this
+        // waited for nothing (CI, 2026-11-25 and 2026-12-26).
+        let record = format!("btrdasd backup boot-archive pid {}\n", std::process::id());
         wait_for(THREAD_WAIT, "the waiter", || {
-            scrub::FileLock::try_acquire(&singleton).unwrap().is_none()
+            std::fs::read_to_string(&singleton).is_ok_and(|text| text == record)
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!claim.exists(), "no claim is ever opened");
