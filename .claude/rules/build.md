@@ -39,6 +39,10 @@ Policy: every production file exists as one object at one canonical path; any se
 - `NewBackupRun` struct pattern for functions with >7 parameters
 - **Mutation testing gates every push** (`.github/workflows/mutants.yml`, scored by `.github/scripts/mutants-gate.py`) plus a weekly full scope. New code that spawns a command or prompts must go through a test-drivable seam (`CommandRunner`, `Prompter`, the `*_with` cores), or its mutants survive. Local run: header of `indexer/.cargo/mutants.toml` — `--in-place`, crate-relative diff, on a copy of the tree, never `-- --lib`.
 
+## Shell scripts
+
+- Shell scripts → `shellcheck` only, never `shfmt` (operator 2026-12-27, bd `zvmg`); this overrides the global tools list here.
+
 ## SQLite
 
 - SQLite bundled by rusqlite (libsqlite3-sys), with FTS5
