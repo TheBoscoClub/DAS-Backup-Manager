@@ -960,4 +960,29 @@ mod tests {
         assert!(may_match("/*a*b?", "/xaxbxbc"));
         assert!(!may_match("/*a*b?", "/xaxbxb"));
     }
+
+    #[test]
+    fn comparing_long_paths_costs_more_steps_than_short_ones() {
+        assert_eq!(compare_cost("/run/a", "/run/b"), 1);
+        assert_eq!(compare_cost(&"a".repeat(4096), "abc"), 4);
+    }
+
+    #[test]
+    fn a_link_at_a_glob_is_on_the_way_of_every_path_it_matches() {
+        let (lines, _) = parse("L /run/a* - - - - /etc\nd /run/ab/c\n").unwrap();
+        assert!(through_a_link(&lines, &Steps::new(super::super::MAX_STEPS)));
+    }
+
+    #[test]
+    fn a_link_a_parents_glob_does_not_match_is_not_on_its_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("d/a1")).unwrap();
+        std::os::unix::fs::symlink("a1", root.join("d/other")).unwrap();
+        assert!(!parent_is_link(
+            root,
+            "/d/a*",
+            &Steps::new(super::super::MAX_STEPS)
+        ));
+    }
 }

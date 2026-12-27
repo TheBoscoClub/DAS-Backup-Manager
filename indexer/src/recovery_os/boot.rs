@@ -15922,4 +15922,57 @@ mod tests {
             fs::remove_file(root.join("usr/local/bin").join(name)).unwrap();
         }
     }
+
+    #[test]
+    fn a_step_budget_allows_exactly_its_number_of_steps() {
+        let steps = Steps::new(3);
+        assert!(steps.take(3));
+        assert!(!steps.take(1));
+    }
+
+    /// With a btrbk config the WARNING row gives the reasons, so the `btrbk at
+    /// boot` row does not repeat them.
+    #[test]
+    fn a_spent_budget_with_a_btrbk_config_is_not_repeated_in_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let wide = format!("/usr/local/bin/{{{}}} ", ["e"; 16].join(","));
+        runs_line(root, &format!("{}true", wide.repeat(8)));
+        configure(root);
+        let entry = crate::recovery_os::inspect_drive(
+            "A",
+            root,
+            &crate::recovery_os::HostVersions::default(),
+            "2026-01-01",
+            60,
+        );
+        let text = crate::recovery_os::format_section(&[entry], &Default::default());
+        assert!(text.contains("    btrbk at boot       may\n"), "{text}");
+    }
+
+    /// Only timers are dropped for being named by an alias link alone.
+    #[test]
+    fn a_service_only_an_alias_link_names_is_still_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        unit(
+            root,
+            VENDOR,
+            "idle.service",
+            "[Service]\nExecStart=/usr/bin/true\n",
+        );
+        unit(root, VENDOR, "idle.timer", "[Timer]\nOnCalendar=daily\n");
+        for name in ["idle.service", "idle.timer"] {
+            link(
+                root,
+                &format!("{ETC}/old-{name}"),
+                &format!("/{VENDOR}/{name}"),
+            );
+        }
+        let EnabledUnits::Listed { units } = read(root).units else {
+            panic!("the units are listed");
+        };
+        let names: Vec<_> = units.into_iter().map(|u| u.name).collect();
+        assert_eq!(names, ["idle.service"]);
+    }
 }

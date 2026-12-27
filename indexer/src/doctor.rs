@@ -3142,4 +3142,47 @@ The old -c CLASS and -n CDATA options were removed, use ionice\n";
             vec![("Left mounted", "FAIL", "1 not unmounted".to_string())]
         );
     }
+
+    /// The process [`the_doctor_reports_on_each_recovery_drive`] starts, with
+    /// the state file moved to an empty directory.
+    #[test]
+    fn recovery_os_check_child() {
+        if std::env::var_os("DAS_RECOVERY_OS_STATE").is_none() {
+            return;
+        }
+        let mut config = Config::default();
+        config.targets.push(
+            toml::from_str(
+                "label = \"recovery-a\"\nserial = \"SERIAL04\"\nmount = \"/mnt/r\"\n\
+                 role = \"mirror\"\n[retention]\ndaily = 7\n",
+            )
+            .unwrap(),
+        );
+        let mut report = DriftReport::default();
+        perform_recovery_os_check(&config, &mut report);
+        let [(label, why)] = report.recovery_os_not_checked.as_slice() else {
+            panic!("{:?}", report.recovery_os_not_checked);
+        };
+        assert_eq!(label, "recovery-a");
+        assert!(why.contains("no reading has been recorded"), "{why}");
+        println!("recovery-os-check-ran");
+    }
+
+    #[test]
+    fn the_doctor_reports_on_each_recovery_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "doctor::recovery_os_report_tests::recovery_os_check_child",
+            ])
+            .args(["--nocapture", "--test-threads=1"])
+            .env("DAS_RECOVERY_OS_STATE", dir.path().join("state.json"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{stdout}");
+        // A filter that matched nothing also exits 0.
+        assert!(stdout.contains("recovery-os-check-ran"), "{stdout}");
+    }
 }

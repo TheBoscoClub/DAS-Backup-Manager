@@ -1362,6 +1362,18 @@ exit 7"#,
         assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "{err}");
     }
 
+    #[test]
+    fn waiting_without_abandoning_output_keeps_what_the_script_left_running_prints() {
+        let _watchdog = Watchdog::default();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "(sleep 0.3; echo late) &"])
+            .process_group(0);
+        let mut child = SystemSpawner.spawn(cmd).unwrap();
+        let lines = child.lines().unwrap();
+        child.wait(false).unwrap();
+        assert_eq!(lines.try_iter().collect::<Vec<_>>(), ["late"]);
+    }
+
     /// `/proc/<pid>/stat`'s state letter, or `None` once the pid is gone.
     fn proc_state(pid: u32) -> Option<char> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;

@@ -1619,4 +1619,109 @@ Sizes in GiB (2^30 bytes), rounded to the nearest whole GiB, so the text changes
             ["| `@data/inner` | /data set/inner | base | `base/data-inner.<TS>` | all |"]
         );
     }
+
+    #[test]
+    fn a_refusal_names_the_line_the_marker_is_on() {
+        let text = "one\ntwo\n<!-- btrdasd:subvolumes source=nope -->\n";
+        let err = refreshed(&config(), text, &no_mounts()).unwrap_err();
+        assert!(err.starts_with("line 3:"), "{err}");
+    }
+
+    #[test]
+    fn a_documents_path_that_is_no_directory_is_an_error_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("docs");
+        fs::write(&file, "").unwrap();
+        let err = refresh_dir(&config(), &file, false, &no_mounts()).unwrap_err();
+        assert!(err.contains("cannot list"), "{err}");
+    }
+
+    #[test]
+    fn a_directory_named_like_a_document_is_refused_as_not_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("x.md")).unwrap();
+        let done = refresh_dir(&config(), dir.path(), true, &no_mounts()).unwrap();
+        assert_eq!(
+            done[0].outcome,
+            DocOutcome::Refused("not a regular file".into())
+        );
+    }
+
+    /// The name fits, the temporary file's longer one does not: a write that
+    /// fails for root too.
+    #[test]
+    fn a_document_that_cannot_be_written_is_refused_not_reported_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{}.md", "a".repeat(250)));
+        fs::write(&path, doc("old")).unwrap();
+        let done = refresh_dir(&config(), dir.path(), true, &no_mounts()).unwrap();
+        assert!(
+            matches!(&done[0].outcome, DocOutcome::Refused(w) if w.starts_with("cannot write it")),
+            "{done:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), doc("old"));
+    }
+
+    /// Answers every command with one exit status and fixed output.
+    struct Exits(i32);
+
+    impl CommandRunner for Exits {
+        fn output(&self, _: &mut Command) -> std::io::Result<std::process::Output> {
+            use std::os::unix::process::ExitStatusExt;
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(self.0 << 8),
+                stdout: findmnt().into_bytes(),
+                stderr: b"boom".to_vec(),
+            })
+        }
+        fn stream(
+            &self,
+            _: &mut Command,
+            _: &mut dyn FnMut(&str),
+        ) -> std::io::Result<std::process::Output> {
+            unreachable!("a probe only captures output")
+        }
+        fn pipe(
+            &self,
+            _: &mut Command,
+            _: &mut Command,
+        ) -> std::io::Result<crate::fsutil::PipeOutput> {
+            unreachable!("a probe only captures output")
+        }
+    }
+
+    #[test]
+    fn the_host_probe_takes_output_only_from_a_command_that_succeeded() {
+        assert_eq!(Probe::system(&Exits(0)).mounts().unwrap().len(), 7);
+        let err = Probe::system(&Exits(1)).mounts().unwrap_err();
+        assert!(err.contains("findmnt") && err.contains("boom"), "{err}");
+    }
+
+    #[test]
+    fn the_top_level_entry_is_the_volume_only_while_the_top_level_is_mounted() {
+        let top = mount("/top", UUID, "/");
+        let sub = mount("/", UUID, "/@");
+        assert_eq!(
+            placed(".", &[&sub, &top], "/srv/vol").as_deref(),
+            Some("/srv/vol")
+        );
+        assert_eq!(placed(".", &[&sub], "/srv/vol"), None);
+    }
+
+    #[test]
+    fn another_volumes_source_has_no_say_in_a_filesystem_block() {
+        let mut c = table_config();
+        c.sources[2].device = "UUID=5eed0002-0000-4000-8000-000000000002".into();
+        let open = "<!-- btrdasd:filesystem volume=/srv/vol -->";
+        let text = format!("{open}\n<!-- /btrdasd:filesystem -->\n");
+        let out = refreshed(&c, &text, &fs_probe(UUID)).unwrap().unwrap();
+        assert_eq!(out, format!("{open}\n{FS}<!-- /btrdasd:filesystem -->\n"));
+    }
+
+    #[test]
+    fn a_filesystem_block_for_a_volume_with_no_source_says_so() {
+        let text = "<!-- btrdasd:filesystem volume=/nowhere -->\n<!-- /btrdasd:filesystem -->\n";
+        let err = refreshed(&table_config(), text, &no_mounts()).unwrap_err();
+        assert!(err.contains("no source on volume"), "{err}");
+    }
 }
