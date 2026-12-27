@@ -617,7 +617,6 @@ backup_runs  (id PK, timestamp, success, mode, snaps_created, snaps_sent, bytes_
               duration_secs, errors)              -- run history, read by the GUI; schema v4: a
                                                   -- count the run could not take is NULL; v6: so
                                                   -- is a size it could not measure
-target_usage (id PK, timestamp, target_label, total_bytes, used_bytes, snapshot_count)
 coverage_state    (id PK = 1, first_recorded, last_recorded, checks)   -- schema v5: no row = no record yet
 coverage_baseline (volume, subvolume, target, target_identity, source_label, first_covered,
                    last_covered, dropped_since, dropped_checks, drop_rule, subvol_uuid,
@@ -676,7 +675,6 @@ Three triggers keep the FTS5 index consistent:
 | `idx_spans_last` | (last_snap) | Span extension queries |
 | `idx_snapshot_targets_snap` | (snapshot_id) | Which targets hold a snapshot |
 | `idx_backup_runs_ts` | (timestamp) | Run history ordering |
-| `idx_target_usage_label_ts` | (target_label, timestamp) | Usage history per target |
 
 ### Concurrent Access
 

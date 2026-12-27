@@ -182,18 +182,6 @@ CREATE TABLE IF NOT EXISTS backup_runs ("#,
     r#");
 
 CREATE INDEX IF NOT EXISTS idx_backup_runs_ts ON backup_runs(timestamp);
-
--- Target disk usage tracking
-CREATE TABLE IF NOT EXISTS target_usage (
-    id              INTEGER PRIMARY KEY,
-    timestamp       INTEGER NOT NULL,
-    target_label    TEXT NOT NULL,
-    total_bytes     INTEGER NOT NULL DEFAULT 0,
-    used_bytes      INTEGER NOT NULL DEFAULT 0,
-    snapshot_count  INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE INDEX IF NOT EXISTS idx_target_usage_label_ts ON target_usage(target_label, timestamp);
 "#
 );
 
@@ -828,8 +816,8 @@ impl Database {
     /// Drop and recreate the content tables, leaving history intact.
     ///
     /// Removes `snapshots`, `files`, `spans` and the `files_fts` index, then
-    /// recreates them at the current `SCHEMA_VERSION`. `backup_runs`,
-    /// `target_usage` and the `coverage_*` tables are deliberately preserved —
+    /// recreates them at the current `SCHEMA_VERSION`. `backup_runs`
+    /// and the `coverage_*` tables are deliberately preserved —
     /// they are operational history, not derived content, and cannot be
     /// reconstructed by re-walking.
     ///
@@ -1355,63 +1343,6 @@ impl Database {
         })?;
         rows.collect()
     }
-
-    // -----------------------------------------------------------------
-    // Target usage tracking
-    // -----------------------------------------------------------------
-
-    /// Record a target disk usage snapshot.
-    pub fn insert_target_usage(
-        &self,
-        timestamp: i64,
-        target_label: &str,
-        total_bytes: u64,
-        used_bytes: u64,
-        snapshot_count: usize,
-    ) -> SqlResult<i64> {
-        self.conn.execute(
-            "INSERT INTO target_usage (timestamp, target_label, total_bytes, used_bytes, snapshot_count)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![
-                timestamp,
-                target_label,
-                total_bytes as i64,
-                used_bytes as i64,
-                snapshot_count as i64,
-            ],
-        )?;
-        Ok(self.conn.last_insert_rowid())
-    }
-
-    /// Get usage history for a specific target over the last N days.
-    pub fn get_target_usage_history(
-        &self,
-        target_label: &str,
-        days: u32,
-    ) -> SqlResult<Vec<TargetUsageRecord>> {
-        let cutoff = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_secs() as i64
-            - (days as i64 * 86400);
-        let mut stmt = self.conn.prepare(
-            "SELECT id, timestamp, target_label, total_bytes, used_bytes, snapshot_count
-             FROM target_usage
-             WHERE target_label = ?1 AND timestamp >= ?2
-             ORDER BY timestamp ASC",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![target_label, cutoff], |row| {
-            Ok(TargetUsageRecord {
-                id: row.get(0)?,
-                timestamp: row.get(1)?,
-                target_label: row.get(2)?,
-                total_bytes: row.get::<_, i64>(3)? as u64,
-                used_bytes: row.get::<_, i64>(4)? as u64,
-                snapshot_count: row.get::<_, i64>(5)? as usize,
-            })
-        })?;
-        rows.collect()
-    }
 }
 
 /// Input for recording a new backup run.
@@ -1469,17 +1400,6 @@ fn migration_refused(why: String) -> rusqlite::Error {
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
         Some(format!("cannot migrate backup_runs to schema 4: {why}")),
     )
-}
-
-/// A target usage record from the database.
-#[derive(Debug, Clone)]
-pub struct TargetUsageRecord {
-    pub id: i64,
-    pub timestamp: i64,
-    pub target_label: String,
-    pub total_bytes: u64,
-    pub used_bytes: u64,
-    pub snapshot_count: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -2341,35 +2261,20 @@ mod tests {
         assert_eq!(cache, -262_144);
     }
 
+    /// Nothing ever wrote or read `target_usage`, so it is no longer created. An
+    /// older database keeps the table it has: the migration tests count its row.
     #[test]
-    fn usage_history_window_excludes_older_records() {
-        // Guards the cutoff arithmetic (now - days*86400). Any other operator
-        // moves the boundary and silently returns the wrong window.
+    fn a_new_database_has_no_target_usage_table() {
         let db = Database::open(":memory:").unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let day = 86_400;
-
-        db.insert_target_usage(now - 2 * day, "t", 100, 50, 1)
+        let named: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%target_usage%'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        db.insert_target_usage(now - 12 * 3600, "t", 100, 60, 2)
-            .unwrap();
-
-        // A 1-day window sees only the 12-hour-old row.
-        let recent = db.get_target_usage_history("t", 1).unwrap();
-        assert_eq!(
-            recent.len(),
-            1,
-            "1-day window must exclude the 2-day-old row"
-        );
-
-        // A 7-day window sees both.
-        assert_eq!(db.get_target_usage_history("t", 7).unwrap().len(), 2);
-
-        // Another label is not included.
-        assert!(db.get_target_usage_history("other", 7).unwrap().is_empty());
+        assert_eq!(named, 0);
     }
 
     #[test]
@@ -3782,6 +3687,14 @@ mod tests {
              INSERT INTO spans (file_id, first_snap, last_snap) VALUES (1, 1, 1);
              INSERT INTO snapshot_targets (snapshot_id, target_root, path)
                  VALUES (1, '/mnt/t', '/mnt/t/nvme/root-.20261002T0300');
+             CREATE TABLE IF NOT EXISTS target_usage (
+                 id              INTEGER PRIMARY KEY,
+                 timestamp       INTEGER NOT NULL,
+                 target_label    TEXT NOT NULL,
+                 total_bytes     INTEGER NOT NULL DEFAULT 0,
+                 used_bytes      INTEGER NOT NULL DEFAULT 0,
+                 snapshot_count  INTEGER NOT NULL DEFAULT 0
+             );
              INSERT INTO target_usage (timestamp, target_label, total_bytes, used_bytes, snapshot_count)
                  VALUES (4000, 'primary-22tb', 22, 5, 150);",
         )
@@ -4153,94 +4066,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hosts, 4);
-    }
-
-    // -----------------------------------------------------------------
-    // target_usage table tests
-    // -----------------------------------------------------------------
-
-    #[test]
-    fn insert_and_get_target_usage() {
-        let db = Database::open(":memory:").unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-
-        let id = db
-            .insert_target_usage(
-                now,
-                "primary-22tb",
-                22_000_000_000_000,
-                5_000_000_000_000,
-                150,
-            )
-            .unwrap();
-        assert!(id > 0);
-
-        let usage = db.get_target_usage_history("primary-22tb", 30).unwrap();
-        assert_eq!(usage.len(), 1);
-        assert_eq!(usage[0].target_label, "primary-22tb");
-        assert_eq!(usage[0].total_bytes, 22_000_000_000_000);
-        assert_eq!(usage[0].used_bytes, 5_000_000_000_000);
-        assert_eq!(usage[0].snapshot_count, 150);
-    }
-
-    #[test]
-    fn target_usage_filters_by_label() {
-        let db = Database::open(":memory:").unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-
-        db.insert_target_usage(
-            now,
-            "primary-22tb",
-            22_000_000_000_000,
-            5_000_000_000_000,
-            150,
-        )
-        .unwrap();
-        db.insert_target_usage(
-            now,
-            "system-recovery-B-2tb",
-            2_000_000_000_000,
-            500_000_000_000,
-            7,
-        )
-        .unwrap();
-
-        let primary = db.get_target_usage_history("primary-22tb", 30).unwrap();
-        assert_eq!(primary.len(), 1);
-        assert_eq!(primary[0].target_label, "primary-22tb");
-
-        let system = db
-            .get_target_usage_history("system-recovery-B-2tb", 30)
-            .unwrap();
-        assert_eq!(system.len(), 1);
-        assert_eq!(system[0].target_label, "system-recovery-B-2tb");
-    }
-
-    #[test]
-    fn target_usage_ordered_by_timestamp() {
-        let db = Database::open(":memory:").unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-
-        db.insert_target_usage(now - 86400, "test", 100, 50, 5)
-            .unwrap();
-        db.insert_target_usage(now, "test", 100, 60, 6).unwrap();
-        db.insert_target_usage(now - 172800, "test", 100, 40, 4)
-            .unwrap();
-
-        let usage = db.get_target_usage_history("test", 30).unwrap();
-        assert_eq!(usage.len(), 3);
-        // Should be ordered oldest first (ASC)
-        assert!(usage[0].timestamp < usage[1].timestamp);
-        assert!(usage[1].timestamp < usage[2].timestamp);
     }
 
     // -----------------------------------------------------------------

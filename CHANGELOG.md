@@ -251,6 +251,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - New section "Kernel, CPU level and hardware" under "Building a recovery drive": why the gap is expected, why the update VM passes the host CPU through, and how an installation whose drives only boot capable machines can opt in to a newer level, at the cost of portability
   - `docs/INSTALL.md` no longer says CachyOS's packages need x86-64-v3/v4 for the updater VM's CPU passthrough
 
+### Removed
+
+- **The `target_usage` table and its two functions** (bd `DAS-Backup-Manager-3gzs.16`): nothing ever wrote or read it; the growth figures come from `growth.log`. A new index no longer creates it, an existing one keeps its empty table, and the schema version is unchanged
+
 ### Fixed
 
 - **A recovery drive's boot shows its progress messages, and no longer dumps core over them** (`das-recovery-state-sync.sh` 2.1.2, bd `DAS-Backup-Manager-eg4j.11`): plymouth's client takes at most 254 bytes of text and aborts above 255, and the fixed header alone was over 200, so almost every message aborted it, three or four core dumps a boot; the header is shorter, and a longer text is cut
