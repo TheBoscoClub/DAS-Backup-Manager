@@ -20,6 +20,7 @@
 #include <QVBoxLayout>
 #include <QVector>
 
+#include <algorithm>
 #include <optional>
 
 // ---------------------------------------------------------------------------
