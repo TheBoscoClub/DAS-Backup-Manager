@@ -201,6 +201,36 @@ exclude_re = [
     # bd DAS-Backup-Manager-5237.14.
     "src/schedule\\.rs:.*replace systemctl -> Result<\\(\\), String> with Ok\\(\\(\\)\\)",
     "src/schedule\\.rs:.*replace set_enabled -> Result<\\(\\), Box<dyn std::error::Error>> with Ok\\(\\(\\)\\)",
+    # The config splice writer (`splice` in config.rs): mutants that give the
+    # same bytes for every document the parser can hand it
+    # (bd DAS-Backup-Manager-3gzs.2). Those anchored by column are one
+    # operator among several of its kind in the function; a reformat there
+    # makes the entry stale and the mutant reappears as a survivor, loudly.
+    # At the end of the text the line is empty, so it starts with no `#`.
+    "replace < with <= in splice::Plan<'r>::comment_line",
+    # `top == start` assigns `start` to itself.
+    "replace < with <= in splice::Plan<'r>::move_range",
+    # `finish_seq`: `kept` never holds the removed entry's own index, so `<=`
+    # and `>=` find what `<` and `>` find; `after_kept` is read only for an
+    # entry with no comma, which no kept entry can follow, so `==` is as good;
+    # the comment search may start on the comma itself, never a `#`; and the
+    # kept entry `k` is not removed, so a range that includes it finds the same.
+    ":61: replace < with <= in splice::Plan<'r>::finish_seq",
+    ":57: replace > with (==|>=) in splice::Plan<'r>::finish_seq",
+    ":84: replace \\+ with [-*] in splice::Plan<'r>::finish_seq",
+    ":40: replace \\+ with \\* in splice::Plan<'r>::finish_seq",
+    # A bare string is known as a table holding only its name, and the values a
+    # save writes leave defaults out, so the general arm writes the same table.
+    "delete match arm \\(Value::String\\(_\\), toml::Value::Table\\(old_t\\), toml::Value::Table\\(nt\\)\\) in splice::Plan<'r>::merge_element",
+    # A path as long as the schema that starts with it is the schema, which
+    # `PINNED.contains` answered just above.
+    "replace > with >= in splice::pinned_part",
+    # `apply_within`: at the end of the text the extension is empty; and a
+    # previous line taken from its preceding line end is as blank as without it.
+    ":36: replace < with <= in splice::apply_within",
+    ":66: replace \\+ with \\* in splice::apply_within",
+    # An array that is not one of tables has no table to write a section for.
+    "replace match guard is_aot\\(v\\) with true in splice::section",
 ]
 
 # The D-Bus helper (`src/bin/btrdasd-helper.rs`) is built only with
