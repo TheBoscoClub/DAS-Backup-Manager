@@ -2180,7 +2180,9 @@ private Q_SLOTS:
             texts << l->text();
         const QString all = texts.join(QLatin1Char('\n'));
         QVERIFY2(all.contains(QStringLiteral("(1 day)")), qPrintable(all));
-        QVERIFY2(!all.contains(QStringLiteral("1 days")), qPrintable(all));
+        // With its bracket: the fixture's record age grows by the day, and
+        // "81 days ago" holds "1 days" too.
+        QVERIFY2(!all.contains(QStringLiteral("(1 days")), qPrintable(all));
     }
 
     void aFinishBeforeTheReplyIsShownWhenTheReplyNamesTheJob()
@@ -2473,6 +2475,64 @@ private Q_SLOTS:
 
     // bd DAS-Backup-Manager-su1b.18: Pause/Resume scrub buttons, enabled only
     // when meaningful, and a paused target reads "Paused", not a bare WARN.
+    // A target that is not mounted shows its newest recorded figures, never
+    // the 0 that stands for "not measured" (bd DAS-Backup-Manager-su1b.29).
+    void anUnmountedDriveShowsItsLastKnownCapacity()
+    {
+        DBusClient client;
+        HealthDashboard health(&client);
+        const auto target = [](const QString &label, bool mounted, qint64 total, qint64 used) {
+            return QStringLiteral(R"({"serial":"SER1","label":"%1","mounted":%2,"total_bytes":%3,)"
+                                  R"("used_bytes":%4,"smart_status":"PASSED","scrub":{}})")
+                .arg(label, mounted ? QStringLiteral("true") : QStringLiteral("false"))
+                .arg(total)
+                .arg(used);
+        };
+        Q_EMIT client.healthQueryResult(
+            QStringLiteral(R"({"targets":[%1,%2,%3,%4,%5],"growth":[)"
+                           // Out of date order: the newest date wins, not the last line.
+                           R"({"label":"away","entries":[)"
+                           R"({"date":"2026-01-02","used_bytes":600,"total_bytes":1000},)"
+                           R"({"date":"2026-01-01","used_bytes":500,"total_bytes":1000}]},)"
+                           R"({"label":"here","entries":[{"date":"2026-01-02","used_bytes":1,"total_bytes":2}]},)"
+                           R"({"label":"unread","entries":[{"date":"2026-01-02","used_bytes":300,"total_bytes":900}]},)"
+                           R"({"label":"nocap","entries":[{"date":"2026-01-02","used_bytes":700,"total_bytes":null}]}]})")
+                .arg(target(QStringLiteral("away"), false, 0, 0), target(QStringLiteral("here"), true, 100, 40),
+                     target(QStringLiteral("unread"), true, 0, 0), target(QStringLiteral("nocap"), false, 0, 0),
+                     target(QStringLiteral("never"), false, 0, 0)));
+
+        auto *view = health.findChild<QTableView *>(QStringLiteral("healthDrivesView"));
+        QVERIFY(view && view->model());
+        const auto cell = [view](const QString &label, int col) {
+            for (int r = 0; r < view->model()->rowCount(); ++r)
+                if (view->model()->index(r, 1).data().toString() == label)
+                    return view->model()->index(r, col);
+            return QModelIndex();
+        };
+        const auto sizes = [&cell](const QString &label) {
+            return QStringList{cell(label, 3).data().toString(), cell(label, 4).data().toString(),
+                               cell(label, 5).data().toString()};
+        };
+        const auto size = [](qint64 b) { return FileModel::formatSize(b); };
+        const QString dash = QStringLiteral("—");
+        const QString day = QLocale().toString(QDate(2026, 1, 2), QLocale::ShortFormat);
+
+        QCOMPARE(sizes(QStringLiteral("away")), (QStringList{size(1000), size(600), size(400)}));
+        // Mounted and measured: the live figures, nothing said about their age.
+        QCOMPARE(sizes(QStringLiteral("here")), (QStringList{size(100), size(40), size(60)}));
+        // Mounted but not readable: the 0 is no reading there either.
+        QCOMPARE(sizes(QStringLiteral("unread")), (QStringList{size(900), size(300), size(600)}));
+        QCOMPARE(sizes(QStringLiteral("nocap")), (QStringList{dash, size(700), dash}));
+        QCOMPARE(sizes(QStringLiteral("never")), (QStringList{dash, dash, dash}));
+        for (int col = 3; col <= 5; ++col) {
+            const QString tip = cell(QStringLiteral("away"), col).data(Qt::ToolTipRole).toString();
+            QVERIFY2(tip.contains(day) && tip.contains(QStringLiteral("not mounted")), qPrintable(tip));
+            QVERIFY(cell(QStringLiteral("here"), col).data(Qt::ToolTipRole).toString().isEmpty());
+            QVERIFY(cell(QStringLiteral("unread"), col).data(Qt::ToolTipRole).toString().contains(day));
+            QVERIFY(!cell(QStringLiteral("never"), col).data(Qt::ToolTipRole).toString().isEmpty());
+        }
+    }
+
     void scrubButtonsFollowTheReadingAndAPausedTargetReadsPaused()
     {
         DBusClient client; // no helper reachable in this suite

@@ -141,6 +141,28 @@ std::optional<qint64> capacityFromJson(const QJsonValue &value)
     return total;
 }
 
+// The newest reading the growth log holds for `label`: the newest date, and
+// within a day the last line. None when nothing was ever recorded.
+std::optional<GrowthMath::Reading> lastKnownReading(const QJsonArray &growth, const QString &label)
+{
+    std::optional<GrowthMath::Reading> newest;
+    for (const QJsonValue &gval : growth) {
+        const QJsonObject series = gval.toObject();
+        if (series.value(QLatin1String("label")).toString() != label)
+            continue;
+        for (const QJsonValue &eval : series.value(QLatin1String("entries")).toArray()) {
+            const QJsonObject entry = eval.toObject();
+            const QDate date =
+                QDate::fromString(entry.value(QLatin1String("date")).toString(), Qt::ISODate);
+            if (!date.isValid() || (newest && date < newest->date))
+                continue;
+            newest = GrowthMath::Reading{date, entry.value(QLatin1String("used_bytes")).toInteger(),
+                                         capacityFromJson(entry.value(QLatin1String("total_bytes")))};
+        }
+    }
+    return newest;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -598,6 +620,7 @@ void HealthDashboard::updateDrives(const QString &json)
 {
     const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
     const QJsonArray drives = doc.object().value(QLatin1String("targets")).toArray();
+    const QJsonArray growth = doc.object().value(QLatin1String("growth")).toArray();
 
     auto *proxy = qobject_cast<QSortFilterProxyModel *>(m_drivesView->model());
     auto *model = proxy
@@ -618,7 +641,6 @@ void HealthDashboard::updateDrives(const QString &json)
         const bool    mounted  = drv.value(QLatin1String("mounted")).toBool();
         const qint64  total    = drv.value(QLatin1String("total_bytes")).toInteger();
         const qint64  used     = drv.value(QLatin1String("used_bytes")).toInteger();
-        const qint64  free     = total - used;
         const QString smart    = drv.value(QLatin1String("smart_status")).toString();
         const int     tempC    = drv.value(QLatin1String("temperature_c")).toInt();
         const int     pwrHours = drv.value(QLatin1String("power_on_hours")).toInt();
@@ -659,9 +681,30 @@ void HealthDashboard::updateDrives(const QString &json)
         row.append(statusItem);
 
         // Total / Used / Free
-        row.append(new QStandardItem(FileModel::formatSize(total)));
-        row.append(new QStandardItem(FileModel::formatSize(used)));
-        row.append(new QStandardItem(FileModel::formatSize(free < 0 ? 0 : free)));
+        // A total of 0 means "not measured" (the target is not mounted, or
+        // could not be read), never a size: the newest recorded reading stands
+        // in, its date in the tooltip (bd DAS-Backup-Manager-su1b.29).
+        std::optional<GrowthMath::Reading> sizes;
+        QString sizeTip;
+        if (mounted && total > 0) {
+            sizes = GrowthMath::Reading{{}, used, total};
+        } else {
+            sizes = lastKnownReading(growth, label);
+            const QString why = mounted ? i18n("The drive's space could not be read")
+                                        : i18n("The drive is not mounted");
+            sizeTip = sizes ? i18n("%1: last known figures, from %2", why,
+                                   QLocale().toString(sizes->date, QLocale::ShortFormat))
+                            : i18n("%1, and no earlier figures are recorded", why);
+        }
+        const auto appendSize = [&row, &sizeTip](std::optional<qint64> bytes) {
+            auto *item =
+                new QStandardItem(bytes ? FileModel::formatSize(*bytes) : QStringLiteral("—"));
+            item->setToolTip(sizeTip);
+            row.append(item);
+        };
+        appendSize(sizes ? sizes->total : std::nullopt);
+        appendSize(sizes ? std::optional<qint64>(sizes->used) : std::nullopt);
+        appendSize(sizes ? GrowthMath::freeOf(*sizes) : std::nullopt);
 
         // SMART
         auto *smartItem = new QStandardItem(smart);

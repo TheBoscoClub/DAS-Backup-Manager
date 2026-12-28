@@ -472,6 +472,10 @@ of letting it wait:
   The duration comes from the same record (bd `DAS-Backup-Manager-su1b.35`). No key marks it unread:
   `duration_secs` stays a number for every reader, and a 0 is a measurement only under an outcome read from a
   record (`finished`, `canceled`, `aborted`); under any other it reads `unknown` (`--json`: `null`).
+- *Sizes in the Drives tab* (bd `DAS-Backup-Manager-su1b.29`): a target that is not mounted, or could not be
+  read, has `total_bytes: 0` in the `HealthQuery` JSON, meaning "not measured". The table then shows the newest
+  reading in the same JSON's `growth` series (from `growth.log`), with its date in the tooltip; a dash when the
+  log holds none.
 - *In the GUI* (bd `DAS-Backup-Manager-su1b.18`): the Health dashboard's Drives tab has **Pause Scrub** (offered
   while a target's latest attempt reads `running` or `yielded`) and **Resume Scrub** (offered while one reads
   `paused`). They call the helper's `ScrubPause` / `ScrubResume`, which call `pause_pass_at` /
