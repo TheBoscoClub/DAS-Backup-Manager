@@ -5825,6 +5825,10 @@ mod tests {
     fn a_resumed_scrub_finished_after_72_hours_is_unproven() {
         let last_in_time = resumed_record_written(72 * 3600);
         assert!(last_in_time.is_clean());
+        assert_eq!(
+            last_in_time.resume_counts_until(),
+            last_in_time.t_start() + 72 * 3600
+        );
         assert!(pays_owed_scrub(true, &result_of(&last_in_time)));
 
         let rec = resumed_record_written(72 * 3600 + 1);
