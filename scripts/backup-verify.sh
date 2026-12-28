@@ -597,6 +597,7 @@ clear_maintenance_record() {
 mount_primary_guarded() { # mount_primary_guarded <label>
     local label="$1" out last rc line
     GUARD_MOUNT_ERR=""
+    GUARD_STATUS=""
     out="$(DAS_MAINTENANCE_LOCK_FD=8 "${BTRDASD_BIN:-/usr/bin/btrdasd}" backup mount-target \
         --label "$label" --config "${DAS_CONFIG:-/etc/das-backup/config.toml}" --read-only &&
         printf '\nstatus=0' || printf '\nstatus=%s' "$?")"
@@ -611,6 +612,8 @@ mount_primary_guarded() { # mount_primary_guarded <label>
         # Any status is a mount; a WARN-class one is said, not hidden.
         if [[ -n "$line" && "$line" != "RAID GUARD: OK "* ]]; then
             log_warn "  $label: ${line#RAID GUARD: }"
+            line="${line#RAID GUARD: }"
+            GUARD_STATUS="${line%% *}"
         fi
         return 0
     fi
@@ -760,6 +763,10 @@ check_btrbk_status() {
         # Cleanup
         if $btrbk_failed; then
             BTRBK_RESULT="FAIL|btrbk list failed, snapshot status unknown"
+        elif $primary_guarded && [[ -n "${GUARD_STATUS:-}" ]]; then
+            # This mount is read-only: it records nothing and starts no scrub.
+            # The next backup or scrub run does both (bd su1b.28).
+            BTRBK_RESULT="WARN|primary read, but the RAID-1 guard says $GUARD_STATUS (above)"
         else
             BTRBK_RESULT="OK|primary mounted read-only, snapshots and usage read"
         fi
