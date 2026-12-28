@@ -24,6 +24,7 @@
 pub mod hold_disk;
 pub mod lines;
 pub mod panel;
+mod schedule;
 pub mod session;
 
 use std::cmp::Ordering;

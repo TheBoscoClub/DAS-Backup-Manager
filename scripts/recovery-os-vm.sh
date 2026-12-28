@@ -505,8 +505,8 @@ readonly SYS_BLOCK="$TEST_ROOT/sys/block"
 readonly CGROUP_FILE="$TEST_ROOT/proc/self/cgroup"
 # Every exit of a session that is its outcome, not a malfunction: the unit
 # around it must count them as success (SuccessExitStatus), or
-# cachyos-sentinel restarts the session. Must match render_session_unit in
-# indexer/src/recovery_os/panel.rs.
+# cachyos-sentinel restarts the session. Must match render_service in
+# indexer/src/recovery_os/schedule.rs.
 readonly SESSION_OUTCOME_EXITS="1 3 4 5 6 7"
 
 # The boot record (bd DAS-Backup-Manager-1yg): the schemas this reads (4 adds
