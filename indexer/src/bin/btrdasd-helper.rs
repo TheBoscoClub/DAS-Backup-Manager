@@ -2782,8 +2782,8 @@ impl HelperInterface {
         let sender = sender_from_header(&header)?;
         check_polkit(&self.conn, &sender, "org.dasbackup.recovery-os").await?;
 
-        let label = configured_mirror_label(label)?;
         let config = load_config()?;
+        let label = mirror_label_in(&config, label)?;
         let units = update_unit_names(&config);
         let states = tokio::task::spawn_blocking(move || read_active_states(&units))
             .await
@@ -3277,14 +3277,18 @@ fn restore_snapshot_job(
 /// the session request's own rule; refused (`InvalidArgs`) otherwise, before
 /// anything reaches the script.
 fn configured_mirror_label(label: &str) -> fdo::Result<String> {
+    mirror_label_in(&load_config()?, label)
+}
+
+/// [`configured_mirror_label`] against a configuration already read.
+fn mirror_label_in(config: &Config, label: &str) -> fdo::Result<String> {
     let req = session::SessionRequest {
         labels: vec![label.to_string()],
         unattended: false,
         mode: None,
         accept_boot_record_risk: false,
     };
-    req.validate(&load_config()?)
-        .map_err(fdo::Error::InvalidArgs)?;
+    req.validate(config).map_err(fdo::Error::InvalidArgs)?;
     Ok(label.to_string())
 }
 
