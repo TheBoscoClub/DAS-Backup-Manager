@@ -73,8 +73,7 @@ fn value(config: &Config, name: &str, probe: &Probe) -> Result<Option<String>, S
 pub fn render_template(config: &Config, template: &str, probe: &Probe) -> Result<String, String> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
-    while let Some(i) = rest.find("{{") {
-        let (before, tail) = (&rest[..i], &rest[i + 2..]);
+    while let Some((before, tail)) = rest.split_once("{{") {
         if let Some(kept) = before.strip_suffix('\\') {
             out.push_str(kept);
             out.push_str("{{");
@@ -431,6 +430,37 @@ mod tests {
         let (r, _) = render_dir(&config(), &tpl, &out, true, &dead_probe()).unwrap();
         assert!(matches!(r[0].outcome, DocOutcome::Refused(_)), "{r:?}");
         assert!(!out.join("GUIDE.md").exists());
+    }
+
+    #[test]
+    fn only_a_plain_file_name_is_a_template_name() {
+        assert!(plain_name("A_guide-1.md"));
+        for name in ["", ".hidden.md", "a guide.md", "a/b.md"] {
+            assert!(!plain_name(name), "{name:?}");
+        }
+        let (_d, tpl, out) = dirs();
+        fs::write(tpl.join("a guide.md"), "x\n").unwrap();
+        let (r, names) = render_dir(&config(), &tpl, &out, true, &dead_probe()).unwrap();
+        assert!(r.is_empty() && names.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn a_destination_that_is_no_file_or_cannot_be_looked_at_is_refused() {
+        let (d, tpl, out) = dirs();
+        fs::write(tpl.join("GUIDE.md"), "x\n").unwrap();
+        let refused = |dest: &Path| {
+            let template = tpl.join("GUIDE.md");
+            match render_one(&config(), &template, dest, false, &dead_probe()) {
+                DocOutcome::Refused(why) => why,
+                other => panic!("{other:?}"),
+            }
+        };
+        fs::create_dir(out.join("GUIDE.md")).unwrap();
+        assert_eq!(refused(&out.join("GUIDE.md")), "not a regular file");
+        // A parent that is a file: the look fails, and not with "not found".
+        fs::write(d.path().join("file"), "").unwrap();
+        let why = refused(&d.path().join("file/GUIDE.md"));
+        assert!(why.starts_with("cannot read it: "), "{why}");
     }
 
     #[test]
