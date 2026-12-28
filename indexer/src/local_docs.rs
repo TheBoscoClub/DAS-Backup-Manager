@@ -772,7 +772,7 @@ fn render_devices(config: &Config, probe: &Probe) -> Result<Option<String>, Stri
     }
     if !absent.is_empty() {
         probe.notes.borrow_mut().insert(format!(
-            "not mounted: target {}: devices blocks are left as they were",
+            "target {} is not mounted: devices blocks are left as they were",
             absent.join(", ")
         ));
         return Ok(None);
@@ -805,8 +805,8 @@ fn render_devices(config: &Config, probe: &Probe) -> Result<Option<String>, Stri
         }
     }
     out.push_str(
-        "\nSize is what btrfs uses of each device, in GiB (2^30 bytes) rounded to the nearest \
-         whole GiB. Read while every target was mounted; left unchanged while one is not.\n",
+        "\nSize is each device's size as btrfs has it (a partition's own, not its disk's), in \
+         GiB (2^30 bytes) rounded to the nearest whole GiB. Read while every target was mounted; left unchanged while one is not.\n",
     );
     Ok(Some(out))
 }
@@ -1778,7 +1778,7 @@ Sizes in GiB (2^30 bytes), rounded to the nearest whole GiB, so the text changes
              | `pool` `{UUID}` | sources base, bulk | 2 | `NVMESERIAL01` | NVMe Model B | 1,024 GiB |\n\
              | `{TARGET_UUID}` | target big (primary) | 1 | `SERIAL02` | Disk Model C | 1,024 GiB |\n\
              \n\
-             Size is what btrfs uses of each device, in GiB (2^30 bytes) rounded to the nearest whole GiB. \
+             Size is each device's size as btrfs has it (a partition's own, not its disk's), in GiB (2^30 bytes) rounded to the nearest whole GiB. \
              Read while every target was mounted; left unchanged while one is not.\n\
              <!-- /btrdasd:devices -->\n"
         );
@@ -1826,6 +1826,11 @@ Sizes in GiB (2^30 bytes), rounded to the nearest whole GiB, so the text changes
         let mut c = devices_config();
         c.targets[0].mount_uuid = None;
         assert!(refused(&c, unmounted()).contains("mount_uuid"));
+        // Sources alone are filesystems to list.
+        let mut c = devices_config();
+        c.targets.clear();
+        let out = refreshed(&c, DEVICES, &devices_probe()).unwrap().unwrap();
+        assert!(out.contains("sources base, bulk"), "{out}");
         // Nothing configured, and an attribute it does not take.
         assert!(refused(&Config::default(), unmounted()).contains("no filesystem"));
         let text = "<!-- btrdasd:devices volume=/srv/vol -->\n<!-- /btrdasd:devices -->\n";
