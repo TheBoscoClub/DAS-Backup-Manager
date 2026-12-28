@@ -2120,7 +2120,15 @@ blank. Another filesystem there, a target with no
 .B mount_uuid
 or an unknown label refuses the document, as does such a block in a template. The
 scheduled backup run refreshes once its targets are mounted, so it keeps
-these blocks current. A directory that does not
+these blocks current.
+A
+.B btrdasd:devices
+block (no attributes) is one table of every device of every configured source
+volume and target: filesystem, what uses it, devid, disk serial, model and
+size. It is read only while every target is mounted, is left as it is (with a
+.B not read
+line) while any one is not, and is refused in a template.
+A directory that does not
 exist has no documents. Exit 0: done (or, with
 .BR \-\-check ,
 all current); 1:
