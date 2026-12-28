@@ -3547,14 +3547,15 @@ fn selection_is_everything(config: &Config, options: &BackupOptions) -> bool {
 /// The retired-subvolume expiry of a run, as `backup-run.sh`'s
 /// `expire_retired_subvolumes` does it: a dry run in a dry run and when this
 /// run's subvolume sync failed (a retired subvolume may be waiting for sync
-/// to revive it), never on a run of a selection.
+/// to revive it), never on a run of a selection, nor on one that only
+/// snapshots: it deletes on the targets, and that run writes nothing there.
 fn expiry_step(
     config: &Config,
     options: &BackupOptions,
     progress: &dyn ProgressCallback,
     env: &StepEnv,
 ) -> ExpiryStep {
-    if !selection_is_everything(config, options) {
+    if !options.steps.sends() || !selection_is_everything(config, options) {
         let step = ExpiryStep::skipped_for_selection();
         progress.on_log(LogLevel::Info, &format!("Retired expiry {}", step.row()));
         return step;
@@ -10927,6 +10928,8 @@ Legend:
         /// What `report` says became of the report.
         report_saved: Result<(), String>,
         report_emailed: bool,
+        /// Only the first report is mailed.
+        only_first_emailed: bool,
         /// The step during which the GUI's Cancel arrives (bd yq2).
         cancel_during: Option<&'static str>,
         /// The coverage check the fake sync reports (clean by default).
@@ -11001,6 +11004,7 @@ Legend:
                 record_fails: false,
                 report_saved: Ok(()),
                 report_emailed: true,
+                only_first_emailed: false,
                 cancel_during: None,
                 sync_coverage: Some(clean_coverage()),
                 second_target: false,
@@ -11205,6 +11209,7 @@ Legend:
             _: &dyn ProgressCallback,
         ) -> ReportDelivery {
             self.step("report");
+            let first = self.reported.lock().unwrap().is_empty();
             self.reported.lock().unwrap().push(copy_result(result));
             self.report_texts
                 .lock()
@@ -11216,7 +11221,7 @@ Legend:
                 ));
             ReportDelivery {
                 saved: self.report_saved.clone(),
-                emailed: self.report_emailed,
+                emailed: self.report_emailed && (first || !self.only_first_emailed),
             }
         }
         fn record(&self, _: &Config, result: &BackupResult) -> Result<(), String> {
@@ -12299,6 +12304,26 @@ Legend:
                 .iter()
                 .any(|(l, m)| *l == LogLevel::Error && m == "history not recorded: disk full")
         );
+    }
+
+    /// The report was mailed once, before the row failed: a second copy that
+    /// could not be mailed does not take that back (bd s5jv.11).
+    #[test]
+    fn a_first_report_that_was_mailed_counts_when_the_second_is_not() {
+        for (emailed, only_first, want) in [(true, true, true), (false, false, false)] {
+            let host = FakeHost {
+                record_fails: true,
+                report_emailed: emailed,
+                only_first_emailed: only_first,
+                ..Default::default()
+            };
+            let (outcome, _) = job(&host, false);
+            assert_eq!(host.reported.lock().unwrap().len(), 2);
+            let BackupJobOutcome::Ran(result) = &outcome else {
+                panic!("{outcome:?}")
+            };
+            assert_eq!(result.report_sent, want);
+        }
     }
 
     // --- run_manual_step: `backup snapshot` / `send` (bd r1tr) --------------
@@ -13688,6 +13713,35 @@ Legend:
         assert!(run.expiries.is_empty());
         assert_eq!(run.result.expiry, ExpiryStep::skipped_for_selection());
         assert!(run.result.success);
+    }
+
+    /// Expiry deletes on the targets, so a run that writes nothing there does
+    /// not do it, however wide its selection (bd DAS-Backup-Manager-s5jv.7).
+    #[test]
+    fn a_snapshot_only_run_of_everything_never_expires_and_a_send_only_one_does() {
+        for (steps, asked) in [
+            (BtrbkSteps::SnapshotOnly, vec![]),
+            (BtrbkSteps::SendOnly, vec![false]),
+        ] {
+            let run = run_steps_with(
+                &mirror_live_config(),
+                &BackupOptions {
+                    steps,
+                    ..whole_selection()
+                },
+                UsbLinkStep::NotChecked,
+                unchanged(),
+                quiet_expiry(),
+                false,
+            );
+            assert_eq!(run.expiries, asked, "{steps:?}");
+            assert_eq!(
+                run.result.expiry == ExpiryStep::skipped_for_selection(),
+                asked.is_empty(),
+                "{steps:?}: {:?}",
+                run.result.expiry
+            );
+        }
     }
 
     #[test]
