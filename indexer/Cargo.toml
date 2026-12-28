@@ -42,7 +42,7 @@ dialoguer = { version = "0.12", features = ["fuzzy-select"] }
 console = "0.16"
 libc = "0.2"
 serde_json = "1"
-zbus = { version = "6", features = ["tokio"], optional = true }
+zbus = { version = "6.9", features = ["tokio"], optional = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "signal", "time"], optional = true }
 
 [profile.release]
@@ -56,4 +56,4 @@ buttered-dasd = { path = ".", features = ["test-overrides"] }
 tempfile = "3"
 # The helper's interface test serves it over a socket pair, not a bus: only
 # `p2p` builds that (bd DAS-Backup-Manager-o3zk). Tests only.
-zbus = { version = "6", default-features = false, features = ["tokio", "p2p"] }
+zbus = { version = "6.9", default-features = false, features = ["tokio", "p2p"] }

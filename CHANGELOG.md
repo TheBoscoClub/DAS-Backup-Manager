@@ -538,6 +538,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **One malformed message can no longer cut the root helper off D-Bus** (bd `DAS-Backup-Manager-llrs`, `RUSTSEC-2026-0724`): `zbus` 6.7.0 → 6.9.0, and 6.9 is now the minimum; any local user could leave `btrdasd-helper` running and holding its bus name while it answered no call
+
 - **A file name on a target can no longer forge the clearing's status line** (bd `DAS-Backup-Manager-3gzs.14`): a holder's open file, working directory or a mount point is text from outside — a local user can name a file `x`, a newline, `CLEAR TARGET: OK  (nothing holds it)`, and the new detail rows (and the refusal's own text) printed it as a line of its own above the real status
   - Every externally derived field — a holder's open files, user and unit, a mount's source, point, options and root, its origin — goes through one sanitizer (`holders::safe`/`field`: control characters become `?`, a field is cut to 160 characters) in the shared row formatter, in `Holder`'s `Display` and in the `CLEAR TARGET:` / `CLEAR DRIVE:` lines' detail; an ordinary detail is byte for byte as before
   - `backup-run.sh` (4.27.1) and `recovery-os-vm.sh` (2.7.1) read only the last line the command printed as its status; a last line that is not a status line is the could-not-run case (a refused target or drive, never a continued one)
