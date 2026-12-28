@@ -1805,6 +1805,8 @@ const HELPER_RESTART_CAP: Duration = Duration::from_secs(30 * 60);
 /// How long a `systemctl try-restart` of the helper may take under setup's
 /// locks, from the unit's `TimeoutStopUSec` and `TimeoutStartUSec` as
 /// `systemctl show --value` prints them. See [`HELPER_RESTART_FLOOR`].
+/// The further stop stages a drop-in adding `ExecStop` or `ExecStopPost`
+/// would give are not counted: the shipped unit has neither.
 fn helper_restart_limit(stop: &str, start: &str) -> Duration {
     match (systemd_span(stop), systemd_span(start)) {
         (Some(stop), Some(start)) => {
@@ -2732,6 +2734,12 @@ mod tests {
         assert_eq!(d(""), None);
         assert_eq!(d("s"), None);
         assert_eq!(d("5 s"), None, "a number without its unit");
+        // Forms not read, on purpose: the caller then waits the cap.
+        for unread in ["500\u{b5}s", "1.500s", "1min 30.5s"] {
+            assert_eq!(d(unread), None, "{unread}");
+            assert_eq!(helper_restart_limit(unread, "15s"), HELPER_RESTART_CAP);
+            assert_eq!(helper_restart_limit("10s", unread), HELPER_RESTART_CAP);
+        }
     }
 
     /// Install into a throwaway prefix and hand back the paths used.
