@@ -59,3 +59,27 @@ Installation specifics: `.claude/rules/local-installation.md` (gitignored, this 
    Shell: a suite that runs a real send stubs `mailx` on an `env -i` `PATH`
    (`test_backup_exit_semantics.sh`, `test_report_mail.sh`); a suite that extracts functions stubs
    `send_report` itself or never defines it.
+
+## A stand-in recovery drive
+
+Proves a `recovery-os-vm.sh` change on a real systemd-boot recovery OS without touching a recovery drive
+(bd `fgeq`). The driver itself builds the OS, so the stand-in matches the drives by construction. About 6 minutes a build.
+
+1. **Image.** `truncate -s 60G` a sparse file under `/var/lib/libvirt/images/`. Never format it on the host: attach it
+   to a shut-off test VM's live domain (`virsh attach-disk ... --serial STANDIN-A --live`) and run
+   `tests/lib/make-recovery-standin.sh STANDIN-A <config> <index>` as root in there. An index: `btrdasd walk` over an
+   empty directory with `--db`. Shut the VM down before the host attaches the file.
+2. **Configuration.** A `config.toml` of its own whose only `role = "mirror"` targets are stand-ins, with the image's
+   filesystem UUID as `mount_uuid`, every state path beside the image, and mail off. One source must hold both `@` and
+   `@/var/lib/das-backup` (`after_index = true`): `btrdasd config dump-env` must print `DAS_RECOVERY_SUBDIR`,
+   `DAS_RECOVERY_ROOT_SERIES` and `DAS_RECOVERY_STATE_SERIES`. The root backup must hold this file and the state backup
+   an index, or the first boot reports the state sync failed. `DAS_RECOVERY_OS_STATE` names a boot record with an entry
+   per stand-in: copy a recorded one and set its label and `mount_uuid`.
+3. **Run.** `losetup -fP --show` the image, then `recovery-os-vm.sh define` and `provision <full label>` with
+   `DAS_CONFIG`, `DAS_RECOVERY_OS_STATE` and `DAS_RECOVERY_VM_TEST_LOOP=<loop>` set. A provision holds the real
+   maintenance lock: not near a backup's time. A timezone in `[recovery_os]` that is not the host's makes the zone provable.
+4. **A second drive.** Copy the image while no loop holds it, then in the VM give the copy new ids
+   (`sfdisk --disk-id`, `--part-uuid`; `btrfstune -u`), add its target, and provision it too: the installed OS names its
+   own UUIDs. Two-drive runs take `DAS_RECOVERY_VM_TEST_LOOPS="<label>=<loop> <label>=<loop>"`.
+5. **Clean up.** `virsh undefine --nvram` the stand-ins' domains by exact name, `losetup -d`, delete the image directory
+   and the stand-ins' `das-provision-*` files.
