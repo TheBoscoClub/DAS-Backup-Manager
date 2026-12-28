@@ -2909,9 +2909,10 @@ impl Config {
 
     /// Save `text` — a whole `config.toml` as the operator typed it (the GUI's
     /// editor) — to `path`, as typed: comments and keys this version does not
-    /// know are kept verbatim. The only change made to it is the one every
-    /// save makes, writing out the backup-scoping keys and snapshot names it
-    /// leaves out (`Config::edited_into_with`). Refused, with nothing written, when `text`
+    /// know are kept verbatim. The only changes made to it are the ones every
+    /// save makes (`Config::edited_into_with`): writing out the backup-scoping
+    /// keys and snapshot names it leaves out, and dropping a removed key
+    /// (`REMOVED_KEYS`). Refused, with nothing written, when `text`
     /// is not a config this version can read. Atomic, mode kept, every error
     /// naming `path` once, as [`Config::save`].
     ///
@@ -7240,17 +7241,33 @@ enabled = false
     fn a_text_save_drops_manual_only_too() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let typed = pinned(&minimal_toml(
+        // Pinned first: `pinned` is a structured save, which would take the
+        // removed key out before the text save ever saw it.
+        let pinned = pinned(&minimal_toml(
             "[[source]]\nlabel = \"s\"\nvolume = \"/vol\"\ndevice = \"/dev/sda\"\n\
-             subvolumes = [{ name = \"@\", manual_only = false, future_inline = 1 }]\n\
+             subvolumes = [{ name = \"@\", future_inline = 1 }]\n\
              [[source]]\nlabel = \"t\"\nvolume = \"/vol2\"\ndevice = \"/dev/sdb\"\n\
-             [[source.subvolumes]]\nname = \"@a\"\nmanual_only = true\nfuture = 2\n",
+             [[source.subvolumes]]\nname = \"@a\"\nfuture = 2\n",
         ));
+        let typed = spliced(
+            &pinned,
+            &[
+                (
+                    "future_inline = 1",
+                    "manual_only = false, future_inline = 1",
+                ),
+                ("future = 2\n", "manual_only = true\nfuture = 2  # mine\n"),
+            ],
+        );
         Config::save_text(&typed, &path).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("manual_only"), "{text}");
-        assert!(text.contains("future_inline = 1"), "{text}");
-        assert!(text.contains("future = 2"), "{text}");
+        // Every other byte as typed.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            spliced(
+                &typed,
+                &[("manual_only = false, ", ""), ("manual_only = true\n", "")]
+            )
+        );
     }
 
     /// The Backup panel's contract: gui/tests/fixtures/panel-config.json IS
