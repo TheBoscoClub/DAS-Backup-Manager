@@ -192,6 +192,15 @@ exclude_re = [
     # tell it from a constant. The core is mutated and tested with scripted
     # answers. All four whole-body replacements are excluded. bd s5jv.3.
     "replace drive_partition_ids -> Option<Result<BTreeSet<String>, String>> with ",
+    # schedule.rs `systemctl` is the spawn of the real `systemctl`, and
+    # `set_enabled` binds `set_timers_enabled` to it, to the live config's
+    # units directory and to the other init systems' real commands: calling
+    # either from a test would switch this host's schedule. The core,
+    # `set_timers_enabled`, takes its runner and directories as arguments and
+    # is mutated and tested. Only the whole-body replacements are excluded.
+    # bd DAS-Backup-Manager-5237.14.
+    "src/schedule\\.rs:.*replace systemctl -> Result<\\(\\), String> with Ok\\(\\(\\)\\)",
+    "src/schedule\\.rs:.*replace set_enabled -> Result<\\(\\), Box<dyn std::error::Error>> with Ok\\(\\(\\)\\)",
 ]
 
 # The D-Bus helper (`src/bin/btrdasd-helper.rs`) is built only with
