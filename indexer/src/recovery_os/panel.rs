@@ -344,13 +344,12 @@ fn drive_status(
         Ok(n) => (Some(n), None),
         Err(e) => (None, Some(e)),
     };
-    let (history, history_error) = match reads.history(&target.label) {
+    let (full_history, history_error) = match reads.history(&target.label) {
         Ok(h) => (h, None),
         Err(e) => (Vec::new(), Some(e)),
     };
-    let full_history = history.clone();
-    let skip = history.len().saturating_sub(HISTORY_SHOWN);
-    let lines: Vec<&Value> = history.iter().collect();
+    let skip = full_history.len().saturating_sub(HISTORY_SHOWN);
+    let lines: Vec<&Value> = full_history.iter().collect();
     let readable = match &history_error {
         Some(e) => Err(e.as_str()),
         None => Ok(lines.as_slice()),
@@ -375,7 +374,7 @@ fn drive_status(
         unattended,
         clean_runs,
         clean_runs_error,
-        history: history.into_iter().skip(skip).collect(),
+        history: full_history[skip..].to_vec(),
         full_history,
         history_error,
         schedule,
@@ -2707,6 +2706,39 @@ pub(crate) mod tests {
         assert_eq!(found["outcome"], "refused");
         // Nothing at or after `from`: none.
         assert!(line_in(&refs, trigger + 20_000, None, false).is_none());
+    }
+
+    #[test]
+    fn an_open_window_firing_reads_its_own_line_through_the_status_document() {
+        // The service's exec readings are an earlier run's: the window after
+        // the trigger is open-ended, and a later Now session's failure in it
+        // is not this firing's outcome (bd in41).
+        let cfg = two_mirrors_and_a_primary();
+        let trigger = 1_791_000_000;
+        let line = |start: i64, unattended: bool, outcome: &str, exit: i64| json!({"label":"system-recovery-A-2tb","start":start,"end":start+60,"mode":null,"unattended":unattended,"outcome":outcome,"exit":exit});
+        let reads = Scripted {
+            history: [(
+                "system-recovery-A-2tb",
+                Ok(vec![
+                    line(trigger - 5000, true, "stopped", 7),
+                    line(trigger + 5, true, "clean", 0),
+                    line(trigger + 9000, false, "kept", 3),
+                ]),
+            )]
+            .into(),
+            units: fired_pair_units(trigger, trigger - 5000, trigger - 4000),
+            ..Default::default()
+        };
+        let j = status_json(
+            &cfg,
+            &Ok(None),
+            &host(),
+            "2026-10-09",
+            trigger + 50_000,
+            &reads,
+        );
+        assert_eq!(j["pair"]["schedule"]["state"], "fired");
+        assert_eq!(j["pair"]["schedule"]["detail"], "clean (exit 0)");
     }
 
     #[test]

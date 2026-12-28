@@ -5478,7 +5478,10 @@ check "both, parallel: no egress rule left" "$(file "$S/ip.rules")" ""
 # disposition. Before the fix a Ctrl-C (or the helper's JobCancel) stopped
 # nothing in parallel mode: both drives ran to the end. Each drive's first
 # step hangs, so the signal lands after both sessions started their domain
-# and launched a step, and before either reaches its upgrade.
+# and launched a step, and before either reaches its upgrade. A drive whose
+# egress hangs writes one line to stages.log, so two lines are two drives; and
+# it can reach no upgrade, so the upgrade check below only watches the fixture:
+# that the signal stopped the drives is shown by their exit 3.
 unattended_fixture
 touch "$S/stage.egress.hangs"
 # shellcheck disable=SC2016 # expanded by run_interrupted's eval, at the signal
