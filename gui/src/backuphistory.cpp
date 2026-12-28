@@ -6,6 +6,7 @@
 
 #include <QAbstractTableModel>
 #include <QDateTime>
+#include <QEvent>
 #include <QHeaderView>
 #include <QIcon>
 #include <QJsonArray>
@@ -19,6 +20,7 @@
 #include <QVBoxLayout>
 #include <QVector>
 
+#include <algorithm>
 #include <optional>
 
 // ---------------------------------------------------------------------------
@@ -286,6 +288,11 @@ BackupHistoryView::BackupHistoryView(DBusClient *client, QWidget *parent)
     hh->setStretchLastSection(true);
     hh->setSectionsClickable(true);
     hh->setSortIndicatorShown(true);
+    connect(hh, &QHeaderView::sectionResized, this, [this](int column) {
+        // The last column stretches: its width is never the user's.
+        if (!m_fitting && column + 1 < BackupHistoryModel::ColumnCount)
+            m_userSized.insert(column);
+    });
 
     // Errors column stretches to fill remaining space; the others fit
     // their text, measured on every load, so the first one comes after the
@@ -330,12 +337,30 @@ void BackupHistoryView::fitColumns()
     // Snapshots and Sent to "…" at a desktop's larger font (bd 5237.10).
     // Wide enough for every column before Errors: opened narrower, only the
     // timestamp showed (5237.5).
+    m_fitting = true;
     int fixedColumns = 0;
     for (int c = 0; c + 1 < BackupHistoryModel::ColumnCount; ++c) {
-        m_view->resizeColumnToContents(c);
-        fixedColumns += m_view->columnWidth(c);
+        if (!m_userSized.contains(c)) {
+            m_view->resizeColumnToContents(c);
+            fixedColumns += m_view->columnWidth(c);
+            continue;
+        }
+        // A column the user widened must not widen the window's minimum.
+        const auto *items = static_cast<const QAbstractItemView *>(m_view);
+        const int contents = std::max(items->sizeHintForColumn(c),
+                                      m_view->horizontalHeader()->sectionSizeHint(c));
+        fixedColumns += std::min(m_view->columnWidth(c), contents);
     }
     m_view->setMinimumWidth(fixedColumns + m_view->frameWidth() * 2);
+    m_fitting = false;
+}
+
+void BackupHistoryView::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    // m_view is null while the constructor is still building.
+    if (event->type() == QEvent::FontChange && m_view != nullptr)
+        fitColumns();
 }
 
 void BackupHistoryView::refresh()

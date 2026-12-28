@@ -35,6 +35,8 @@ These are the direct dependencies declared in `indexer/Cargo.toml` for the
 | `filetime` | 0.2.29 | Sets file modification timestamps in tests to simulate incremental indexing | MIT / Apache-2.0 |
 | `zbus` | 6.9.0 | The same crate with its `p2p` feature, so the helper interface test serves it over a socket pair instead of a bus (bd `DAS-Backup-Manager-o3zk`) | MIT |
 
+One helper test (`btrdasd-helper`, bd `DAS-Backup-Manager-42ic`) also needs the `dbus-daemon` program (package `dbus`): it starts a private bus of its own and fails, rather than skips, without it.
+
 ### Notable Transitive Dependencies
 
 | Crate | Version | Role |

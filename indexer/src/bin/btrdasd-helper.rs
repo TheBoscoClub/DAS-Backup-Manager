@@ -2466,6 +2466,14 @@ impl HelperInterface {
                     });
                 let labels: Vec<&str> = config.targets.iter().map(|t| t.label.as_str()).collect();
                 kept.keep_only(&labels);
+                // Whether a scrub pass (or setup, which takes the same lock)
+                // holds the scrub singleton, read without taking it: the GUI
+                // offers Pause before any target has an attempt of this pass
+                // (bd DAS-Backup-Manager-su1b.28). Unread is not "running".
+                let scrub_running = health::lock_file_state(
+                    &buttered_dasd::scrub::PausePaths::production().singleton,
+                )
+                .unwrap_or(false);
                 let now_epoch = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -2578,6 +2586,7 @@ impl HelperInterface {
                     "last_backup": report.last_backup,
                     "warnings": report.warnings,
                     "growth": growth_json,
+                    "scrub_running": scrub_running,
                     "scrub_thresholds": {
                         "enabled": config.scrub.enabled,
                         "warn_age_days": config.scrub.warn_age_days,
@@ -2782,8 +2791,8 @@ impl HelperInterface {
         let sender = sender_from_header(&header)?;
         check_polkit(&self.conn, &sender, "org.dasbackup.recovery-os").await?;
 
-        let label = configured_mirror_label(label)?;
         let config = load_config()?;
+        let label = mirror_label_in(&config, label)?;
         let units = update_unit_names(&config);
         let states = tokio::task::spawn_blocking(move || read_active_states(&units))
             .await
@@ -3277,14 +3286,18 @@ fn restore_snapshot_job(
 /// the session request's own rule; refused (`InvalidArgs`) otherwise, before
 /// anything reaches the script.
 fn configured_mirror_label(label: &str) -> fdo::Result<String> {
+    mirror_label_in(&load_config()?, label)
+}
+
+/// [`configured_mirror_label`] against a configuration already read.
+fn mirror_label_in(config: &Config, label: &str) -> fdo::Result<String> {
     let req = session::SessionRequest {
         labels: vec![label.to_string()],
         unattended: false,
         mode: None,
         accept_boot_record_risk: false,
     };
-    req.validate(&load_config()?)
-        .map_err(fdo::Error::InvalidArgs)?;
+    req.validate(config).map_err(fdo::Error::InvalidArgs)?;
     Ok(label.to_string())
 }
 
@@ -5598,6 +5611,181 @@ mod tests {
             }
             other => panic!("{job:?} must end with Finished, got {other:?}"),
         }
+    }
+
+    // --- the object is served before the name is requested (bd 3i1, 42ic)
+
+    /// A `dbus-daemon` of this test's own, on a socket in a temporary
+    /// directory, on which [`HELPER_NAME`] is activatable: a call to the name
+    /// is held by the bus and delivered the moment the name is owned, as the
+    /// call that activates the installed helper is. The activated program only
+    /// sleeps; the test itself claims the name.
+    struct PrivateBus {
+        daemon: std::process::Child,
+        address: String,
+        _dir: tempfile::TempDir,
+    }
+
+    impl PrivateBus {
+        fn start() -> Self {
+            use std::io::BufRead;
+            let dir = tempfile::tempdir().unwrap();
+            let services = dir.path().join("services");
+            std::fs::create_dir(&services).unwrap();
+            std::fs::write(
+                services.join(format!("{HELPER_NAME}.service")),
+                format!("[D-BUS Service]\nName={HELPER_NAME}\nExec=/usr/bin/sleep 5\n"),
+            )
+            .unwrap();
+            let config = dir.path().join("bus.conf");
+            std::fs::write(
+                &config,
+                format!(
+                    "<busconfig><type>session</type><listen>unix:dir={}</listen>\
+                     <servicedir>{}</servicedir><policy context=\"default\">\
+                     <allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                     <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+                    dir.path().display(),
+                    services.display()
+                ),
+            )
+            .unwrap();
+            let mut daemon = std::process::Command::new("dbus-daemon")
+                .arg(format!("--config-file={}", config.display()))
+                .args(["--nofork", "--print-address=1"])
+                .stdout(std::process::Stdio::piped())
+                // It logs each activation there.
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("this test needs dbus-daemon");
+            let mut address = String::new();
+            std::io::BufReader::new(daemon.stdout.take().unwrap())
+                .read_line(&mut address)
+                .unwrap();
+            assert!(!address.trim().is_empty(), "dbus-daemon printed no address");
+            Self {
+                daemon,
+                address: address.trim().to_string(),
+                _dir: dir,
+            }
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+        }
+    }
+
+    /// Ready again the moment it is polled, so the worker's own queue is
+    /// never empty: a task spawned from outside the worker (as the object
+    /// server's dispatch task is here) waits until this ends. It says when the
+    /// worker has it: spawned after that, the other task cannot be taken from
+    /// the outside queue along with it.
+    struct KeepWorkerBusy {
+        until: std::time::Instant,
+        running: Option<std::sync::mpsc::Sender<()>>,
+    }
+
+    impl std::future::Future for KeepWorkerBusy {
+        type Output = ();
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            if let Some(running) = self.running.take() {
+                let _ = running.send(());
+            }
+            if std::time::Instant::now() >= self.until {
+                return std::task::Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+
+    /// Whether the call that activated the name is answered when `claim`
+    /// serves the interface and takes the name while the object server's
+    /// dispatch task is late to start (held back one second).
+    fn activating_call_is_answered<C>(claim: C) -> bool
+    where
+        C: AsyncFnOnce(&Connection, HelperInterface),
+    {
+        let bus = PrivateBus::start();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            // Never look at the outside queue while the worker has its own
+            // work.
+            .global_queue_interval(u32::MAX)
+            .enable_all()
+            .build()
+            .unwrap();
+        let conn = runtime
+            .block_on(async { Builder::address(bus.address.as_str()).build().await })
+            .unwrap();
+
+        // The caller, on a runtime of its own: sent before the name has an
+        // owner, so the bus holds it.
+        let address = bus.address.clone();
+        let caller = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let client = Builder::address(address.as_str()).build().await.unwrap();
+                    let call = client.call_method(
+                        Some(HELPER_NAME),
+                        HELPER_PATH,
+                        Some("org.freedesktop.DBus.Introspectable"),
+                        "Introspect",
+                        &(),
+                    );
+                    matches!(
+                        tokio::time::timeout(std::time::Duration::from_secs(4), call).await,
+                        Ok(Ok(_))
+                    )
+                })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let iface = HelperInterface {
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+            conn: conn.clone(),
+            stats_cache: Arc::new(Mutex::new(HashMap::new())),
+            stats_refresh_in_flight: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            kept_snapshots: Arc::default(),
+            health_reply: Arc::default(),
+            session_ends: Arc::default(),
+        };
+        let (running, is_running) = std::sync::mpsc::channel();
+        runtime.spawn(KeepWorkerBusy {
+            until: std::time::Instant::now() + std::time::Duration::from_secs(1),
+            running: Some(running),
+        });
+        is_running.recv().unwrap();
+        runtime.block_on(claim(&conn, iface));
+        caller.join().unwrap()
+    }
+
+    #[test]
+    fn the_call_that_activated_the_helper_is_answered() {
+        assert!(activating_call_is_answered(async |conn, iface| {
+            serve_then_claim_name(conn, iface, HELPER_NAME)
+                .await
+                .unwrap();
+        }));
+    }
+
+    /// The test above proves something only if this rig loses the call when
+    /// the name is taken without waiting for the dispatch task.
+    #[test]
+    fn a_name_taken_before_dispatch_runs_loses_that_call() {
+        assert!(!activating_call_is_answered(async |conn, iface| {
+            conn.object_server().at(HELPER_PATH, iface).await.unwrap();
+            conn.request_name(HELPER_NAME).await.unwrap();
+        }));
     }
 
     // --- the interface the GUI sees is pinned (bd DAS-Backup-Manager-o3zk)

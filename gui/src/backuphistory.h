@@ -1,4 +1,5 @@
 #pragma once
+#include <QSet>
 #include <QWidget>
 
 #include <optional>
@@ -34,9 +35,14 @@ public Q_SLOTS:
     // Ask for the next page of older runs (bd DAS-Backup-Manager-5237.5).
     void loadOlder();
 
+protected:
+    // A font change (the desktop's settings) measures the columns again.
+    void changeEvent(QEvent *event) override;
+
 private:
     // Size every column but the stretching last one to its header and
-    // cells, and keep the table at least that wide (bd 5237.10).
+    // cells, and keep the table at least that wide (bd 5237.10). A column
+    // the user resized keeps its width (bd DAS-Backup-Manager-3gzs.1).
     void fitColumns();
 
     DBusClient *m_client;
@@ -45,6 +51,8 @@ private:
     QTableView *m_view = nullptr;
     QPushButton *m_loadOlder = nullptr;
     qint64 m_limit = PageSize;
+    QSet<int> m_userSized; // columns resized by other than fitColumns()
+    bool m_fitting = false; // fitColumns() is resizing
 
     static constexpr qint64 PageSize = 50;
 };
