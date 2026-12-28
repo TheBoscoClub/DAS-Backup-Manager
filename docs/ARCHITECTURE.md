@@ -1052,15 +1052,13 @@ QSqlDatabase wrapper was removed when the GUI's models were rewired to go throug
 
 ### Tests
 
-Counts from `cargo test --features dbus -- --list` and the `gui-smoketest` ctest case after bd ac82
-(2026-11-08); re-run that command rather than trusting these numbers.
+No test counts are kept here; `cargo test --features dbus -- --list` and the `gui-smoketest` ctest case list them.
 
-| Suite | Count | Framework |
-| --- | --- | --- |
-| Rust unit tests | 1522 | `#[cfg(test)]` modules in lib crate (`indexer/src/lib.rs`'s `pub mod`s, listed by `grep '^pub mod ' indexer/src/lib.rs`) |
-| Rust CLI + setup tests | 296 | `#[cfg(test)]` modules in `main.rs` and `setup/` (`btrdasd` binary, not part of the lib crate) |
-| D-Bus helper tests | 42 | `#[cfg(test)]` module in `src/bin/btrdasd-helper.rs` (built only with `--features dbus`) |
-| Rust integration tests | 62 | `indexer/tests/integration_test.rs` (9), `subvol_cli.rs` (29), `recovery_os_cli.rs` (7), `record_run_contract.rs` (9), `derive_recovery_cli.rs` (5), `test_builds_never_mail.rs` (2), `setup_requires_root.rs` (1) |
-| Rust loopback tests (`#[ignore]`d, root-gated; CI's `loopback` job runs them on every push) | 11 | `indexer/tests/scrub_loopback.rs` (3), `subvol_sync_loopback.rs` (6), `boot_archive_loopback.rs` (2) — real loop-device BTRFS, not run by plain `cargo test`; run as root by `.github/scripts/run-root-loopback-suites.sh`, which the `loopback` job of `.github/workflows/ci.yml` calls on every push, and by hand with `--ignored` |
-| C++ GUI smoke tests | 55 | `gui/tests/smoketest.cpp` (QTest, `QT_QPA_PLATFORM=offscreen`, built with `BUILD_TESTING`): formatting, D-Bus error mapping, panels constructing without a helper, the Backup panel's button rules, the recovery status document's parser and enablement rules against the checked-in fixture. The click-simulation suites were removed 2026-03-01 |
-| **Total** | **1922 Rust (1933 incl. manual) + 55 Qt** | |
+| Suite | Framework |
+| --- | --- |
+| Rust unit tests | `#[cfg(test)]` modules in lib crate (`indexer/src/lib.rs`'s `pub mod`s, listed by `grep '^pub mod ' indexer/src/lib.rs`) |
+| Rust CLI + setup tests | `#[cfg(test)]` modules in `main.rs` and `setup/` (`btrdasd` binary, not part of the lib crate) |
+| D-Bus helper tests | `#[cfg(test)]` module in `src/bin/btrdasd-helper.rs` (built only with `--features dbus`) |
+| Rust integration tests | `indexer/tests/integration_test.rs`, `subvol_cli.rs`, `recovery_os_cli.rs`, `record_run_contract.rs`, `derive_recovery_cli.rs`, `test_builds_never_mail.rs`, `setup_requires_root.rs` |
+| Rust loopback tests (`#[ignore]`d, root-gated; CI's `loopback` job runs them on every push) | `indexer/tests/scrub_loopback.rs`, `subvol_sync_loopback.rs`, `boot_archive_loopback.rs` — real loop-device BTRFS, not run by plain `cargo test`; run as root by `.github/scripts/run-root-loopback-suites.sh`, which the `loopback` job of `.github/workflows/ci.yml` calls on every push, and by hand with `--ignored` |
+| C++ GUI smoke tests | `gui/tests/smoketest.cpp` (QTest, `QT_QPA_PLATFORM=offscreen`, built with `BUILD_TESTING`): formatting, D-Bus error mapping, panels constructing without a helper, the Backup panel's button rules, the recovery status document's parser and enablement rules against the checked-in fixture. The click-simulation suites were removed 2026-03-01 |
