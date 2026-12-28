@@ -6806,6 +6806,7 @@ echo "xorriso $*" >>"$STUB/xorriso.log"
 while (($# > 0)); do [[ "$1" != -o ]] || : >"$2"; shift; done
 EOF
     chmod +x "$T/bin/xorriso"
+    printf "DAS_RECOVERY_SUBDIR='recv'\nDAS_RECOVERY_ROOT_SERIES='root-'\nDAS_RECOVERY_STATE_SERIES='st'\n" >>"$S/dump-env"
     PROV=(provision A --iso "$ISO" --package "$PKG" --package-sha256 "$PKG_SHA" --authorized-keys "$KEYS")
     # The suite's own config.toml: the payload carries it, and the host's must
     # never be read by a test (it was, until CI's runner had none).
@@ -6822,7 +6823,6 @@ run_driver_env() {
 echo "--- session --package (bd eg4j.31): our own package, which no repository carries"
 package_fixture() {
     provision_fixture
-    printf "DAS_RECOVERY_SUBDIR='recv'\nDAS_RECOVERY_ROOT_SERIES='root-'\nDAS_RECOVERY_STATE_SERIES='st'\n" >>"$S/dump-env"
     echo "synced 20261226-0400; index current" >"$S/guest.sync-status"
     echo "st.20261226-0400" >"$S/guest.das-state"
     PSESS=(session A --unattended --package "$PKG" --package-sha256 "$PKG_SHA")
@@ -7213,6 +7213,26 @@ run_driver_env "${PROV[@]}" --dry-run
 has "provision, install_user unset: says where to set it" "$OUT" "set install_user under [recovery_os]"
 unset INSTALL_USER_CFG
 
+# The installer writes the backup series into the drive's marker, and reads
+# them only once the old OS is aside: a configuration without one is refused
+# before anything is held or booted (bd uk3v.11).
+for k in SUBDIR ROOT_SERIES STATE_SERIES; do
+    provision_fixture
+    sed -i "/^DAS_RECOVERY_$k=/d" "$S/dump-env"
+    run_driver_env "${PROV[@]}"
+    check "provision, no DAS_RECOVERY_$k: exit 1" "$RC" "1"
+    has "provision, no DAS_RECOVERY_$k: says which" "$OUT" "names no ${k%_SERIES} series"
+    lacks "provision, no DAS_RECOVERY_$k: nothing booted" "$(file "$S/virsh.calls")" "start"
+    check "provision, no DAS_RECOVERY_$k: no lock taken" "$(file "$S/flock.calls")" ""
+    check "provision, no DAS_RECOVERY_$k: nothing held" "$(file "$S/holder.calls")" ""
+    check "provision, no DAS_RECOVERY_$k: no payload built" "$(file "$S/xorriso.log")" ""
+done
+provision_fixture
+sed -i "s/^DAS_RECOVERY_SUBDIR=.*/DAS_RECOVERY_SUBDIR='..\/x'/" "$S/dump-env"
+run_driver_env "${PROV[@]}" --dry-run
+check "provision, a series that is no plain name: exit 1" "$RC" "1"
+has "provision, a series that is no plain name: says so" "$OUT" "is not a plain name"
+
 provision_fixture
 {
     printf '{"label":"system-recovery-B-2tb","start":1791860000,"end":1791863600,"mode":"single","unattended":true,"outcome":"failed","exit":7,"overridden":false,"kernel":null,"stopped_at":"upgrade"}\n'
@@ -7595,6 +7615,8 @@ has "provision dry run, a host mount: still mounted" "$(file "$S/lsblk.mounts.sd
 echo "--- provision --undo (plan 2, Task 3c)"
 provision_fixture
 run_driver_env "${PROV[@]}" --also-replace @.archive.20260301-1200
+# An undo writes no marker: it needs no series in the configuration (uk3v.11).
+sed -i '/^DAS_RECOVERY_[A-Z_]*\(SUBDIR\|SERIES\)=/d' "$S/dump-env"
 check "undo setup: the provision ran" "$RC" "0"
 has "undo setup: the provision row names its archives" "$(file "$H")" '"also_replace":["@.archive.20260301-1200"]'
 STAMP=$(jq -r 'select(.mode == "provision") | .stamp' "$H" | tail -n 1)

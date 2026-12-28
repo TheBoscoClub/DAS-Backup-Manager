@@ -1174,8 +1174,8 @@ load_targets() {
     # mistake in them must not keep session-end from giving a drive back.
     CONFIG_PACKAGE="${DAS_RECOVERY_OS_PACKAGE:-}"
     CONFIG_PACKAGE_SHA="${DAS_RECOVERY_OS_PACKAGE_SHA256:-}"
-    # What a drive's marker says of the backups; only a session given a
-    # package reads them (package_preflight checks them).
+    # What a drive's marker says of the backups: a session given a package and
+    # a provision need them (check_series checks them).
     SERIES_SUBDIR="${DAS_RECOVERY_SUBDIR:-}"
     SERIES_ROOT="${DAS_RECOVERY_ROOT_SERIES:-}"
     SERIES_STATE="${DAS_RECOVERY_STATE_SERIES:-}"
@@ -5143,7 +5143,7 @@ step_packages() {
 # PKG_DIR, PKG_DISC and MARKER are for the test suite.
 package_env_lines() {
     # The file name is one plain word, the hash hex and the series plain names
-    # (package_preflight checked them).
+    # (check_series checked them).
     printf 'file=%s\nsha=%s\nseries="target_subdir=%s root_series=%s state_series=%s"\n' \
         "$(basename -- "$PACKAGE_FILE")" "$PACKAGE_SHA" "$SERIES_SUBDIR" "$SERIES_ROOT" "$SERIES_STATE"
     cat <<'EOF'
@@ -6726,10 +6726,24 @@ use_configured_package() {
     PACKAGE_CONFIGURED=true
 }
 
+# The three names a drive's marker says its backups by (load_targets reads
+# them) are there and plain: for a session that installs a package and for a
+# provision, before either holds or changes anything.
+check_series() {
+    local k v
+    for k in SUBDIR ROOT STATE; do
+        v="SERIES_$k"
+        v=${!v}
+        [[ -n "$v" ]] || refuse "btrdasd config dump-env names no $k series: $DAS_CONFIG needs exactly one source holding the root subvolume @ and its after_index state subvolume, or the drive's marker cannot say where the backups are"
+        [[ "$v" =~ ^[${ASCII_LETTERS}[:digit:]._-]+(/[${ASCII_LETTERS}[:digit:]._-]+)*$ && ! "$v" =~ (^|/)\.\.?(/|$) && ("$k" == SUBDIR || "$v" != */*) ]] ||
+            refuse "the $k series '$v' from $DAS_CONFIG is not a plain name"
+    done
+}
+
 # A session's package, before anything is taken: the file, its hash, and what
 # the drive's marker must say, checked as the installer checks it.
 package_preflight() {
-    local got k v
+    local got
     command -v xorriso >/dev/null || refuse "xorriso is not installed (package libisoburn): the package cdrom cannot be built"
     [[ "$(basename -- "$PACKAGE_FILE")" =~ ^[${ASCII_LETTERS}[:digit:]._+-]+$ ]] ||
         refuse "the package's file name '$(basename -- "$PACKAGE_FILE")' is not one word (letters, digits, . _ + -): the step scripts name it unquoted"
@@ -6739,13 +6753,7 @@ package_preflight() {
             refuse "[recovery_os].package_sha256 in $DAS_CONFIG is $PACKAGE_SHA, but the sha256 of $PACKAGE_FILE is $got"
         refuse "package sha256 is $got, not $PACKAGE_SHA"
     fi
-    for k in SUBDIR ROOT STATE; do
-        v="SERIES_$k"
-        v=${!v}
-        [[ -n "$v" ]] || refuse "btrdasd config dump-env names no $k series: $DAS_CONFIG needs exactly one source holding the root subvolume @ and its after_index state subvolume, or the drive's marker cannot say where the backups are"
-        [[ "$v" =~ ^[${ASCII_LETTERS}[:digit:]._-]+(/[${ASCII_LETTERS}[:digit:]._-]+)*$ && ! "$v" =~ (^|/)\.\.?(/|$) && ("$k" == SUBDIR || "$v" != */*) ]] ||
-            refuse "the $k series '$v' from $DAS_CONFIG is not a plain name"
-    done
+    check_series
     row package "$(basename -- "$PACKAGE_FILE"), sha256 as $([[ "$PACKAGE_CONFIGURED" == true ]] && printf 'configured' || printf 'given')"
 }
 
@@ -7273,6 +7281,9 @@ provision_preflight() {
     if [[ "$P_UNDO" != true && -z "$INSTALL_USER" ]]; then
         refuse "no account for the new OS is configured: set install_user under [recovery_os] in $DAS_CONFIG (the recovery OS's login user) -- nothing was touched"
     fi
+    # An undo writes no marker either. The installer reads the series only after the
+    # old OS is aside and partition 1 formatted (bd DAS-Backup-Manager-uk3v.11).
+    [[ "$P_UNDO" == true ]] || check_series
     resolve_label "$TARGET_ARG"
     if [[ ! "$LABEL" =~ ^[${ASCII_LETTERS}[:digit:]:_.-]+$ ]]; then
         refuse "the label '$LABEL' has characters a systemd unit name cannot carry"
