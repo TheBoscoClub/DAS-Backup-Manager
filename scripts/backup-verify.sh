@@ -1,7 +1,10 @@
 #!/bin/bash
 # backup-verify.sh - Verify DAS drive health and backup status (config-driven)
-# Version: 3.5.0
-# Date: 2026-11-27
+# Version: 3.5.1
+# Date: 2026-12-28
+#
+# 3.5.1: a RAID-1 guard warning (a scrub owed, for example) makes the primary's
+# RESULT row WARN, not OK (bd DAS-Backup-Manager-su1b.28).
 #
 # 3.5.0: reader-friendly output (bd DAS-Backup-Manager-3gzs.12). A run header
 # and one `── item ──` header per section and per drive, and a closing RESULT

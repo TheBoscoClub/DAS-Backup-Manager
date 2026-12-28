@@ -1,5 +1,5 @@
 Name:           das-backup-manager
-Version:        0.7.24.0
+Version:        0.7.25.0
 Release:        1%{?dist}
 Summary:        DAS backup manager with btrbk, SQLite FTS5, KDE GUI
 
@@ -87,6 +87,17 @@ exit 0
 %{_datadir}/fish/vendor_completions.d/btrdasd.fish
 
 %changelog
+* Mon Dec 28 2026 TheBoscoClub <theboscoclub@users.noreply.github.com> - 0.7.25.0-1
+- RAID-1 targets are mounted only through a guard that never mounts degraded with both drives attached; btrdasd raid accept settles a split brain
+- A backup no longer waits behind a scrub pass: the pass pauses and resumes; btrdasd scrub pause and scrub resume, also in the GUI
+- forget and purge exit 75 when another job holds the lock
+- The first backup after more than 7 days off is a warning, no longer a failure
+- Another program's mount of a recovery drive is cleared by the stop policy; fwupd no longer mounts the recovery ESPs
+- Recovery-drive updates can upgrade das-backup-manager itself; two drives can be updated at once
+- The recovery guides render from installed templates, and local recovery documents are kept current by btrdasd docs refresh
+- Reports, doctor, scrub and setup output are laid out to be read at a glance
+- Security: one malformed message can no longer cut the root helper off D-Bus
+
 * Thu Nov 12 2026 TheBoscoClub <theboscoclub@users.noreply.github.com> - 0.7.24.0-1
 - Static subvolumes: read-only subvolumes somebody else made (VM pristines) are sent to the primary target as they are ([[source.static]], btrdasd backup static)
 - BREAKING: manual_only, subvol set-manual/set-auto, subvol add --manual-only and the helper's SubvolSetManual are removed

@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Changed
+
+### Fixed
+
+## [0.7.25.0] - 2026-12-28
+
+### Added
+
 - **A table of every disk in the local recovery documents** (bd `DAS-Backup-Manager-riwa.3`): a `btrdasd:devices` block in a document of your own holds one row per device of every configured source volume and target — filesystem, what uses it, devid, disk serial, model and size
   - Read only while every target is mounted, else left as it is; a template cannot hold one
 
@@ -2454,7 +2462,8 @@ project rules; binaries are functionally identical.
 - GitHub repo with full security: Dependabot, CodeQL, secret scanning, branch protection
 - GPL-3.0 license (changed to MIT in v0.4.0)
 
-[Unreleased]: https://github.com/TheBoscoClub/DAS-Backup-Manager/compare/v0.7.24.0...HEAD
+[Unreleased]: https://github.com/TheBoscoClub/DAS-Backup-Manager/compare/v0.7.25.0...HEAD
+[0.7.25.0]: https://github.com/TheBoscoClub/DAS-Backup-Manager/compare/v0.7.24.0...v0.7.25.0
 [0.7.24.0]: https://github.com/TheBoscoClub/DAS-Backup-Manager/compare/v0.7.23.3...v0.7.24.0
 [0.7.23.3]: https://github.com/TheBoscoClub/DAS-Backup-Manager/compare/v0.7.23.2...v0.7.23.3
 [0.7.23.2]: https://github.com/TheBoscoClub/DAS-Backup-Manager/compare/v0.7.23.1...v0.7.23.2

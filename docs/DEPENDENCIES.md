@@ -1,6 +1,6 @@
 # DAS-Backup-Manager — Dependencies
 
-**Version**: 0.7.24.0
+**Version**: 0.7.25.0
 
 ## 1. Rust Crate Dependencies
 
