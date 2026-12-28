@@ -72,6 +72,7 @@ systemctl() { :; }
 generate_throughput_section() { echo "  tp"; }
 generate_capacity_section() { echo "  cap"; }
 generate_growth_section() { echo "  growth"; }
+next_scheduled() { echo "unknown"; }
 generate_smart_section() { echo "  smart"; }
 # shellcheck disable=SC2034  # read by the extracted generate_report
 BTRBK_START_TIME=0
