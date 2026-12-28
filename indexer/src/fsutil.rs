@@ -90,6 +90,15 @@ pub fn write_atomic_root_owned(path: &Path, contents: &[u8], mode: Option<u32>) 
 /// whole, and a reader sees the old entry or the new one. A directory there
 /// fails the rename and is left. On a failed rename the temp link is removed.
 pub fn replace_with_symlink(link: &Path, target: &Path) -> io::Result<()> {
+    replace_with_symlink_with(link, target, &unique_temp_name)
+}
+
+/// [`replace_with_symlink`] trying the temp names `temp_name` offers.
+fn replace_with_symlink_with(
+    link: &Path,
+    target: &Path,
+    temp_name: &dyn Fn(&Path) -> PathBuf,
+) -> io::Result<()> {
     let named = |e: io::Error| {
         io::Error::new(
             e.kind(),
@@ -108,7 +117,7 @@ pub fn replace_with_symlink(link: &Path, target: &Path) -> io::Result<()> {
     };
     let mut passed_over = 0;
     let temp = loop {
-        let temp = unique_temp_name(link);
+        let temp = temp_name(link);
         match std::os::unix::fs::symlink(target, &temp) {
             Ok(()) => break temp,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && passed_over < TEMP_TRIES => {
@@ -1766,5 +1775,39 @@ mod tests {
             ["config.toml"],
             "no temp file left behind"
         );
+    }
+
+    /// bd DAS-Backup-Manager-5237.14: a taken temp name is passed over, never
+    /// followed or removed, [`TEMP_TRIES`] times and no more.
+    #[test]
+    fn a_symlink_passes_over_taken_temp_names_up_to_the_limit() {
+        for (taken, works) in [(TEMP_TRIES, true), (TEMP_TRIES + 1, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = dir.path().join("link");
+            for n in 0..taken {
+                fs::write(dir.path().join(format!("t{n}")), "theirs").unwrap();
+            }
+            let next = std::cell::Cell::new(0);
+            let done = replace_with_symlink_with(&link, Path::new("/dev/null"), &|link| {
+                let n = next.get();
+                next.set(n + 1);
+                link.with_file_name(format!("t{n}"))
+            });
+            match done {
+                Ok(()) => {
+                    assert!(works, "{taken} taken names");
+                    assert_eq!(fs::read_link(&link).unwrap(), Path::new("/dev/null"));
+                }
+                Err(e) => {
+                    assert!(!works, "{taken} taken names: {e}");
+                    assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+                    assert!(fs::symlink_metadata(&link).is_err());
+                }
+            }
+            for n in 0..taken {
+                let kept = fs::read_to_string(dir.path().join(format!("t{n}"))).unwrap();
+                assert_eq!(kept, "theirs");
+            }
+        }
     }
 }
