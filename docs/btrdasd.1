@@ -1131,7 +1131,11 @@ partition, serial and device UUID (add the serial to
 .B config.toml
 if that drive is now a valid member, otherwise detach or wipe it); a
 configured drive that is attached but carries no member is named in a
-warning;
+warning, and so is one not attached while every member is present (a replaced
+drive's serial: remove it from
+.BR [[target]].serials ,
+or a member that fails to appear is taken for an absent drive and the target
+is mounted degraded);
 .IP 2. 4
 it is mounted without
 .BR degraded ,
@@ -3704,7 +3708,8 @@ counts as one complete pass only when it finishes in that time) with
 .B "btrfs scrub resume \-B"
 instead, falling back to
 .B "btrfs scrub start \-B \-f"
-when there is nothing to resume. The targets are scrubbed one at a time, in
+when there is nothing to resume. Errors an interrupted scrub had found are named in
+a warning when it is started over: the fresh scrub counts from zero. The targets are scrubbed one at a time, in
 .B [scrub].targets
 order.
 .PP
@@ -3907,7 +3912,14 @@ never 0 and never
 A duration never measured is
 .B null
 in
-.BR \-\-json .
+.BR \-\-json ,
+where
+.B figures_unknown
+is true when the byte count and error counters were never read. A
+.B PAUSED
+scrub shows them the same way, as they stood when it last stopped;
+.B unknown
+when it had not begun.
 .PP
 .B btrdasd scrub status
 .RB [ \-\-config
