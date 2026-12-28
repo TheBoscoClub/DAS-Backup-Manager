@@ -1322,14 +1322,15 @@ fn build_scrub_target_view(
             // and not a failure either.
             view.ok = None;
             view.detail = Some(paused_detail(&fs.last_attempt));
+            view.duration_secs = fs.last_attempt.known_duration();
+            view.duration_unknown = view.duration_secs.is_none();
+            take_attempt_figures(&mut view, &fs.last_attempt);
         } else {
             view.ok = (!fs.last_attempt.is_unproven()).then_some(fs.last_attempt.ok);
             view.finished_epoch = Some(fs.last_attempt.finished_epoch);
             view.duration_secs = fs.last_attempt.known_duration();
             view.duration_unknown = view.duration_secs.is_none();
-            view.figures_unknown = fs.last_attempt.counters_unknown;
-            view.bytes_scrubbed = (!view.figures_unknown).then_some(fs.last_attempt.bytes_scrubbed);
-            view.counters_summary = Some(fs.last_attempt.counters_summary());
+            take_attempt_figures(&mut view, &fs.last_attempt);
         }
         return view;
     }
@@ -1359,6 +1360,13 @@ fn build_scrub_target_view(
         }
     }
     view
+}
+
+/// The attempt's bytes and counters, or that they were never read.
+fn take_attempt_figures(view: &mut ScrubTargetView, attempt: &scrub::AttemptState) {
+    view.figures_unknown = attempt.counters_unknown;
+    view.bytes_scrubbed = (!attempt.counters_unknown).then_some(attempt.bytes_scrubbed);
+    view.counters_summary = Some(attempt.counters_summary());
 }
 
 /// Build the status view for every configured scrub target, in config order.
@@ -1528,12 +1536,12 @@ fn scrub_status_reason(v: &ScrubTargetView) -> String {
 /// Render one target's status view as a single JSON object. Every string
 /// goes through serde_json, so a control character in a label, an outcome or
 /// an error text is escaped (bd DAS-Backup-Manager-4kd); the key order is
-/// the one this command has always printed.
+/// the one this command has always printed, a new key going last.
 fn scrub_target_json(v: &ScrubTargetView) -> String {
     let text = |s: &str| serde_json::Value::from(s).to_string();
     let opt_text = |s: Option<&str>| s.map_or("null".to_string(), text);
     format!(
-        "{{\"label\":{},\"fsuuid\":{},\"source\":{},\"status\":{},\"outcome\":{},\"ok\":{},\"last_success_epoch\":{},\"finished_epoch\":{},\"duration_secs\":{},\"bytes_scrubbed\":{},\"resolve_error\":{}}}",
+        "{{\"label\":{},\"fsuuid\":{},\"source\":{},\"status\":{},\"outcome\":{},\"ok\":{},\"last_success_epoch\":{},\"finished_epoch\":{},\"duration_secs\":{},\"bytes_scrubbed\":{},\"resolve_error\":{},\"figures_unknown\":{}}}",
         text(&v.label),
         opt_text(v.fsuuid.as_deref()),
         text(v.source),
@@ -1549,6 +1557,7 @@ fn scrub_target_json(v: &ScrubTargetView) -> String {
         v.bytes_scrubbed
             .map_or("null".to_string(), |b| b.to_string()),
         opt_text(v.resolve_error.as_deref()),
+        v.figures_unknown,
     )
 }
 
@@ -5449,7 +5458,8 @@ mod tests {
     }
 
     /// bd DAS-Backup-Manager-su1b.15: a scrub paused by hand says PAUSED with
-    /// since/by, and is not counted as a failure or shown with figures.
+    /// since/by, and is not counted as a failure. Its figures are what the
+    /// stopped scrub had measured, `unknown` when unread (bd su1b.28).
     #[test]
     fn status_reads_a_paused_record_as_paused() {
         let uuid = "55555555-5555-5555-5555-555555555555";
@@ -5477,6 +5487,19 @@ mod tests {
         let detail = v.detail.clone().unwrap_or_default();
         assert!(detail.contains("by btrdasd scrub pause pid 9"), "{detail}");
         assert!(detail.contains("since "), "{detail}");
+
+        let attempt = &mut state.filesystems.get_mut(uuid).unwrap().last_attempt;
+        attempt.bytes_scrubbed = 4096;
+        attempt.duration_secs = 13;
+        let v = build_scrub_target_view(&config, "paused-target", Some(&state));
+        assert_eq!((v.bytes_scrubbed, v.duration_secs), (Some(4096), Some(13)));
+        assert_eq!(v.finished_epoch, None, "a paused scrub has not finished");
+
+        let attempt = &mut state.filesystems.get_mut(uuid).unwrap().last_attempt;
+        attempt.counters_unknown = true;
+        let v = build_scrub_target_view(&config, "paused-target", Some(&state));
+        assert_eq!(v.bytes_scrubbed, None);
+        assert!(v.figures_unknown);
     }
 
     /// bd DAS-Backup-Manager-su1b.2 (step A3): a pass paused for a backup
@@ -5767,6 +5790,12 @@ mod tests {
         };
         assert_eq!(view_of(false).bytes_scrubbed, Some(4096));
         assert_eq!(view_of(true).bytes_scrubbed, None);
+        // bd su1b.28: the JSON says why the bytes are null.
+        for unknown in [false, true] {
+            let json: serde_json::Value =
+                serde_json::from_str(&scrub_target_json(&view_of(unknown))).unwrap();
+            assert_eq!(json["figures_unknown"], unknown);
+        }
     }
 
     /// bd DAS-Backup-Manager-nsvh: a success filed for a scrub that read

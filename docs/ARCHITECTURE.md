@@ -364,7 +364,8 @@ continue from the saved position rather than restarting from zero — unless 72 
 that scrub first began: resumed, it could no longer count as one complete pass (below), so it starts
 afresh with `btrfs scrub start -B -f` (bd `DAS-Backup-Manager-zyz6`). A `finished` or deliberately
 `canceled` record, a running scrub, or unreadable liveness all fall through to a plain start — the
-decision never acts on a guess. If `resume` finds no resumable state after all ("nothing to resume"),
+decision never acts on a guess. Starting an interrupted scrub over logs a warning
+naming any errors the interrupted scrub had found, since the fresh one counts from zero (bd `DAS-Backup-Manager-su1b.39`). If `resume` finds no resumable state after all ("nothing to resume"),
 the runner falls back to `btrfs scrub start -B -f` (same flags), which also clears a genuinely stale record. This
 matters specifically because the DAS targets are unmounted between backup runs: the position record
 lives on the host root keyed by FS UUID, so it survives the unmount, and the next monthly pass
@@ -478,9 +479,11 @@ of letting it wait:
   unreadable state file, a UUID that cannot be resolved.
 - *Unread figures* (bd `DAS-Backup-Manager-su1b.22`): an `interrupted` attempt files the counters, bytes and duration its
   btrfs status record held at the interruption (the record must be this run's, the same freshness anchor as a
-  finished pass). A record that is missing, unreadable or stale, and every `paused` attempt, files
+  finished pass). A scrub that ends while it waits behind a backup (`paused`, interrupted, lock not regained) files
+  what its last segment that ran left: btrfs sums a resumed scrub in its record, so nothing is added up
+  (bd `DAS-Backup-Manager-su1b.28`). A record that is missing, unreadable or stale, or a scrub paused before it ran, files
   `counters_unknown: true` (counters and `bytes_scrubbed` are then placeholders, absent in older files = measured):
-  `scrub status` and the report print `unknown`, health's `error_total` is `null`, never 0 or "no errors".
+  `scrub status` (`--json`: `figures_unknown: true`) and the report print `unknown`, health's `error_total` is `null`, never 0 or "no errors".
   The duration comes from the same record (bd `DAS-Backup-Manager-su1b.35`). No key marks it unread:
   `duration_secs` stays a number for every reader, and a 0 is a measurement only under an outcome read from a
   record (`finished`, `canceled`, `aborted`); under any other it reads `unknown` (`--json`: `null`).

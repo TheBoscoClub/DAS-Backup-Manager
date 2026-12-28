@@ -609,7 +609,37 @@ fn loopback_full_pass_then_forced_recovery_from_aborted_record() {
         "past 72 h the engine must start afresh, not resume: started_epoch {}",
         result3.started_epoch
     );
-    println!("== all three passes OK ==");
+
+    // ---- pass 4: an interrupted record from a clock that was ahead --------
+    // btrfs starts over it by itself when the kernel is idle, so it does not
+    // wedge the scrub (bd DAS-Backup-Manager-su1b.39).
+    println!("== pass 4: aborted record from the future ==");
+    rig.forge_aborted_record(now_secs() + 3600);
+    rig.with_temporary_mount(|mnt| {
+        let mnt = mnt.to_str().unwrap();
+        assert_eq!(
+            scrub::decide_scrub_start_mode(&rig.uuid, mnt),
+            ScrubStartMode::Normal,
+            "an impossible record is not resumed"
+        );
+    });
+    let pass4 = with_env(
+        "DAS_SCRUB_PAUSE_REQUEST",
+        rig_pause.to_str().unwrap(),
+        || {
+            with_env("DAS_SCRUB_STATE", state_file.to_str().unwrap(), || {
+                scrub::run_scrub_pass(&config, &|| Ok(config.clone()), &Echo)
+                    .expect("pass must run")
+            })
+        },
+    );
+    let result4 = &pass4.results[0];
+    assert!(result4.ok(), "a fresh scrub must be clean: {result4:?}");
+    assert!(
+        result4.started_epoch <= now_secs(),
+        "the record must be the fresh scrub's: {result4:?}"
+    );
+    println!("== all four passes OK ==");
 }
 
 /// The load-bearing claim of bd DAS-Backup-Manager-292: a scrub interrupted

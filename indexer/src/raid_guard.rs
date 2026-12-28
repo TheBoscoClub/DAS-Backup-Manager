@@ -1736,6 +1736,7 @@ pub fn mount_guarded(
     let s = match found {
         Ok(s) => {
             warn_unmatched(host, plan, &s, progress);
+            warn_stale_serials(host, plan, &s, progress);
             return after_normal_mount(host, plan, s, waited, progress);
         }
         Err(s) => s,
@@ -1794,6 +1795,42 @@ fn warn_unmatched(
                 plan.label,
                 named.join(", "),
                 plan.fsid
+            ),
+        );
+    }
+}
+
+/// Name configured drives that are not attached while every member is present:
+/// serials left behind by a replaced drive. The guard reads each as an absent
+/// drive, so a member that hides later would be mounted around, not refused
+/// (bd DAS-Backup-Manager-su1b.13). Said only: a replacement drive listed
+/// before it joins looks the same, and refusing would stop its backups.
+fn warn_stale_serials(
+    host: &dyn MemberHost,
+    plan: &Plan<'_>,
+    s: &Survey,
+    progress: &dyn ProgressCallback,
+) {
+    if !s.all_present() || plan.serials.len() as u64 <= s.expected {
+        return;
+    }
+    let stale: Vec<&str> = plan
+        .serials
+        .iter()
+        .filter(|serial| !host.serial_attached(serial))
+        .map(String::as_str)
+        .collect();
+    if !stale.is_empty() {
+        progress.on_log(
+            LogLevel::Warning,
+            &format!(
+                "Target '{}': all {} members are present, but configured drive(s) {} are not \
+                 attached — if replaced, remove them from this target's [[target]].serials: \
+                 while listed, a member that fails to appear is taken for an absent drive and \
+                 the target is mounted degraded",
+                plan.label,
+                s.expected,
+                stale.join(", ")
             ),
         );
     }
@@ -3754,6 +3791,27 @@ mod tests {
         let (r, _) = case.run(&only_x());
         let (_, detail) = r.unwrap().status_line();
         assert!(detail.contains("serial SERIAL11"), "{detail}");
+    }
+
+    /// bd DAS-Backup-Manager-su1b.13: a serial left in the configuration
+    /// after its drive is gone counts as an absent drive ever after, so a
+    /// member that hides would be mounted around, not refused. Said while the
+    /// pair is whole; the mount itself is unchanged.
+    #[test]
+    fn a_configured_drive_absent_from_a_whole_pair_is_named_in_a_warning() {
+        let mut case = Case::new();
+        let (_, whole) = case.run(&both());
+        assert!(warnings(&whole).is_empty(), "{:?}", warnings(&whole));
+
+        case.serials.push("SERIAL77".into());
+        let (r, progress) = case.run(&both());
+        assert!(matches!(r, Ok(Outcome::Normal { .. })), "{r:?}");
+        let w = warnings(&progress).join("\n");
+        assert!(
+            w.contains("SERIAL77") && w.contains("[[target]].serials"),
+            "{w}"
+        );
+        assert!(!w.contains("SERIAL11"), "{w}");
     }
 
     #[test]

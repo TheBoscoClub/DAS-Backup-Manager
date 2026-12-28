@@ -191,8 +191,9 @@
 //!   when it paused. It is not in progress, never read as `interrupted`, and
 //!   not a failure; `btrdasd scrub resume` resumes it.
 //!   `interrupted` files the counters and bytes the btrfs status record held at
-//!   the interruption (bd DAS-Backup-Manager-su1b.22); when that record is
-//!   missing, unreadable or not this run's, and for every `paused` attempt,
+//!   the interruption (bd DAS-Backup-Manager-su1b.22), and `paused` those it
+//!   held when the scrub last stopped for a claim (su1b.28); when that record
+//!   is missing, unreadable or not this run's, or nothing had run yet,
 //!   the optional `counters_unknown: true` marks `bytes_scrubbed`,
 //!   `error_total` and `counters` as placeholders: readers print `unknown`,
 //!   never 0 or "no errors". Absent (older files) means measured.
@@ -2077,14 +2078,14 @@ impl ScrubFsResult {
 
     /// Whether `counters` and `bytes_scrubbed` are placeholders rather than
     /// measurements: an interrupted or paused filesystem whose status record
-    /// was not read (bd DAS-Backup-Manager-su1b.22). A zero standing in for
+    /// was not read (bd DAS-Backup-Manager-su1b.22, su1b.28). A zero standing in for
     /// an unread measurement is a defect; reports say `unknown` instead.
     pub fn counters_unknown(&self) -> bool {
         // A result read from a record (`outcome` set) is measured, even when a
         // signal was attached to it afterwards.
         self.outcome.is_none()
-            && (self.paused.is_some()
-                || (self.interrupted_by.is_some() && !self.interruption_record_read))
+            && (self.paused.is_some() || self.interrupted_by.is_some())
+            && !self.interruption_record_read
     }
 
     /// The counters as text for reports: `unknown` when unread.
@@ -2411,6 +2412,10 @@ fn afresh_if_resume_pays_nothing(
 pub fn decide_scrub_start_mode(fsuuid: &str, mount_point: &str) -> ScrubStartMode {
     let Ok(prior) = read_scrub_status(fsuuid) else {
         // No prior record, or none that can be trusted — nothing to resume.
+        // Not wedged by one with an impossible time either: `btrfs scrub
+        // start` asks the kernel first and starts over an interrupted record
+        // by itself when nothing is running (btrfs-progs v7.3, `scrub_start`;
+        // bd DAS-Backup-Manager-su1b.39).
         return ScrubStartMode::Normal;
     };
     // The decision itself is factored into the pure `decide_from` so both
@@ -2914,6 +2919,11 @@ fn scrub_one_target(
                     result
                         .errors
                         .push(format!("{e} (when pausing the scrub for a backup)"));
+                }
+                // What it had measured, should the pass end before going back
+                // to it (bd DAS-Backup-Manager-su1b.28).
+                if let Some(record) = record {
+                    take_interrupted_figures(&mut result, Ok(record), scrub_started);
                 }
                 result.pending_yield = Some(PendingYield { resume: true });
                 return result;
@@ -3592,13 +3602,17 @@ fn run_btrfs_scrub(
     progress: &dyn ProgressCallback,
     claimed: &dyn Fn() -> bool,
 ) -> ScrubRunOutcome {
+    let prior = read_scrub_status(fsuuid).ok();
     let mode = afresh_if_resume_pays_nothing(
         decide_scrub_start_mode(fsuuid, mount_point),
         &crate::raid_guard::record_dir(),
         mount_point,
         fsuuid,
-        read_scrub_status(fsuuid).map_or(0, |r| r.t_start()),
+        prior.as_ref().map_or(0, |r| r.t_start()),
     );
+    if let Some(found) = abandoned_findings(&mode, prior.as_ref()) {
+        progress.on_log(LogLevel::Warning, &found);
+    }
     run_btrfs_scrub_with(
         mode,
         &choose_scrub_io_class(Path::new(SYSFS_ROOT), fsuuid),
@@ -3606,6 +3620,23 @@ fn run_btrfs_scrub(
         &|args| run_scrub_argv(args, progress, claimed),
         progress,
     )
+}
+
+/// What an interrupted scrub about to be started over had found: the fresh
+/// one counts from zero, so errors it had already corrected are in no later
+/// report (bd DAS-Backup-Manager-su1b.39). Logged, never added to a result.
+fn abandoned_findings(mode: &ScrubStartMode, record: Option<&ScrubStatusRecord>) -> Option<String> {
+    let ScrubStartMode::Afresh { .. } = mode else {
+        return None;
+    };
+    let counters = record?.counters();
+    (counters.error_total() > 0).then(|| {
+        format!(
+            "The interrupted scrub being started over had found: {} — the fresh scrub's \
+             report does not count these",
+            counters.summary()
+        )
+    })
 }
 
 /// [`run_btrfs_scrub`] with the start mode and I/O class decided and the
@@ -4418,6 +4449,18 @@ struct Segments {
     yields: Vec<ScrubYield>,
     errors: Vec<String>,
     stopped: Vec<String>,
+    /// What the last segment that ran had measured; `None` when its record
+    /// was not read. btrfs sums a resumed scrub in its record, so that is the
+    /// whole scrub so far and is never added to an earlier segment's.
+    figures: Option<Figures>,
+}
+
+/// A stopped scrub's figures ([`take_interrupted_figures`]).
+#[derive(Debug, Clone)]
+struct Figures {
+    counters: ScrubCounters,
+    bytes_scrubbed: u64,
+    duration_secs: u64,
 }
 
 impl Segments {
@@ -4447,6 +4490,13 @@ impl Segments {
             self.started_epoch = segment.started_epoch;
         }
         self.launched |= segment.scrub_launched;
+        if segment.started_epoch != 0 {
+            self.figures = segment.interruption_record_read.then_some(Figures {
+                counters: segment.counters,
+                bytes_scrubbed: segment.bytes_scrubbed,
+                duration_secs: segment.duration_secs,
+            });
+        }
         self.errors.extend(segment.errors.iter().cloned());
         self.stopped.extend(segment.stopped.iter().cloned());
     }
@@ -4483,6 +4533,13 @@ impl Segments {
         }
         if last.started_epoch == 0 {
             last.started_epoch = self.started_epoch;
+            // `last` never ran: the last segment that did is the measurement.
+            if let Some(f) = self.figures {
+                last.counters = f.counters;
+                last.bytes_scrubbed = f.bytes_scrubbed;
+                last.duration_secs = f.duration_secs;
+                last.interruption_record_read = true;
+            }
         }
         last.scrub_launched |= self.launched;
         let mut errors = self.errors;
@@ -8456,6 +8513,93 @@ mod interrupted_pass_tests {
         assert_eq!(a.outcome, "paused");
         assert!(a.counters_unknown);
         assert_eq!(a.error_total_known(), None);
+    }
+
+    /// A segment that ran and stopped for a claim, its record read.
+    fn measured_segment(corrected: u64) -> ScrubFsResult {
+        let mut segment = ScrubFsResult::new("primary");
+        segment.fsuuid = "5eed0016-0000-4000-8000-000000000016".into();
+        let mut record = damaged_record(1_000_000);
+        record.devices[1].counters.corrected_errors = corrected;
+        record.devices[0].duration_secs = 13;
+        segment.started_epoch = 1_000_000;
+        segment.scrub_launched = true;
+        take_interrupted_figures(&mut segment, Ok(record), 1_000_000);
+        segment
+    }
+
+    /// What the segments leave when the pass ends without going back.
+    fn ended_after(segments: Vec<ScrubFsResult>) -> ScrubFsResult {
+        let mut all = Segments::default();
+        for s in &segments {
+            all.add(s);
+        }
+        all.finish(ScrubFsResult::new("primary"))
+    }
+
+    /// bd DAS-Backup-Manager-su1b.28: a pass that ends while it waits behind
+    /// a backup files what the filesystem's last segment measured. btrfs sums
+    /// a resumed scrub in its record, so the last one's figures are the whole
+    /// scrub's and nothing is added up here.
+    #[test]
+    fn a_scrub_ended_while_yielded_keeps_the_last_segment_s_figures() {
+        let mut paused = ended_after(vec![measured_segment(5), measured_segment(9)]);
+        paused.paused = Some(PausedBy {
+            by: "btrdasd scrub pause".into(),
+            at_epoch: 1_002_000,
+        });
+        let a = filed(&paused);
+        assert_eq!(a.outcome, "paused");
+        assert!(!a.ok);
+        assert!(!a.counters_unknown);
+        assert_eq!(a.counters.corrected_errors, 9);
+        assert_eq!(a.known_duration(), Some(13));
+
+        let mut interrupted = ended_after(vec![measured_segment(5)]);
+        interrupted.interrupted_by = Some(libc::SIGTERM);
+        let a = filed(&interrupted);
+        assert!(!a.ok);
+        assert_eq!(a.error_total_known(), Some(a.counters.error_total()));
+        assert_eq!(a.counters.corrected_errors, 5);
+
+        // A claim before the next segment's child started changes nothing.
+        let mut waited = ended_after(vec![measured_segment(5), ScrubFsResult::new("primary")]);
+        waited.interrupted_by = Some(libc::SIGTERM);
+        assert_eq!(filed(&waited).counters.corrected_errors, 5);
+    }
+
+    /// Figures older than the last segment that ran are not its figures.
+    #[test]
+    fn a_later_segment_without_a_usable_record_leaves_the_figures_unknown() {
+        let mut unread = ScrubFsResult::new("primary");
+        unread.fsuuid = "5eed0016-0000-4000-8000-000000000016".into();
+        unread.started_epoch = 1_001_000;
+        let mut r = ended_after(vec![measured_segment(5), unread.clone()]);
+        r.interrupted_by = Some(libc::SIGTERM);
+        assert!(r.counters_unknown());
+
+        let mut all = Segments::default();
+        all.add(&measured_segment(5));
+        unread.interrupted_by = Some(libc::SIGTERM);
+        assert!(all.finish(unread).counters_unknown());
+    }
+
+    /// bd DAS-Backup-Manager-su1b.39: what a scrub started over had already
+    /// found is said, since the fresh one counts from zero.
+    #[test]
+    fn a_scrub_started_over_names_what_the_abandoned_one_found() {
+        let afresh = ScrubStartMode::Afresh { reason: "r".into() };
+        let resume = ScrubStartMode::Resume { reason: "r".into() };
+        let damaged = damaged_record(1_000_000);
+        let line = abandoned_findings(&afresh, Some(&damaged)).unwrap();
+        assert!(line.contains(&damaged.counters().summary()), "{line}");
+        assert_eq!(abandoned_findings(&resume, Some(&damaged)), None);
+        assert_eq!(abandoned_findings(&afresh, None), None);
+        let mut clean = damaged;
+        for d in &mut clean.devices {
+            d.counters = ScrubCounters::default();
+        }
+        assert_eq!(abandoned_findings(&afresh, Some(&clean)), None);
     }
 
     /// A finished pass is exactly as before: its zeros are measurements.

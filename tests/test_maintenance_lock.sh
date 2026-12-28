@@ -463,6 +463,22 @@ STUB
     check "verify, RAID-1 primary: btrbk lists only the primary's targets" \
         "$(grep -cF "btrbk -c $WORK/btrbk.conf list latest $WORK/primary/*" "$WORK/mounts")" "1"
 
+    check "verify, RAID-1 primary, whole: the RESULT row is OK" "${BTRBK_RESULT%%|*}" "OK"
+
+    # A mount the guard warns about is not an OK row (bd su1b.28): verify is
+    # read-only, so it neither records the rejoin nor starts the scrub owed.
+    echo "RAID GUARD: SCRUB-OWED  (all 2 members present; a scrub is owed before the pair is trusted (stub))" >"$WORK/guard-line"
+    : >"$WORK/log"; : >"$WORK/mounts"
+    check_btrbk_status >"$WORK/out" 2>&1
+    check "verify, a scrub owed: the guard's line is a warning" \
+        "$(grep -c '^WARN:.*SCRUB-OWED  (all 2 members present; a scrub is owed' "$WORK/log")" "1"
+    check "verify, a scrub owed: the RESULT row is WARN and says so" "$BTRBK_RESULT" \
+        "WARN|primary read, but the RAID-1 guard says SCRUB-OWED (above)"
+    check "verify, a scrub owed: the inspection still ran" "$(grep -c '^btrbk ' "$WORK/mounts")" "1"
+    echo "RAID GUARD: OK  (both members present)" >"$WORK/guard-line"
+    check_btrbk_status >"$WORK/out" 2>&1
+    check "verify, whole again: no status is left over from the run before" "${BTRBK_RESULT%%|*}" "OK"
+
     echo "RAID GUARD: REFUSED  (split brain: the other member holds the last writes)" >"$WORK/guard-line"
     echo 3 >"$WORK/guard-rc"
     : >"$WORK/log"; : >"$WORK/mounts"
