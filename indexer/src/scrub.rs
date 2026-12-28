@@ -2410,7 +2410,7 @@ fn afresh_if_resume_pays_nothing(
 /// fallback, if `resume` reports "nothing to resume".
 pub fn decide_scrub_start_mode(fsuuid: &str, mount_point: &str) -> ScrubStartMode {
     let Ok(prior) = read_scrub_status(fsuuid) else {
-        // No prior record at all — nothing to resume.
+        // No prior record, or none that can be trusted — nothing to resume.
         return ScrubStartMode::Normal;
     };
     // The decision itself is factored into the pure `decide_from` so both
