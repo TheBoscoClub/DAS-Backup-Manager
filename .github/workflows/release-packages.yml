@@ -231,6 +231,10 @@ jobs:
     # bind-mounted in and emptied first; the container's layers live on the
     # same host filesystem, so that is the space flatpak installs into.
     # The image tag names the KDE runtime of the manifest: change both together.
+    # /var/lib/flatpak is an anonymous volume, which Docker fills from the image:
+    # on the image's own overlay layer, updating the runtime it ships failed
+    # "Invalid cross-device link" and crashed on some runners
+    # (bd DAS-Backup-Manager-2kb1.30).
     # (bilelmoussaoui/flatpak-github-actions stops at kde-6.7; Flathub's
     # flathub-infra images carry the current runtimes.)
     container:
@@ -242,12 +246,15 @@ jobs:
         -v /opt/ghc:/hostfree/ghc
         -v /opt/hostedtoolcache/CodeQL:/hostfree/codeql
         -v /usr/local/share/boost:/hostfree/boost
+        -v /var/lib/flatpak
     steps:
       - name: Free runner disk
         run: |
           df -h / | tail -1
           rm -rf /hostfree/dotnet/* /hostfree/android/* /hostfree/ghc/* /hostfree/codeql/* /hostfree/boost/*
           df -h / | tail -1
+          df -hT /var/lib/flatpak | tail -1
+          flatpak list --system --columns=ref | head -20
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
