@@ -356,7 +356,9 @@
 #   start), DAS_RECOVERY_VM_AGENT_GRACE_SECS (300: its silence while a step
 #   runs), DAS_RECOVERY_VM_NET_SECS (120: the egress step's wait for the
 #   recovery OS's network), DAS_RECOVERY_VM_CARRIER_SECS (20: a NIC's time
-#   without a carrier before the host toggles its link)      clocks
+#   without a carrier before the host toggles its link),
+#   DAS_RECOVERY_VM_SESSIONS_LOCK_SECS (30: the wait for another session to
+#   finish writing its session time)                         clocks
 #   DAS_RECOVERY_VM_EGRESS_ORG  what the direct path egresses as (ipinfo.io's
 #                               org line begins with it), e.g. AS64500;
 #                               overrides [recovery_os].egress_org; with
@@ -478,6 +480,8 @@ readonly PAYLOAD_DIR="${DAS_RECOVERY_VM_PAYLOAD_DIR:-/var/lib/libvirt/images}"
 # How long the new OS's first boot has, after its agent answers, for the sync
 # unit's status and the desktop.
 readonly FIRSTBOOT_SECS="${DAS_RECOVERY_VM_FIRSTBOOT_SECS:-600}"
+# How long a session waits for another to finish writing its session time.
+readonly SESSIONS_LOCK_SECS="${DAS_RECOVERY_VM_SESSIONS_LOCK_SECS:-30}"
 readonly PROVISION_STEP_NAMES="egress payload capture replace-os pacstrap configure package bootloader repos verify unmount"
 
 # Installed side by side by CMake: ${prefix}/lib/das-backup/{this script,libvirt/}.
@@ -1830,7 +1834,42 @@ is_target_label() {
 # another target's line whose time cannot be read is written back at $1, so
 # that drive's next session waits for a new record too; any other bad line
 # is dropped. 1, with SESSIONS_FAILURE set, when it cannot be written.
+#
+# Two sessions may run at once and share the file, so its read and its
+# replacement are one step under a lock (bd DAS-Backup-Manager-uk3v.12), on a
+# file beside it: the times' own file is another one after each rename. The
+# lock is opened in a subshell only, so no holder, domain or job this shell
+# starts can carry it off, and a signal's cleanup, which records the
+# session's end, waits for that subshell and never meets a lock of its own.
+# Interrupts are ignored in there: the wait is bounded, the write short. The
+# status travels in the capture: without it the write did not happen.
 record_session_time() {
+    local out lock="$SESSIONS_FILE.lock"
+    out="$(
+        trap '' INT TERM HUP
+        SESSIONS_FAILURE=""
+        if ! { exec 9<>"$lock"; } 2>/dev/null; then
+            SESSIONS_FAILURE="cannot open $lock"
+        elif ! chmod 600 -- "$lock"; then
+            # Root's alone: a lock file anyone can open is one anyone can hold.
+            SESSIONS_FAILURE="cannot make $lock root's alone (0600)"
+        elif ! flock -w "$SESSIONS_LOCK_SECS" 9; then
+            SESSIONS_FAILURE="cannot lock $lock within ${SESSIONS_LOCK_SECS}s: another session has it"
+        elif replace_session_time "$1"; then
+            printf 'status=0'
+            exit 0
+        fi
+        printf '%s\nstatus=1' "$SESSIONS_FAILURE"
+    )" || :
+    SESSIONS_FAILURE=""
+    [[ "$out" != status=0 ]] || return 0
+    SESSIONS_FAILURE=${out%$'\nstatus=1'}
+    [[ -n "$SESSIONS_FAILURE" ]] || SESSIONS_FAILURE="the update of $SESSIONS_FILE did not run"
+    return 1
+}
+
+# record_session_time's read and replace, under its lock.
+replace_session_time() {
     local lines="" line label tmp out="" n=0
     SESSIONS_FAILURE=""
     if [[ -L "$SESSIONS_FILE" ]] || [[ -e "$SESSIONS_FILE" && ! -f "$SESSIONS_FILE" ]]; then

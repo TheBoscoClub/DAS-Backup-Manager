@@ -3055,6 +3055,57 @@ lacks "session time cannot be recorded: the OS never ran" "$(events)" "virsh res
 has "session time cannot be recorded: torn down while still paused" "$(events)" "virsh destroy"
 check "session time cannot be recorded: lock free" "$(lock_state)" "free"
 
+# Two sessions at once read and replace the one file (bd uk3v.12): the second
+# waits for the first, or the first puts back a file without the second's line.
+# write_time: one drive's record_session_time, in a shell of its own; it says
+# its status, why it failed, and whether that shell still has the lock file open.
+write_time() { # $1 label, $2 seconds, [$3] the wait for the lock
+    env PATH="$T/bin:$PATH" STUB="$S" REAL_FLOCK="$REAL_FLOCK" REAL_STAT="$REAL_STAT" DAS_RECOVERY_VM_TEST_ROOT="$T" \
+        DAS_RECOVERY_VM_SESSIONS_LOCK_SECS="${3:-20}" bash -c 'source "$1"
+            LABEL=$2 SESSIONS_FILE=$4 TARGET_LABELS=(system-recovery-A-2tb system-recovery-B-2tb) rc=0
+            record_session_time "$3" || rc=$?
+            printf "rc=%s why=%s open=%s\n" "$rc" "$SESSIONS_FAILURE" "$(find "/proc/$$/fd" -lname "*sessions.lock" 2>/dev/null | wc -l)"' \
+        _ "$DRIVER" "$1" "$2" "$SESSIONS" 2>&1
+}
+fixture
+# The first writer to reach its flush has read the file and not replaced it:
+# it stays there until the second has ended or has had 2 seconds to.
+cat >"$T/bin/sync" <<'STUB'
+#!/bin/bash
+if mkdir "$STUB/first_sync" 2>/dev/null; then
+    for ((i = 0; i < 40; i++)); do [[ -e "$STUB/second.done" ]] && break; sleep 0.05; done
+fi
+STUB
+write_time system-recovery-A-2tb 1111 >"$S/first.out" &
+first=$!
+for ((i = 0; i < 200; i++)); do [[ -d "$S/first_sync" ]] && break; sleep 0.05; done
+second_out="$(write_time system-recovery-B-2tb 2222)"
+: >"$S/second.done"
+wait "$first" || :
+check "two session times at once: the first written" "$(file "$S/first.out")" "rc=0 why= open=0"
+check "two session times at once: the second written" "$second_out" "rc=0 why= open=0"
+check "two session times at once: both drives' lines kept" "$(sort "$SESSIONS")" "system-recovery-A-2tb 1111
+system-recovery-B-2tb 2222"
+
+# A lock that does not come free is a time that cannot be written: said, and
+# at a session's start nothing is resumed.
+fixture
+printf 'system-recovery-B-2tb 1000\n' >"$SESSIONS"
+exec {held}>"$SESSIONS.lock"
+"$REAL_FLOCK" "$held"
+matches "session times locked by another: a failure, with why" "$(write_time system-recovery-A-2tb 1111 1 {held}>&-)" "^rc=1 why=.*sessions\.lock.* open=0$"
+DRIVER_EXTRA_ENV=(DAS_RECOVERY_VM_SESSIONS_LOCK_SECS=1)
+run_driver session A
+unset DRIVER_EXTRA_ENV
+exec {held}>&-
+check "session times locked by another: the session is refused" "$RC" "1"
+has "session times locked by another: says why" "$OUT" "cannot record the start of this session"
+lacks "session times locked by another: the OS never ran" "$(events)" "virsh resume"
+check "session times locked by another: the file untouched" "$(file "$SESSIONS")" "system-recovery-B-2tb 1000"
+run_driver session A
+check "session times free again: exit 0" "$RC" "0"
+check "session times: the lock file is its owner's alone" "$(stat -c %a "$SESSIONS.lock")" "600"
+
 fixture
 touch "$S/start_fail"
 run_driver session A
@@ -5729,13 +5780,8 @@ hold-disk $T/dev/loop8"
     lacks "loops, both, $mode: and not B's" "$(file "$S/attach.log")" "loop8"
     has "loops, both, $mode: B's VM is lent B's loop" "$(file "$S/domB/attach.log")" "<source dev='$T/dev/loop8'/>"
     lacks "loops, both, $mode: and not A's" "$(file "$S/domB/attach.log")" "loop7"
-    # Sequential only: two parallel sessions rewrite this file with no lock
-    # between them, and one drive's line can be lost (a known defect of the
-    # driver, not of the hatch).
-    if [[ "$mode" == sequential ]]; then
-        check "loops, both, $mode: the session times kept beside the hatch's record" \
-            "$(cut -d' ' -f1 "$T/hatch/recovery-os-vm-sessions" | sort -u | tr '\n' ' ')" "$LABEL_A $LABEL_B "
-    fi
+    check "loops, both, $mode: the session times kept beside the hatch's record" \
+        "$(cut -d' ' -f1 "$T/hatch/recovery-os-vm-sessions" | sort -u | tr '\n' ' ')" "$LABEL_A $LABEL_B "
     check "loops, both, $mode: the usual session times and history untouched" "$(file "$SESSIONS")$(file "$H")" ""
 done
 loops_fixture
