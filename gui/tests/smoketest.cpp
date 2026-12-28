@@ -575,6 +575,39 @@ private Q_SLOTS:
                                 .arg(fm.horizontalAdvance(unknown))));
     }
 
+    // bd DAS-Backup-Manager-3gzs.1: a column the user dragged keeps its width
+    // through a refresh, and a font change measures the others again.
+    void historyKeepsADraggedColumnAndRefitsAfterAFontChange()
+    {
+        DBusClient client;
+        BackupHistoryView view(&client);
+        const QString json = QStringLiteral(R"([{"id": 1, "timestamp": 1790900000,
+            "mode": "incremental", "success": true, "duration_secs": 4740,
+            "snaps_created": 128, "snaps_sent": 64, "bytes_sent": 1, "errors": []}])");
+        view.showHistory(json);
+        view.resize(900, 300);
+        view.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&view));
+        auto *table = view.findChild<QTableView *>();
+        QVERIFY(table != nullptr);
+        const int dragged = table->columnWidth(1) + 150;
+        const int minimum = table->minimumWidth();
+        table->horizontalHeader()->resizeSection(1, dragged);
+        view.showHistory(json);
+        QCOMPARE(table->columnWidth(1), dragged);
+        // A widened column does not widen the window's minimum.
+        QCOMPARE(table->minimumWidth(), minimum);
+
+        const int before = table->columnWidth(0);
+        QFont big = view.font();
+        big.setPointSize(24);
+        view.setFont(big);
+        QCoreApplication::processEvents();
+        QVERIFY2(table->columnWidth(0) > before,
+                 qPrintable(QStringLiteral("column 0 stayed %1 px after the font grew").arg(before)));
+        QCOMPARE(table->columnWidth(1), dragged);
+    }
+
     void historyShowsAnUnknownCountAsUnknown()
     {
         DBusClient client;
