@@ -1423,7 +1423,7 @@ mod tests {
         narrow.expiry = crate::run_steps::ExpiryStep::skipped_for_selection();
         let narrow = format_report(&narrow, &Config::default());
         assert!(
-            narrow.contains("Retired expiry        SKIP  (not performed: a run of a selection"),
+            narrow.contains("Retired expiry        SKIP  (not performed: a run of a selection or of snapshots only"),
             "{narrow}"
         );
         assert!(

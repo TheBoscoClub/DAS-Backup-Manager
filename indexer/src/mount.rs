@@ -2057,17 +2057,18 @@ impl MountGuard {
     /// path was not a mount point before it (bd DAS-Backup-Manager-1fpw;
     /// `backup-run.sh` records ownership before mounting). It is taken down
     /// now; one that will not come down stays this guard's, so the job's own
-    /// unmount tries again and fails the job if it stays.
+    /// unmount tries again and fails the job if it stays. Returns whether it
+    /// is still mounted: nothing may then be mounted at `mount_point`.
     fn take_back_failed_mount(
         &mut self,
         is_mountpoint: &dyn Fn(&Path) -> bool,
         mount_point: &str,
         what: &str,
         progress: &dyn ProgressCallback,
-    ) {
+    ) -> bool {
         use crate::progress::LogLevel;
         if !is_mountpoint(Path::new(mount_point)) {
-            return;
+            return false;
         }
         progress.on_log(
             LogLevel::Warning,
@@ -2083,7 +2084,9 @@ impl MountGuard {
                 ),
             );
             self.newly_mounted.push(mount_point.to_string());
+            return true;
         }
+        false
     }
 
     /// Unmount everything this guard mounted, last-mounted first, retrying
@@ -2773,6 +2776,7 @@ fn ensure_targets_mounted_with(
         }
         devices.extend(part_dev);
         let mut mounted = false;
+        let mut stuck = false;
         for (n, dev) in devices.iter().enumerate() {
             if n > 0 {
                 progress.on_log(
@@ -2817,12 +2821,15 @@ fn ensure_targets_mounted_with(
                             stderr.trim()
                         ),
                     );
-                    guard.take_back_failed_mount(
+                    stuck = guard.take_back_failed_mount(
                         probes.is_mountpoint,
                         &target.mount,
                         &format!("Target '{}'", target.label),
                         progress,
                     );
+                    if stuck {
+                        break; // never a second mount on top of it
+                    }
                 }
                 Err(e) => {
                     progress.on_log(
@@ -2832,7 +2839,7 @@ fn ensure_targets_mounted_with(
                 }
             }
         }
-        if created && !mounted {
+        if created && !mounted && !stuck {
             remove_created_mount_point(
                 &format!("Target '{}'", target.label),
                 &target.mount,
@@ -10645,6 +10652,48 @@ mod tests {
                 .iter()
                 .any(|a| a.last() == Some(&mnt))
         );
+    }
+
+    /// A failed `mount` by UUID whose mount will not come down again: the
+    /// partition is never mounted over it, the directory is not called bare,
+    /// and the job's unmount says it is still mounted (bd s5jv.4). One that
+    /// does come down leaves the partition its turn.
+    #[test]
+    fn a_failed_mount_that_stays_mounted_is_never_mounted_over() {
+        for (stays, mounts) in [(true, 1), (false, 2)] {
+            let scratch = Scratch::new();
+            let (mut config, host, _part, mnt) = attached_primary(&scratch);
+            config.targets[0].mount_uuid = Some("5eed0001-0000-4000-8000-000000000001".into());
+            // A second target that mounts, so the job gets its guard.
+            scratch.touch("dev/sdc1");
+            let other = scratch.path("mnt/other");
+            config
+                .targets
+                .push(target("other", "SER-O", &other, TargetRole::Primary));
+            let mut host = host;
+            host.devices.push(("SER-O".into(), scratch.path("dev/sdc")));
+            let mut rules = vec![
+                ("blkid", Reply::ok()),
+                (
+                    "UUID=5eed0001-0000-4000-8000-000000000001",
+                    Reply::FailMounting,
+                ),
+            ];
+            if stays {
+                rules.push(("umount", Reply::exit(32)));
+            }
+            let runner = ScriptedRunner::with_rules(&rules);
+            let progress = Recorder::default();
+            let mut guard = host.mount_targets(&config, &progress, &runner).unwrap();
+            let on_target = argvs(&runner, "mount")
+                .iter()
+                .filter(|a| a.last() == Some(&mnt))
+                .count();
+            assert_eq!(on_target, mounts, "stays={stays}: {:?}", runner.calls());
+            let logged = format!("{:?}", progress.logs());
+            assert!(!logged.contains("bare directory"), "{logged}");
+            assert_eq!(guard.unmount(&progress).contains(&mnt), stays);
+        }
     }
 
     #[test]

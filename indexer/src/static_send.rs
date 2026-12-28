@@ -656,9 +656,33 @@ pub fn run(
 }
 
 /// Every existing component of `subdir` under `mount` must be a real
-/// directory: a symlink would take the writes and the deletes elsewhere.
+/// directory on the same mount as `mount` itself: a symlink, or something
+/// mounted on a component, would take the writes and the deletes elsewhere.
 /// A component that is not there yet is fine.
 fn path_is_clean(mount: &Path, subdir: &str) -> Result<(), String> {
+    path_is_clean_with(mount, subdir, &crate::holders::mount_id_of)
+}
+
+/// Reads the id of the mount a path is on; `Ok(None)` when the kernel does
+/// not say.
+type MountIdOf<'a> = dyn Fn(&Path) -> std::io::Result<Option<u64>> + 'a;
+
+/// [`path_is_clean`] with the mount ids read by `mount_id`. Mount ids, not
+/// device numbers: every btrfs subvolume has a device number of its own, and
+/// a bind mount of the same filesystem has the same one. An id that cannot be
+/// read is a refusal.
+fn path_is_clean_with(mount: &Path, subdir: &str, mount_id: &MountIdOf) -> Result<(), String> {
+    let id_of = |path: &Path| match mount_id(path) {
+        Ok(Some(id)) => Ok(id),
+        Ok(None) => Err(format!(
+            "the kernel does not say which mount {} is on",
+            path.display()
+        )),
+        Err(e) => Err(format!(
+            "which mount {} is on could not be read: {e}",
+            path.display()
+        )),
+    };
     let mut path = mount.to_path_buf();
     for component in subdir.split('/') {
         path.push(component);
@@ -669,7 +693,15 @@ fn path_is_clean(mount: &Path, subdir: &str) -> Result<(), String> {
             Ok(m) if !m.is_dir() => {
                 return Err(format!("{} is not a directory", path.display()));
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if id_of(&path)? != id_of(mount)? {
+                    return Err(format!(
+                        "{} is on another mount than {}: something is mounted there",
+                        path.display(),
+                        mount.display()
+                    ));
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(format!("{} could not be examined: {e}", path.display())),
         }
@@ -2612,6 +2644,37 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
         let err = path_is_clean(&file, "static").unwrap_err();
         assert!(err.contains("could not be examined"), "{err}");
+    }
+
+    /// bd DAS-Backup-Manager-3gzs.4: a mount inside `target_subdir` would take
+    /// the writes and the deletes. `/proc` is one on every Linux host.
+    #[test]
+    fn path_is_clean_refuses_a_mount_point_below_the_target_mount() {
+        let err = path_is_clean(Path::new("/"), "proc").unwrap_err();
+        assert!(err.contains("/proc is on another mount"), "{err}");
+        // An id that cannot be read, or that the kernel does not give, on
+        // either side is a refusal; nothing there yet asks for none.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("static")).unwrap();
+        let clean = |id: &MountIdOf| path_is_clean_with(dir.path(), "static/vm", id);
+        assert_eq!(clean(&|_| Ok(Some(7))), Ok(()));
+        let err = clean(&|_| Ok(None)).unwrap_err();
+        assert!(err.contains("does not say which mount"), "{err}");
+        for unread in [dir.path().to_path_buf(), dir.path().join("static")] {
+            let err = clean(&|p| {
+                if p == unread {
+                    Err(std::io::Error::from_raw_os_error(libc::EACCES))
+                } else {
+                    Ok(Some(7))
+                }
+            })
+            .unwrap_err();
+            assert!(err.contains("could not be read"), "{err}");
+        }
+        assert_eq!(
+            path_is_clean_with(dir.path(), "absent/vm", &|_| Ok(None)),
+            Ok(())
+        );
     }
 
     #[test]

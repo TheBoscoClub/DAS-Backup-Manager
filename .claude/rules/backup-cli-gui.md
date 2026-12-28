@@ -39,7 +39,7 @@ Detail per section: `.claude/docs/rules-reference/backup.md` (same headings, NOT
 - A failed `host.record` fails the job, never only warns.
 - The report is written before the row (as in the script); a failed row writes and mails it again saying so (`report_unrecorded_run` on the script path).
 - `backup run` does the script's USB link check, `growth.log` and `throughput.jsonl` lines (`run_steps`); the boot-archive pruner stays script-only.
-- Retired-subvolume expiry runs only when the selection is everything (`selection_is_everything`: no btrbk filter); a narrower run records SKIP, a failed sync makes it a dry run, a failure fails the run.
+- Retired-subvolume expiry runs only when the selection is everything (`selection_is_everything`: no btrbk filter) and the run sends (bd `s5jv.7`); a narrower or snapshot-only run records SKIP, a failed sync makes it a dry run, a failure fails the run.
 - `backup run` records the selected recovery OSes it mounted (`recovery-os.json`, bd `58c8`), one rule
   with `check_recovery_os`: STALE/WARNING is WARN; unreadable, unwritable or timed out is FAIL.
   `btrdasd recovery-os record` does it without a backup.

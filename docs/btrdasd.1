@@ -801,7 +801,11 @@ does around btrbk. It reads every USB device whose product contains
 .BR [das].model_pattern ,
 takes the slowest negotiated speed as the enclosure's link and fails the run
 below
-.BR [das].expected_link_mbit_s ;
+.B [das].expected_link_mbit_s
+(an enclosure whose internal hub also shows up as a slower device with the same
+product name fails every run, and only an empty
+.B model_pattern
+turns the check off);
 a pattern no device matches is a warning, an empty pattern is not checked; the
 report's
 .B "USB link"
@@ -815,7 +819,8 @@ read target to
 (its used bytes and, when it can be read, its capacity; a line that cannot be
 appended is a warning). Directly after btrbk, and only
 when the selection is everything the configuration declares (every source and
-every target: a run of fewer expires nothing and the report's
+every target) and the run sends (a run of fewer, or one that only snapshots,
+expires nothing and the report's
 .B "Retired expiry"
 row says so), it expires retired subvolumes as
 .B "subvol expire"
@@ -1002,6 +1007,10 @@ target holds, else in full, received at its final name in the table's
 .I target_subdir
 and checked (received UUID, read-only) before it counts; a name taken by
 anything else fails that one and nothing is overwritten.
+A symlink in
+.IR target_subdir ,
+or anything mounted on a directory of it, refuses the table: nothing is sent
+or deleted there.
 A copy whose pristine is gone is deleted only once a current subvolume of the
 same series has a checked copy and nothing of that series failed; otherwise it
 is kept and listed.
@@ -3377,6 +3386,11 @@ and a backup started from the GUI do the same in process, by the same rule
 (see
 .BR "backup run" ).
 .PP
+It takes no lock. Run by hand while a backup or another job is ending, it can
+find a drive's ESP or the drive itself unmounted under it by that job, and
+report a boot problem or an unread ESP that is not there: run it again once
+the job has ended.
+.PP
 .B btrdasd recovery\-os status
 .RB [ \-\-config
 .IR PATH ]
@@ -4057,7 +4071,10 @@ A retired entry is neither configured nor stale. Stale config entries
 (configured, not retired, no longer on disk) are reported separately.
 .PP
 .B Delivery check:
-the same run then mounts the targets (under the maintenance lock it holds),
+the same run then mounts the targets (under the maintenance lock it holds; one
+found already mounted at its configured path, by hand too, is unmounted first
+and mounted afresh, and while a process holds it the check signals nothing and
+exits 3 every week until that mount is released),
 proves each is the drive the configuration names, and lists the directory of
 every pair
 .I btrbk.conf
