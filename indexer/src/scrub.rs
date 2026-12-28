@@ -201,7 +201,12 @@
 //!   never measured (bd DAS-Backup-Manager-su1b.35), shown as `unknown`.
 //!   `ok` is the single authoritative pass/fail bit: `outcome == "finished"`
 //!   **and** no error counters **and** no engine-level errors **and**
-//!   `bytes_scrubbed` above zero.
+//!   `bytes_scrubbed` above zero **and** not `late`.
+//! * `late` (optional, bd DAS-Backup-Manager-zyz6) is `true` for a scrub that
+//!   was resumed and finished more than 72 h after its first start. Free of
+//!   errors it is **unproven**, as below; the next pass scrubs afresh.
+//!   `finished_epoch` of a resumed scrub is when btrfs last wrote its record:
+//!   `duration_secs` leaves the pauses out, so the two do not add up.
 //! * A `finished`, error-free attempt with `bytes_scrubbed` 0 is **unproven**
 //!   (bd DAS-Backup-Manager-nsvh): it read no data (tree blocks alone are
 //!   filed as 0), and a backup target holds data. It is a warning, not a failure, and not a success:
@@ -234,7 +239,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -318,6 +323,9 @@ pub enum ScrubError {
     StatusNoDevices { fsuuid: String },
     /// A device row could not be parsed.
     StatusMalformed { detail: String },
+    /// A recorded time cannot be real (a finish before its start, or later
+    /// than now): the record says nothing that can be trusted.
+    StatusImpossibleTime { fsuuid: String },
     /// `config.toml` could not be read again once the pass held its locks.
     ConfigReload { detail: String },
 }
@@ -356,6 +364,11 @@ impl fmt::Display for ScrubError {
             Self::StatusMalformed { detail } => {
                 write!(f, "Malformed scrub status record: {detail}")
             }
+            Self::StatusImpossibleTime { fsuuid } => write!(
+                f,
+                "Scrub status record for '{fsuuid}' holds an impossible time (a finish before \
+                 its start, or later than now)"
+            ),
             Self::ConfigReload { detail } => write!(
                 f,
                 "config.toml could not be read again once the scrub locks were held: {detail}"
@@ -495,24 +508,28 @@ pub struct ScrubDeviceStatus {
     /// Freshness is judged against `max(t_start, t_resumed)` — a resumed scrub
     /// legitimately keeps its original `t_start`.
     pub t_resumed: i64,
+    /// The segments' durations summed: a resumed scrub's pauses are not in it.
     pub duration_secs: u64,
-    pub canceled: bool,
-    pub finished: bool,
+    /// Terminal state for this device.
+    pub outcome: ScrubOutcome,
+    /// Unix epoch when this device's scrub ended; `None` for an aborted one.
+    /// Exact for a scrub never resumed; for a resumed one, when btrfs last
+    /// wrote the record.
+    pub finished_epoch: Option<i64>,
+    /// Until when a resume of this scrub can still finish as one complete
+    /// pass (72 h after its first start).
+    pub resume_counts_until: i64,
 }
 
 impl ScrubDeviceStatus {
-    /// Terminal state for this device.
-    pub fn outcome(&self) -> ScrubOutcome {
-        // `canceled` is checked first: btrfs-progs sets `finished:1` alongside
-        // `canceled:1` on a cancelled scrub (seen in the real 2026-05-06
-        // record for filesystem 5eed0007-…).
-        if self.canceled {
-            ScrubOutcome::Canceled
-        } else if self.finished {
-            ScrubOutcome::Finished
-        } else {
-            ScrubOutcome::Aborted
-        }
+    /// A resumed scrub that finished too late to be one complete pass
+    /// (bd DAS-Backup-Manager-zyz6).
+    fn is_late(&self) -> bool {
+        self.outcome == ScrubOutcome::Finished
+            && self.t_resumed != 0
+            && self
+                .finished_epoch
+                .is_none_or(|t| t > self.resume_counts_until)
     }
 }
 
@@ -520,6 +537,8 @@ impl ScrubDeviceStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrubStatusRecord {
     pub fsuuid: String,
+    /// When btrfs last wrote the record (the file's modification time).
+    pub written_epoch: i64,
     pub devices: Vec<ScrubDeviceStatus>,
 }
 
@@ -530,13 +549,13 @@ impl ScrubStatusRecord {
         if self
             .devices
             .iter()
-            .any(|d| d.outcome() == ScrubOutcome::Aborted)
+            .any(|d| d.outcome == ScrubOutcome::Aborted)
         {
             ScrubOutcome::Aborted
         } else if self
             .devices
             .iter()
-            .any(|d| d.outcome() == ScrubOutcome::Canceled)
+            .any(|d| d.outcome == ScrubOutcome::Canceled)
         {
             ScrubOutcome::Canceled
         } else {
@@ -598,14 +617,33 @@ impl ScrubStatusRecord {
             .unwrap_or(0)
     }
 
-    /// Epoch at which the last device stopped.
+    /// Epoch at which the last device stopped: for one that was cut short,
+    /// when its record was last written. 0 if no start is recorded.
     pub fn finished_epoch(&self) -> i64 {
-        let start = self.t_start();
-        if start == 0 {
-            0
-        } else {
-            start + self.duration_secs() as i64
+        if self.t_start() == 0 {
+            return 0;
         }
+        self.devices
+            .iter()
+            .map(|d| d.finished_epoch.unwrap_or(self.written_epoch))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Until when a resume can still finish as one complete pass: the
+    /// earliest of its devices'.
+    pub fn resume_counts_until(&self) -> i64 {
+        self.devices
+            .iter()
+            .map(|d| d.resume_counts_until)
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Finished, but resumed and over more than 72 h after its first start:
+    /// not one complete pass (bd DAS-Backup-Manager-zyz6).
+    pub fn is_late(&self) -> bool {
+        self.outcome() == ScrubOutcome::Finished && self.devices.iter().any(|d| d.is_late())
     }
 
     /// True only for a completed scrub with no damage counters — the single
@@ -614,19 +652,27 @@ impl ScrubStatusRecord {
         self.outcome() == ScrubOutcome::Finished
             && !self.counters().has_errors()
             && self.bytes_scrubbed() > 0
+            && !self.is_late()
     }
 
-    /// Finished with no damage counted and nothing read: it proves nothing
-    /// (bd DAS-Backup-Manager-nsvh).
+    /// Finished with no damage counted, but nothing read
+    /// (bd DAS-Backup-Manager-nsvh) or too late ([`Self::is_late`]): it
+    /// proves nothing.
     pub fn is_unproven(&self) -> bool {
         self.outcome() == ScrubOutcome::Finished
             && !self.counters().has_errors()
-            && self.bytes_scrubbed() == 0
+            && (self.bytes_scrubbed() == 0 || self.is_late())
     }
 }
 
-/// Parse a `scrub.status.<fsuuid>` record, requiring it to belong to
-/// `expected_fsuuid`.
+/// Read a `scrub.status.<fsuuid>` record, last written at `written_epoch`,
+/// requiring it to belong to `expected_fsuuid`.
+///
+/// The record is parsed and judged by the shared reader
+/// (`btrfs-scrub-verdict`), which refuses the whole file over one missing,
+/// duplicated or non-numeric field, another filesystem's row or a cut-off
+/// end; only fields it does not know are let through. What the facts mean for
+/// a backup target is decided here.
 ///
 /// The UUID check is not a formality: it is what stops a record resolved
 /// through a mount path — the 2026-07-27 failure, where an unmounted DAS path
@@ -635,124 +681,121 @@ impl ScrubStatusRecord {
 pub fn parse_scrub_status(
     content: &str,
     expected_fsuuid: &str,
+    written_epoch: i64,
 ) -> Result<ScrubStatusRecord, ScrubError> {
-    let mut lines = content.lines().filter(|l| !l.trim().is_empty());
-
-    let header = lines.next().ok_or(ScrubError::StatusMissingHeader)?.trim();
-    let version = header
-        .strip_prefix("scrub status:")
-        .ok_or(ScrubError::StatusMissingHeader)?
-        .trim();
-    if version != "1" {
-        return Err(ScrubError::StatusUnsupportedVersion {
-            version: version.to_string(),
-        });
-    }
-
-    let mut devices = Vec::new();
-    for line in lines {
-        let line = line.trim();
-        let mut fields = line.split('|');
-        let head = fields.next().unwrap_or_default();
-        // Head is `<fsuuid>:<devid>`; the UUID itself contains no ':'.
-        let (uuid, devid_str) =
-            head.rsplit_once(':')
-                .ok_or_else(|| ScrubError::StatusMalformed {
-                    detail: format!("device row has no '<fsuuid>:<devid>' prefix: '{head}'"),
-                })?;
-        if !uuid.eq_ignore_ascii_case(expected_fsuuid) {
-            return Err(ScrubError::StatusUuidMismatch {
-                expected: expected_fsuuid.to_string(),
-                found: uuid.to_string(),
-            });
-        }
-        let devid: u64 = devid_str.parse().map_err(|_| ScrubError::StatusMalformed {
-            detail: format!("device id '{devid_str}' is not a number"),
-        })?;
-
-        let mut dev = ScrubDeviceStatus {
-            devid,
-            counters: ScrubCounters::default(),
-            data_bytes_scrubbed: 0,
-            tree_bytes_scrubbed: 0,
-            t_start: 0,
-            t_resumed: 0,
-            duration_secs: 0,
-            canceled: false,
-            finished: false,
-        };
-
-        for field in fields {
-            let Some((key, value)) = field.split_once(':') else {
-                continue;
-            };
-            let key = key.trim();
-            let value = value.trim();
-            // Unknown keys are ignored so a btrfs-progs that adds counters
-            // does not break parsing; the format version guards real changes.
-            //
-            // A RECOGNISED key whose value will not parse is the opposite case
-            // and is refused. It used to fall back to 0, and 0 on an error
-            // counter reads as "no damage" — so a truncated or corrupted status
-            // record was reported as a CLEAN scrub: `is_clean()` true, no
-            // FAILURE email, health green. The one answer this parser must
-            // never fabricate (bd DAS-Backup-Manager-8wx).
-            let malformed = || ScrubError::StatusMalformed {
-                detail: format!("field '{key}' has non-numeric value '{value}'"),
-            };
-            match key {
-                "read_errors" => {
-                    dev.counters.read_errors = value.parse().map_err(|_| malformed())?
-                }
-                "csum_errors" => {
-                    dev.counters.csum_errors = value.parse().map_err(|_| malformed())?
-                }
-                "verify_errors" => {
-                    dev.counters.verify_errors = value.parse().map_err(|_| malformed())?
-                }
-                "super_errors" => {
-                    dev.counters.super_errors = value.parse().map_err(|_| malformed())?
-                }
-                "malloc_errors" => {
-                    dev.counters.malloc_errors = value.parse().map_err(|_| malformed())?
-                }
-                "uncorrectable_errors" => {
-                    dev.counters.uncorrectable_errors = value.parse().map_err(|_| malformed())?
-                }
-                "corrected_errors" => {
-                    dev.counters.corrected_errors = value.parse().map_err(|_| malformed())?
-                }
-                "no_csum" => dev.counters.no_csum = value.parse().map_err(|_| malformed())?,
-                "csum_discards" => {
-                    dev.counters.csum_discards = value.parse().map_err(|_| malformed())?
-                }
-                "data_bytes_scrubbed" => {
-                    dev.data_bytes_scrubbed = value.parse().map_err(|_| malformed())?
-                }
-                "tree_bytes_scrubbed" => {
-                    dev.tree_bytes_scrubbed = value.parse().map_err(|_| malformed())?
-                }
-                "t_start" => dev.t_start = value.parse::<i64>().map_err(|_| malformed())?,
-                "t_resumed" => dev.t_resumed = value.parse::<i64>().map_err(|_| malformed())?,
-                "duration" => dev.duration_secs = value.parse().map_err(|_| malformed())?,
-                "canceled" => dev.canceled = value.parse::<u64>().map_err(|_| malformed())? != 0,
-                "finished" => dev.finished = value.parse::<u64>().map_err(|_| malformed())? != 0,
-                _ => {}
-            }
-        }
-
-        devices.push(dev);
-    }
-
-    if devices.is_empty() {
+    let records = btrfs_scrub_verdict::parse_state_file(content, expected_fsuuid)
+        .map_err(|e| record_error(&e, content, expected_fsuuid))?;
+    if records.is_empty() {
         return Err(ScrubError::StatusNoDevices {
             fsuuid: expected_fsuuid.to_string(),
         });
     }
-
+    let devices = records
+        .iter()
+        .map(|r| device_status(r, expected_fsuuid, written_epoch))
+        .collect::<Result<_, _>>()?;
     Ok(ScrubStatusRecord {
         fsuuid: expected_fsuuid.to_string(),
+        written_epoch,
         devices,
+    })
+}
+
+/// The reader's refusal as this crate's error.
+fn record_error(
+    e: &btrfs_scrub_verdict::state::ParseError,
+    content: &str,
+    expected_fsuuid: &str,
+) -> ScrubError {
+    use btrfs_scrub_verdict::state::ParseError;
+    match e {
+        ParseError::Malformed { line: 1, .. } => ScrubError::StatusMissingHeader,
+        ParseError::BadVersion(version) => ScrubError::StatusUnsupportedVersion {
+            version: version.clone(),
+        },
+        ParseError::UuidMismatch { line } => ScrubError::StatusUuidMismatch {
+            expected: expected_fsuuid.to_string(),
+            found: content
+                .lines()
+                .nth(line - 1)
+                .and_then(|l| l.split_once(':'))
+                .map_or_else(|| UNKNOWN.to_string(), |(uuid, _)| uuid.to_string()),
+        },
+        other => ScrubError::StatusMalformed {
+            detail: other.to_string(),
+        },
+    }
+}
+
+/// One device's facts from the shared reader.
+///
+/// The reader is told that nothing is known of the disk's identity: it would
+/// need its own ledger of disks for that, and here a record counts only when
+/// it belongs to the scrub just run ([`record_freshness`]). It is told that
+/// nothing is running because its callers ask the kernel themselves
+/// ([`live_scrub_state`]).
+fn device_status(
+    record: &btrfs_scrub_verdict::state::DeviceRecord,
+    fsuuid: &str,
+    written_epoch: i64,
+) -> Result<ScrubDeviceStatus, ScrubError> {
+    use btrfs_scrub_verdict::attribution::LedgerView;
+    use btrfs_scrub_verdict::judge::DeviceContext;
+    use btrfs_scrub_verdict::model::{HwIdentity, Liveness, Outcome};
+    use btrfs_scrub_verdict::replace::ReplaceStatus;
+
+    let impossible = || ScrubError::StatusImpossibleTime {
+        fsuuid: fsuuid.to_string(),
+    };
+    let unsigned = |t: i64| u64::try_from(t).map_err(|_| impossible());
+    let signed = |t: u64| i64::try_from(t).map_err(|_| impossible());
+
+    let ledger = LedgerView::Readable(Vec::new());
+    let context = DeviceContext {
+        devid: record.devid,
+        path: String::new(),
+        hw_identity: HwIdentity::Unknown,
+        dev_uuid: String::new(),
+        ledger: &ledger,
+        replace: &ReplaceStatus::Known(None),
+    };
+    let verdict = btrfs_scrub_verdict::judge_outcome(
+        &context,
+        Some(record),
+        Liveness::NotRunning,
+        unsigned(written_epoch)?,
+        unsigned(now_epoch())?,
+    );
+    let outcome = match verdict.outcome {
+        Outcome::Finished => ScrubOutcome::Finished,
+        Outcome::Canceled => ScrubOutcome::Canceled,
+        Outcome::Interrupted => ScrubOutcome::Aborted,
+        // With a record given and nothing running, only an impossible time is left.
+        _ => return Err(impossible()),
+    };
+    let facts = verdict.record.ok_or_else(impossible)?;
+    let c = &facts.counters;
+    Ok(ScrubDeviceStatus {
+        devid: record.devid,
+        counters: ScrubCounters {
+            read_errors: c.read_errors,
+            csum_errors: c.csum_errors,
+            verify_errors: c.verify_errors,
+            super_errors: c.super_errors,
+            malloc_errors: c.malloc_errors,
+            uncorrectable_errors: c.uncorrectable_errors,
+            corrected_errors: c.corrected_errors,
+            no_csum: c.no_csum,
+            csum_discards: c.csum_discards,
+        },
+        data_bytes_scrubbed: c.data_bytes_scrubbed,
+        tree_bytes_scrubbed: c.tree_bytes_scrubbed,
+        t_start: signed(record.t_start)?,
+        t_resumed: signed(record.t_resumed)?,
+        duration_secs: facts.duration_s,
+        outcome,
+        finished_epoch: facts.finish_time.map(|t| signed(t.unix)).transpose()?,
+        resume_counts_until: signed(facts.resume_counts_until.unix)?,
     })
 }
 
@@ -799,11 +842,19 @@ pub fn read_scrub_status(fsuuid: &str) -> Result<ScrubStatusRecord, ScrubError> 
             path: path.display().to_string(),
         });
     }
-    let content = fs::read_to_string(&path).map_err(|e| ScrubError::StatusIo {
+    // The time comes from the open file: btrfs replaces the record by rename,
+    // so a second look by path could be at the next one.
+    let read = || -> std::io::Result<(String, i64)> {
+        let mut file = File::open(&path)?;
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        Ok((content, file.metadata()?.mtime()))
+    };
+    let (content, written_epoch) = read().map_err(|e| ScrubError::StatusIo {
         path: path.display().to_string(),
         detail: e.to_string(),
     })?;
-    parse_scrub_status(&content, fsuuid)
+    parse_scrub_status(&content, fsuuid, written_epoch)
 }
 
 // ---------------------------------------------------------------------------
@@ -1357,6 +1408,10 @@ pub struct AttemptState {
     /// 0 or "no errors". Absent in older files, which read as measured.
     #[serde(default, skip_serializing_if = "is_false")]
     pub counters_unknown: bool,
+    /// `true` when the scrub was resumed and finished more than 72 h after
+    /// its first start: not one complete pass (bd DAS-Backup-Manager-zyz6).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub late: bool,
     #[serde(default)]
     pub messages: Vec<String>,
     /// The signal that ended the pass (`SIGTERM`, `SIGINT`, `SIGHUP`), when
@@ -1411,13 +1466,19 @@ impl AttemptState {
     }
 
     /// A `finished` attempt with no errors that read nothing, whatever `ok`
-    /// says (an earlier version filed it `true`; bd DAS-Backup-Manager-nsvh).
+    /// says (an earlier version filed it `true`; bd DAS-Backup-Manager-nsvh),
+    /// or that finished too late ([`Self::late`]).
     pub fn is_unproven(&self) -> bool {
         self.outcome == "finished"
             && !self.counters_unknown
             && self.error_total == 0
             && self.messages.is_empty()
-            && self.bytes_scrubbed == 0
+            && (self.bytes_scrubbed == 0 || self.late)
+    }
+
+    /// Why [`Self::is_unproven`].
+    pub fn unproven_why(&self) -> &'static str {
+        unproven_why(self.bytes_scrubbed)
     }
 
     /// Whether this record says the pass is in progress: `running`
@@ -1454,9 +1515,24 @@ impl AttemptState {
     }
 }
 
-/// What an unproven result says (bd DAS-Backup-Manager-nsvh).
+/// What an unproven result says when it read nothing
+/// (bd DAS-Backup-Manager-nsvh).
 pub const UNPROVEN_WHY: &str =
     "the scrub finished having read nothing, so the data is not proven clean";
+
+/// What an unproven result says when it finished too late
+/// (bd DAS-Backup-Manager-zyz6).
+pub const LATE_WHY: &str = "the scrub was resumed and finished more than 72 hours after it first \
+     began, so it does not count as one complete pass; the next scrub starts afresh";
+
+/// Why a result is unproven, from what it read: nothing, or else too late.
+fn unproven_why(bytes_scrubbed: u64) -> &'static str {
+    if bytes_scrubbed == 0 {
+        UNPROVEN_WHY
+    } else {
+        LATE_WHY
+    }
+}
 
 /// What a reader prints for a figure that was never measured.
 pub const UNKNOWN: &str = "unknown";
@@ -1757,6 +1833,7 @@ fn next_paused_pass(prior: Option<PausedPass>, pass: &ScrubPass) -> Option<Pause
             && r.errors.is_empty()
             && r.outcome == Some(ScrubOutcome::Finished)
             && !r.unproven()
+            && !r.late
             && !r.fsuuid.is_empty();
         if scrubbed && !finished.contains(&r.fsuuid) {
             finished.push(r.fsuuid.clone());
@@ -1834,6 +1911,7 @@ fn merge_result_into_state(
                     error_total: counters.error_total(),
                     counters,
                     counters_unknown,
+                    late: result.late,
                     messages: result.errors.clone(),
                     ..Default::default()
                 },
@@ -1928,6 +2006,9 @@ pub struct ScrubFsResult {
     /// belongs to this run, so `counters` and `bytes_scrubbed` are its
     /// figures as of the interruption (bd DAS-Backup-Manager-su1b.22).
     pub interruption_record_read: bool,
+    /// Set when the scrub was resumed and finished more than 72 h after its
+    /// first start: not one complete pass (bd DAS-Backup-Manager-zyz6).
+    pub late: bool,
 }
 
 /// What a scrub segment that stopped for a waiting backup asks of the pass
@@ -1990,6 +2071,7 @@ impl ScrubFsResult {
             paused: None,
             stopped: Vec::new(),
             interruption_record_read: false,
+            late: false,
         }
     }
 
@@ -2014,16 +2096,22 @@ impl ScrubFsResult {
         }
     }
 
-    /// A filesystem passed only if it finished, read something, has no damage
-    /// counters, and the engine hit no problems around it.
+    /// A filesystem passed only if it finished in time, read something, has no
+    /// damage counters, and the engine hit no problems around it.
     pub fn ok(&self) -> bool {
-        self.finished_without_fault() && self.bytes_scrubbed > 0
+        self.finished_without_fault() && self.bytes_scrubbed > 0 && !self.late
     }
 
-    /// Finished with no fault found, but nothing read: neither a pass nor a
-    /// failure (bd DAS-Backup-Manager-nsvh).
+    /// Finished with no fault found, but nothing read
+    /// (bd DAS-Backup-Manager-nsvh) or too late ([`Self::late`]): neither a
+    /// pass nor a failure.
     pub fn unproven(&self) -> bool {
-        self.finished_without_fault() && self.bytes_scrubbed == 0
+        self.finished_without_fault() && (self.bytes_scrubbed == 0 || self.late)
+    }
+
+    /// Why [`Self::unproven`].
+    fn unproven_why(&self) -> &'static str {
+        unproven_why(self.bytes_scrubbed)
     }
 
     fn finished_without_fault(&self) -> bool {
@@ -2254,8 +2342,10 @@ pub enum ScrubStartMode {
     /// resume-awareness and still clears a genuinely stale record.
     Resume { reason: String },
     /// `btrfs scrub start -B -f`: an interrupted pass is there to resume, but
-    /// it began before a RAID-1 member came back, so resuming it would not pay
-    /// the scrub owed (bd DAS-Backup-Manager-su1b.38).
+    /// resuming it is wasted: it began before a RAID-1 member came back, so it
+    /// would not pay the scrub owed (bd DAS-Backup-Manager-su1b.38), or more
+    /// than 72 h ago, so it could not count as one complete pass
+    /// (bd DAS-Backup-Manager-zyz6).
     Afresh { reason: String },
 }
 
@@ -2301,7 +2391,7 @@ fn afresh_if_resume_pays_nothing(
 /// This decision is deliberately kept a pure function of the on-disk record and
 /// the live kernel state — the `--decide` seam the sentinel wrapper uses — so
 /// both directions are testable against real filesystem states rather than
-/// fixtures. The three guards on returning `Resume` are load-bearing:
+/// fixtures. The guards on returning `Resume` are load-bearing:
 /// - **only when the prior record is `Aborted`** — a `Finished` or `Canceled`
 ///   record has no interrupted position to continue, and a deliberate operator
 ///   cancel is not silently resumed;
@@ -2311,10 +2401,13 @@ fn afresh_if_resume_pays_nothing(
 /// - **`Unknown` live state falls back to `Normal`** — a plain start fails
 ///   loudly rather than acting on a state we could not read.
 ///
-/// Note this never returns a force-start: the `-f` that a genuinely stale
-/// record needs is applied by the runner only as a fallback, if `resume`
-/// reports "nothing to resume". That keeps the stale-record-clearing capability
-/// this branch always had while making position-preservation the default.
+/// - **only while the resume can still count** — a resumed scrub is one
+///   complete pass only when it finishes within 72 h of its first start; from
+///   then on the answer is [`ScrubStartMode::Afresh`], which needs `-f` to
+///   start over the interrupted record (bd DAS-Backup-Manager-zyz6).
+///
+/// The `-f` that a genuinely stale record needs is applied by the runner as a
+/// fallback, if `resume` reports "nothing to resume".
 pub fn decide_scrub_start_mode(fsuuid: &str, mount_point: &str) -> ScrubStartMode {
     let Ok(prior) = read_scrub_status(fsuuid) else {
         // No prior record at all — nothing to resume.
@@ -2329,19 +2422,34 @@ pub fn decide_scrub_start_mode(fsuuid: &str, mount_point: &str) -> ScrubStartMod
         fsuuid,
         prior.outcome(),
         live_scrub_state(mount_point, fsuuid),
+        prior.resume_counts_until(),
+        now_epoch(),
     )
 }
 
-/// Pure resume-or-normal decision from the two facts that determine it: the
-/// prior record's outcome and whether a scrub is live now. Kept free of I/O so
-/// every combination is exercisable in a unit test — the `--decide` seam.
-fn decide_from(fsuuid: &str, prior: ScrubOutcome, live: LiveScrubState) -> ScrubStartMode {
+/// Pure decision from the facts that determine it: the prior record's outcome,
+/// whether a scrub is live now, and until when a resume still counts. Kept free
+/// of I/O so every combination is exercisable in a unit test — the `--decide`
+/// seam.
+fn decide_from(
+    fsuuid: &str,
+    prior: ScrubOutcome,
+    live: LiveScrubState,
+    counts_until: i64,
+    now: i64,
+) -> ScrubStartMode {
     // Only an *aborted* record carries a resumable position; a finished or
     // deliberately-canceled one does not.
     if prior != ScrubOutcome::Aborted {
         return ScrubStartMode::Normal;
     }
     match live {
+        LiveScrubState::NotRunning if now >= counts_until => ScrubStartMode::Afresh {
+            reason: format!(
+                "the interrupted scrub of {fsuuid} first began more than 72 hours ago — \
+                 resumed, it could no longer count as one complete pass"
+            ),
+        },
         LiveScrubState::NotRunning => ScrubStartMode::Resume {
             reason: format!(
                 "previous scrub of {fsuuid} left an aborted record \
@@ -2924,19 +3032,21 @@ fn apply_status_record(
             result.duration_secs = record.duration_secs();
             result.started_epoch = record.t_start();
             result.finished_epoch = record.finished_epoch();
+            result.late = record.is_late();
         }
     }
 }
 
 /// Whether a filesystem's result pays the scrub a RAID-1 target owes after a
-/// degraded period: a guarded target, scrubbed to the end, nothing errored,
-/// interrupted or uncorrectable.
+/// degraded period: a guarded target, scrubbed to the end in time, nothing
+/// errored, interrupted or uncorrectable.
 fn pays_owed_scrub(guarded: bool, result: &ScrubFsResult) -> bool {
     guarded
         && result.errors.is_empty()
         && result.interrupted_by.is_none()
         && result.outcome == Some(ScrubOutcome::Finished)
         && result.bytes_scrubbed > 0
+        && !result.late
         && result.counters.uncorrectable_errors == 0
 }
 
@@ -4549,7 +4659,7 @@ fn scrub_targets_yielding(
                     ),
                 );
             } else if r.unproven() {
-                progress.on_log(LogLevel::Warning, &format!("{label}: {UNPROVEN_WHY}"));
+                progress.on_log(LogLevel::Warning, &format!("{label}: {}", r.unproven_why()));
             } else {
                 progress.on_log(
                     LogLevel::Error,
@@ -5062,7 +5172,10 @@ fn attention_block(pass: &ScrubPass) -> String {
                 ),
             ));
         } else if result.unproven() {
-            problems.push(("WARN", format!("{}: {UNPROVEN_WHY}", result.target_label)));
+            problems.push((
+                "WARN",
+                format!("{}: {}", result.target_label, result.unproven_why()),
+            ));
         } else if !result.ok() {
             problems.push((
                 "FAILED",
@@ -5403,6 +5516,11 @@ mod tests {
                 },
                 "Malformed scrub status record: row 3 has 2 fields",
             ),
+            (
+                ScrubError::StatusImpossibleTime { fsuuid: s("abc") },
+                "Scrub status record for 'abc' holds an impossible time (a finish before its \
+                 start, or later than now)",
+            ),
         ];
         for (error, expected) in cases {
             assert_eq!(error.to_string(), expected);
@@ -5441,12 +5559,53 @@ mod tests {
     const REAL_NO_CSUM: &str = "scrub status:1\n\
 5eed0020-0000-4000-8000-000000000020:1|data_extents_scrubbed:10233933|tree_extents_scrubbed:2076|data_bytes_scrubbed:669937827840|tree_bytes_scrubbed:34013184|read_errors:0|csum_errors:0|verify_errors:0|no_csum:163559040|csum_discards:0|super_errors:0|malloc_errors:0|uncorrectable_errors:0|corrected_errors:0|last_physical:1163958157312|t_start:1776373270|t_resumed:0|duration:3027|canceled:0|finished:1\n";
 
+    /// When the records below were last written; only a resumed or an aborted
+    /// one's finish depends on it.
+    const WRITTEN: i64 = 1_785_200_100;
+
+    /// `row` (`<fsuuid>:<devid>|key:value…`) as a whole record, every field
+    /// btrfs-progs writes that `row` leaves out added as 0: the reader refuses
+    /// a row with one missing.
+    pub(super) fn whole_record(row: &str) -> String {
+        let mut line = row.to_string();
+        for key in [
+            "data_extents_scrubbed",
+            "tree_extents_scrubbed",
+            "data_bytes_scrubbed",
+            "tree_bytes_scrubbed",
+            "read_errors",
+            "csum_errors",
+            "verify_errors",
+            "no_csum",
+            "csum_discards",
+            "super_errors",
+            "malloc_errors",
+            "uncorrectable_errors",
+            "corrected_errors",
+            "last_physical",
+            "t_start",
+            "t_resumed",
+            "duration",
+            "canceled",
+            "finished",
+        ] {
+            if !row.contains(&format!("|{key}:")) {
+                line.push_str(&format!("|{key}:0"));
+            }
+        }
+        format!("scrub status:1\n{line}\n")
+    }
+
     // --- parsing ---------------------------------------------------------
 
     #[test]
     fn parses_real_finished_record() {
-        let rec =
-            parse_scrub_status(REAL_FINISHED, "5eed0008-0000-4000-8000-000000000008").unwrap();
+        let rec = parse_scrub_status(
+            REAL_FINISHED,
+            "5eed0008-0000-4000-8000-000000000008",
+            WRITTEN,
+        )
+        .unwrap();
         assert_eq!(rec.devices.len(), 1);
         assert_eq!(rec.outcome(), ScrubOutcome::Finished);
         assert!(!rec.counters().has_errors());
@@ -5461,8 +5620,12 @@ mod tests {
     /// though its `read/csum/verify` counters are all zero.
     #[test]
     fn aborted_with_super_errors_is_not_clean() {
-        let rec =
-            parse_scrub_status(REAL_ABORTED_SUPER, "5eed0008-0000-4000-8000-000000000008").unwrap();
+        let rec = parse_scrub_status(
+            REAL_ABORTED_SUPER,
+            "5eed0008-0000-4000-8000-000000000008",
+            WRITTEN,
+        )
+        .unwrap();
         assert_eq!(rec.outcome(), ScrubOutcome::Aborted);
         assert_eq!(rec.counters().super_errors, 3);
         assert_eq!(rec.counters().error_total(), 3);
@@ -5476,7 +5639,8 @@ mod tests {
     #[test]
     fn aborted_without_any_error_counter_is_still_not_clean() {
         let content = REAL_ABORTED_SUPER.replace("super_errors:3", "super_errors:0");
-        let rec = parse_scrub_status(&content, "5eed0008-0000-4000-8000-000000000008").unwrap();
+        let rec =
+            parse_scrub_status(&content, "5eed0008-0000-4000-8000-000000000008", WRITTEN).unwrap();
         assert_eq!(rec.outcome(), ScrubOutcome::Aborted);
         assert!(!rec.counters().has_errors());
         assert!(
@@ -5487,8 +5651,12 @@ mod tests {
 
     #[test]
     fn canceled_record_reports_canceled_not_finished() {
-        let rec =
-            parse_scrub_status(REAL_CANCELED, "5eed0007-0000-4000-8000-000000000007").unwrap();
+        let rec = parse_scrub_status(
+            REAL_CANCELED,
+            "5eed0007-0000-4000-8000-000000000007",
+            WRITTEN,
+        )
+        .unwrap();
         // btrfs sets finished:1 alongside canceled:1 — canceled must win.
         assert_eq!(rec.outcome(), ScrubOutcome::Canceled);
         assert_eq!(rec.counters().read_errors, 16);
@@ -5498,8 +5666,12 @@ mod tests {
 
     #[test]
     fn raid1_record_aggregates_both_devices() {
-        let rec = parse_scrub_status(REAL_RAID1_FINISHED, "5eed0016-0000-4000-8000-000000000016")
-            .unwrap();
+        let rec = parse_scrub_status(
+            REAL_RAID1_FINISHED,
+            "5eed0016-0000-4000-8000-000000000016",
+            WRITTEN,
+        )
+        .unwrap();
         assert_eq!(rec.devices.len(), 2);
         assert_eq!(rec.outcome(), ScrubOutcome::Finished);
         assert_eq!(rec.duration_secs(), 32027, "longest device duration wins");
@@ -5514,14 +5686,20 @@ mod tests {
     fn raid1_with_one_aborted_leg_is_aborted() {
         let content =
             REAL_RAID1_FINISHED.replacen("canceled:0|finished:1", "canceled:0|finished:0", 1);
-        let rec = parse_scrub_status(&content, "5eed0016-0000-4000-8000-000000000016").unwrap();
+        let rec =
+            parse_scrub_status(&content, "5eed0016-0000-4000-8000-000000000016", WRITTEN).unwrap();
         assert_eq!(rec.outcome(), ScrubOutcome::Aborted);
         assert!(!rec.is_clean());
     }
 
     #[test]
     fn no_csum_is_informational_not_an_error() {
-        let rec = parse_scrub_status(REAL_NO_CSUM, "5eed0020-0000-4000-8000-000000000020").unwrap();
+        let rec = parse_scrub_status(
+            REAL_NO_CSUM,
+            "5eed0020-0000-4000-8000-000000000020",
+            WRITTEN,
+        )
+        .unwrap();
         assert_eq!(rec.counters().no_csum, 163559040);
         assert_eq!(rec.counters().error_total(), 0);
         assert!(rec.is_clean());
@@ -5530,7 +5708,8 @@ mod tests {
     #[test]
     fn corrected_errors_count_as_damage() {
         let content = REAL_FINISHED.replace("corrected_errors:0", "corrected_errors:7");
-        let rec = parse_scrub_status(&content, "5eed0008-0000-4000-8000-000000000008").unwrap();
+        let rec =
+            parse_scrub_status(&content, "5eed0008-0000-4000-8000-000000000008", WRITTEN).unwrap();
         assert_eq!(rec.outcome(), ScrubOutcome::Finished);
         assert_eq!(rec.counters().error_total(), 7);
         assert!(!rec.is_clean());
@@ -5550,7 +5729,7 @@ mod tests {
             "5eed0008-0000-4000-8000-000000000008",
             "5eed0003-0000-4000-8000-000000000003",
         );
-        let err = parse_scrub_status(&nvme, "5eed0008-0000-4000-8000-000000000008")
+        let err = parse_scrub_status(&nvme, "5eed0008-0000-4000-8000-000000000008", WRITTEN)
             .expect_err("must not accept another filesystem's record");
         match err {
             ScrubError::StatusUuidMismatch { expected, found } => {
@@ -5599,25 +5778,83 @@ mod tests {
         });
     }
 
+    /// The recovery target's real record as a scrub begun at its `t_start`,
+    /// resumed an hour later and last written `after` seconds past that start.
+    fn resumed_record_written(after: i64) -> ScrubStatusRecord {
+        const UUID: &str = "5eed0008-0000-4000-8000-000000000008";
+        const START: i64 = 1_785_182_081;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("scrub.status.{UUID}"));
+        let content = REAL_FINISHED.replace("t_resumed:0", &format!("t_resumed:{}", START + 3600));
+        fs::write(&path, content).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH + Duration::from_secs(u64::try_from(START + after).unwrap()),
+            )
+            .unwrap();
+        temp_env("DAS_BTRFS_STATUS_DIR", dir.path().to_str().unwrap(), || {
+            read_scrub_status(UUID).unwrap()
+        })
+    }
+
+    fn result_of(record: &ScrubStatusRecord) -> ScrubFsResult {
+        let mut r = ScrubFsResult::new("recovery-a");
+        r.fsuuid = record.fsuuid.clone();
+        apply_status_record(&mut r, &record.fsuuid, record, record.last_activity_start());
+        r
+    }
+
+    /// bd DAS-Backup-Manager-zyz6: `duration` sums the segments and leaves the
+    /// pauses out, so a resumed scrub finished when its record was last
+    /// written, not at `t_start + duration`.
+    #[test]
+    fn a_resumed_scrub_finished_when_its_record_was_last_written() {
+        let rec = resumed_record_written(50_000);
+        assert_eq!(rec.finished_epoch(), rec.t_start() + 50_000);
+        assert_eq!(rec.duration_secs(), 6274);
+        assert!(result_of(&rec).ok());
+    }
+
+    /// bd DAS-Backup-Manager-zyz6: a resumed scrub is one complete pass only
+    /// when it finished within 72 h of its first start. Later, it is no
+    /// success, no failure, and pays no scrub owed.
+    #[test]
+    fn a_resumed_scrub_finished_after_72_hours_is_unproven() {
+        let last_in_time = resumed_record_written(72 * 3600);
+        assert!(last_in_time.is_clean());
+        assert!(pays_owed_scrub(true, &result_of(&last_in_time)));
+
+        let rec = resumed_record_written(72 * 3600 + 1);
+        assert_eq!(rec.outcome(), ScrubOutcome::Finished);
+        assert!(!rec.is_clean());
+        assert!(rec.is_unproven());
+        let r = result_of(&rec);
+        assert_eq!(r.status_word(), "UNPROVEN");
+        assert!(!pays_owed_scrub(true, &r));
+    }
+
     #[test]
     fn rejects_missing_header_and_unknown_version() {
-        let err = parse_scrub_status("nonsense\n", "x").unwrap_err();
+        let err = parse_scrub_status("nonsense\n", "x", WRITTEN).unwrap_err();
         assert!(matches!(err, ScrubError::StatusMissingHeader));
 
-        let err = parse_scrub_status("scrub status:2\nx:1|finished:1\n", "x").unwrap_err();
+        let err = parse_scrub_status("scrub status:2\nx:1|finished:1\n", "x", WRITTEN).unwrap_err();
         assert!(matches!(err, ScrubError::StatusUnsupportedVersion { .. }));
     }
 
     #[test]
     fn rejects_header_only_record() {
-        let err = parse_scrub_status("scrub status:1\n", "abc").unwrap_err();
+        let err = parse_scrub_status("scrub status:1\n", "abc", WRITTEN).unwrap_err();
         assert!(matches!(err, ScrubError::StatusNoDevices { .. }));
     }
 
     #[test]
     fn unknown_fields_are_ignored() {
-        let content = "scrub status:1\nabc:1|finished:1|canceled:0|brand_new_counter:42|t_start:100|duration:5\n";
-        let rec = parse_scrub_status(content, "abc").unwrap();
+        let content = whole_record("abc:1|finished:1|brand_new_counter:42|t_start:100|duration:5");
+        let rec = parse_scrub_status(&content, "abc", WRITTEN).unwrap();
         assert_eq!(rec.outcome(), ScrubOutcome::Finished);
         assert_eq!(rec.t_start(), 100);
     }
@@ -5629,15 +5866,14 @@ mod tests {
     /// FAILURE email, health green.
     #[test]
     fn rejects_non_numeric_value_on_a_recognised_counter() {
-        let corrupt = "scrub status:1\nabc:1|finished:1|canceled:0|uncorrectable_errors:1?7|t_start:100|duration:5\n";
-        let err = parse_scrub_status(corrupt, "abc")
+        let corrupt = whole_record(
+            "abc:1|finished:1|data_bytes_scrubbed:4096|uncorrectable_errors:1?7|t_start:100|duration:5",
+        );
+        let err = parse_scrub_status(&corrupt, "abc", WRITTEN)
             .expect_err("a corrupt error counter must not parse as a clean scrub");
         match err {
             ScrubError::StatusMalformed { detail } => {
-                assert!(
-                    detail.contains("uncorrectable_errors") && detail.contains("1?7"),
-                    "detail should name the offending field and value, got: {detail}"
-                );
+                assert_eq!(detail, "line 2: value is not a non-negative integer");
             }
             other => panic!("expected StatusMalformed, got {other:?}"),
         }
@@ -5646,7 +5882,8 @@ mod tests {
         // parses and the count survives, so the guard cannot be passing by
         // refusing everything.
         let good = corrupt.replace("uncorrectable_errors:1?7", "uncorrectable_errors:17");
-        let rec = parse_scrub_status(&good, "abc").expect("a well-formed record must still parse");
+        let rec = parse_scrub_status(&good, "abc", WRITTEN)
+            .expect("a well-formed record must still parse");
         assert_eq!(rec.counters().uncorrectable_errors, 17);
         assert!(
             !rec.is_clean(),
@@ -5654,12 +5891,44 @@ mod tests {
         );
     }
 
+    /// A record with a field missing, or cut off, is refused: a missing error
+    /// counter once read as 0, which is "no damage" (bd
+    /// DAS-Backup-Manager-zyz6).
+    #[test]
+    fn rejects_a_record_with_a_field_missing_or_the_end_cut_off() {
+        const UUID: &str = "5eed0008-0000-4000-8000-000000000008";
+        let missing = REAL_FINISHED.replace("|uncorrectable_errors:0", "");
+        let cut = REAL_FINISHED.trim_end();
+        for content in [missing.as_str(), cut] {
+            let err = parse_scrub_status(content, UUID, WRITTEN).unwrap_err();
+            assert!(matches!(err, ScrubError::StatusMalformed { .. }), "{err:?}");
+        }
+    }
+
+    /// A resumed scrub whose record was written before its resume, or a
+    /// record from the future, says nothing that can be trusted.
+    #[test]
+    fn rejects_a_record_holding_an_impossible_time() {
+        const UUID: &str = "5eed0008-0000-4000-8000-000000000008";
+        let resumed = REAL_FINISHED.replace("t_resumed:0", "t_resumed:1785200000");
+        let future = REAL_FINISHED.replace("t_start:1785182081", "t_start:9785182081");
+        for (content, written) in [(&resumed, 1_785_199_999), (&future, WRITTEN)] {
+            let err = parse_scrub_status(content, UUID, written).unwrap_err();
+            assert!(
+                matches!(err, ScrubError::StatusImpossibleTime { .. }),
+                "{err:?}"
+            );
+        }
+        assert!(parse_scrub_status(&resumed, UUID, 1_785_200_000).is_ok());
+    }
+
     /// The counterpart guard: a corrupt `finished`/`canceled` flag must not be
     /// silently read as 0 either, because 0/0 is "still running", not "unknown".
     #[test]
     fn rejects_non_numeric_value_on_an_outcome_flag() {
-        let corrupt = "scrub status:1\nabc:1|finished:yes|canceled:0|t_start:100|duration:5\n";
-        let err = parse_scrub_status(corrupt, "abc").expect_err("'finished:yes' must not parse");
+        let corrupt = whole_record("abc:1|finished:yes|t_start:100|duration:5");
+        let err = parse_scrub_status(&corrupt, "abc", WRITTEN)
+            .expect_err("'finished:yes' must not parse");
         assert!(matches!(err, ScrubError::StatusMalformed { .. }), "{err:?}");
     }
 
@@ -5670,7 +5939,8 @@ mod tests {
         // A resumed scrub keeps its original t_start; anchoring on t_start
         // alone would call a fresh resume "stale".
         let content = REAL_FINISHED.replace("t_resumed:0", "t_resumed:1785200000");
-        let rec = parse_scrub_status(&content, "5eed0008-0000-4000-8000-000000000008").unwrap();
+        let rec =
+            parse_scrub_status(&content, "5eed0008-0000-4000-8000-000000000008", WRITTEN).unwrap();
         assert_eq!(rec.t_start(), 1785182081);
         assert_eq!(rec.devices[0].t_resumed, 1785200000);
         assert_eq!(rec.last_activity_start(), 1785200000);
@@ -5678,8 +5948,12 @@ mod tests {
 
     #[test]
     fn freshness_anchor_falls_back_to_t_start_when_never_resumed() {
-        let rec =
-            parse_scrub_status(REAL_FINISHED, "5eed0008-0000-4000-8000-000000000008").unwrap();
+        let rec = parse_scrub_status(
+            REAL_FINISHED,
+            "5eed0008-0000-4000-8000-000000000008",
+            WRITTEN,
+        )
+        .unwrap();
         assert_eq!(rec.last_activity_start(), rec.t_start());
     }
 
@@ -6037,19 +6311,38 @@ mod tests {
     /// asserted here rather than left to the root-only loopback tests.
     #[test]
     fn decide_from_resumes_only_on_aborted_and_not_running() {
+        const UNTIL: i64 = 1_785_441_281;
         let u = "abcd";
         // The one case that resumes.
         assert!(matches!(
-            decide_from(u, ScrubOutcome::Aborted, LiveScrubState::NotRunning),
+            decide_from(
+                u,
+                ScrubOutcome::Aborted,
+                LiveScrubState::NotRunning,
+                UNTIL,
+                UNTIL - 1
+            ),
             ScrubStartMode::Resume { .. }
         ));
         // Aborted but a scrub is live, or liveness unknown: never resume.
         assert_eq!(
-            decide_from(u, ScrubOutcome::Aborted, LiveScrubState::Running),
+            decide_from(
+                u,
+                ScrubOutcome::Aborted,
+                LiveScrubState::Running,
+                UNTIL,
+                UNTIL - 1
+            ),
             ScrubStartMode::Normal
         );
         assert_eq!(
-            decide_from(u, ScrubOutcome::Aborted, LiveScrubState::Unknown),
+            decide_from(
+                u,
+                ScrubOutcome::Aborted,
+                LiveScrubState::Unknown,
+                UNTIL,
+                UNTIL - 1
+            ),
             ScrubStartMode::Normal
         );
         // A finished or canceled record has no resumable position, regardless
@@ -6061,15 +6354,34 @@ mod tests {
             LiveScrubState::Unknown,
         ] {
             assert_eq!(
-                decide_from(u, ScrubOutcome::Finished, live),
+                decide_from(u, ScrubOutcome::Finished, live, UNTIL, UNTIL - 1),
                 ScrubStartMode::Normal,
                 "a finished record must never resume"
             );
             assert_eq!(
-                decide_from(u, ScrubOutcome::Canceled, live),
+                decide_from(u, ScrubOutcome::Canceled, live, UNTIL, UNTIL - 1),
                 ScrubStartMode::Normal,
                 "a deliberately-canceled record must never auto-resume"
             );
+        }
+    }
+
+    /// bd DAS-Backup-Manager-zyz6: from 72 h after its first start a resume
+    /// can no longer finish as one complete pass, so the scrub starts afresh —
+    /// but never over a live one, or on a guess.
+    #[test]
+    fn an_interrupted_scrub_past_its_window_starts_afresh() {
+        let at = |live, now| decide_from("abcd", ScrubOutcome::Aborted, live, 1000, now);
+        assert!(matches!(
+            at(LiveScrubState::NotRunning, 999),
+            ScrubStartMode::Resume { .. }
+        ));
+        assert!(matches!(
+            at(LiveScrubState::NotRunning, 1000),
+            ScrubStartMode::Afresh { .. }
+        ));
+        for live in [LiveScrubState::Running, LiveScrubState::Unknown] {
+            assert_eq!(at(live, 1000), ScrubStartMode::Normal);
         }
     }
 
@@ -7876,6 +8188,7 @@ mod interrupted_pass_tests {
                  last_physical:1|t_start:{t_start}|t_resumed:0|duration:5|canceled:1|finished:0\n"
             ),
             "5eed0016-0000-4000-8000-000000000016",
+            t_start + 5,
         )
         .unwrap()
     }
@@ -7896,6 +8209,7 @@ mod interrupted_pass_tests {
                      canceled:0|finished:1\n"
                 ),
                 "u",
+                t_start.max(t_resumed) + 10,
             )
             .unwrap()
         };
@@ -8294,6 +8608,7 @@ mod yield_tests {
                  t_resumed:{t_resumed}|duration:10|canceled:{canceled}|finished:{finished}\n"
             ),
             "u",
+            t_start.max(t_resumed) + 10,
         )
         .unwrap()
     }
@@ -9835,6 +10150,7 @@ mod yield_tests {
 /// is a reading that was never taken, not a clean result.
 #[cfg(test)]
 mod nothing_scrubbed_tests {
+    use super::tests::whole_record;
     use super::*;
     use crate::progress::NullProgress;
 
@@ -9842,11 +10158,12 @@ mod nothing_scrubbed_tests {
 
     fn record(data: u64, tree: u64) -> ScrubStatusRecord {
         parse_scrub_status(
-            &format!(
-                "scrub status:1\n{FS}:1|data_bytes_scrubbed:{data}|tree_bytes_scrubbed:{tree}|\
-                 t_start:1000000|duration:5|canceled:0|finished:1\n"
-            ),
+            &whole_record(&format!(
+                "{FS}:1|data_bytes_scrubbed:{data}|tree_bytes_scrubbed:{tree}|\
+                 t_start:1000000|duration:5|finished:1"
+            )),
             FS,
+            1_000_005,
         )
         .unwrap()
     }
@@ -9912,14 +10229,46 @@ mod nothing_scrubbed_tests {
         assert!(result(4096, 262_144).ok());
         // Cut short, the tree bytes read so far are the figure.
         let cut = parse_scrub_status(
-            &format!(
-                "scrub status:1\n{FS}:1|data_bytes_scrubbed:0|tree_bytes_scrubbed:262144|\
-                 t_start:1000000|duration:5|canceled:1|finished:0\n"
-            ),
+            &whole_record(&format!(
+                "{FS}:1|tree_bytes_scrubbed:262144|t_start:1000000|duration:5|canceled:1"
+            )),
             FS,
+            1_000_005,
         )
         .unwrap();
         assert_eq!(cut.bytes_scrubbed(), 262_144);
+    }
+
+    /// bd DAS-Backup-Manager-zyz6: a scrub resumed and finished too late is
+    /// filed as late, keeps the last success as it was, and is scrubbed again
+    /// after a pause, errors or not.
+    #[test]
+    fn a_late_scrub_refreshes_no_success_age_and_is_scrubbed_again() {
+        let mut late = result(4096, 0);
+        late.late = true;
+        assert_eq!(late.status_word(), "UNPROVEN");
+        assert_eq!(late.unproven_why(), LATE_WHY);
+        assert_eq!(result(0, 0).unproven_why(), UNPROVEN_WHY);
+
+        let mut state = ScrubState::default();
+        merge_pass_into_state(
+            &mut state,
+            &pass_of(vec![result(4096, 0)], PassStatus::Completed),
+        );
+        let proven = state.filesystems[FS].last_success_epoch;
+        assert!(proven.is_some());
+        late.finished_epoch += 1_000;
+        merge_pass_into_state(&mut state, &pass_of(vec![late.clone()], PassStatus::Paused));
+        let fs = &state.filesystems[FS];
+        assert_eq!(fs.last_success_epoch, proven);
+        assert!(fs.last_attempt.late && fs.last_attempt.is_unproven());
+        assert_eq!(fs.last_attempt.unproven_why(), LATE_WHY);
+        assert!(state.paused_pass.take().unwrap().finished.is_empty());
+
+        late.counters.corrected_errors = 1;
+        assert_eq!(late.status_word(), "ERRORS");
+        merge_pass_into_state(&mut state, &pass_of(vec![late], PassStatus::Paused));
+        assert!(state.paused_pass.unwrap().finished.is_empty());
     }
 
     #[test]

@@ -10,7 +10,7 @@
 - DAS enclosure (any manufacturer, any interface -- USB, Thunderbolt, eSATA) in JBOD mode
 - One or more BTRFS-formatted drives (any technology: HDD, SSD, NVMe)
 - btrbk 0.32+, smartmontools
-- Rust 1.88+ with Cargo (needs let-chains; not compile-tested below 1.98.1) for building btrdasd
+- Rust 1.99+ with Cargo (the scrub-record reader needs it) for building btrdasd
 
 ### Planning Your Backup
 
@@ -29,7 +29,7 @@ The planning worksheet in that guide helps you estimate capacity requirements be
 
 | Dependency | Version | Purpose |
 | --- | --- | --- |
-| Rust toolchain | **1.88+** | Edition 2024; needs let-chains (stable since 1.88); not compile-tested below 1.98.1 |
+| Rust toolchain | **1.99+** | Edition 2024; `rust-version` in `Cargo.toml`, set by the `btrfs-scrub-verdict` crate |
 | C compiler | gcc or clang | Required by `libsqlite3-sys` to build bundled SQLite |
 | btrbk | 0.32+ | BTRFS snapshot creation and send/receive |
 | btrfs-progs | system | BTRFS subvolume operations |
@@ -369,7 +369,7 @@ makepkg -si
 
 A package puts the files in place and writes no `config.toml`: run `sudo btrdasd setup` after installing it, as after `cmake --install`, and `sudo btrdasd setup --upgrade` after each package upgrade.
 
-**Minimum Rust version**: 1.88 (needs let-chains in edition 2024; not compile-tested below 1.98.1, and `Cargo.toml` declares no `rust-version`). Distributions shipping older Rust (e.g., Debian 13 with 1.85) require [rustup](https://rustup.rs/) for compilation.
+**Minimum Rust version**: 1.99 (`rust-version` in `Cargo.toml`, set by the `btrfs-scrub-verdict` crate; Cargo refuses an older one by name). The build fetches that crate from GitHub, the others from crates.io. Distributions shipping older Rust (e.g., Debian 13 with 1.85) require [rustup](https://rustup.rs/) for compilation.
 
 ## Configuration Reference
 

@@ -360,15 +360,27 @@ resume picks it up.
 `decide_scrub_start_mode` reads the prior `/var/lib/btrfs/scrub.status.<fsuuid>` record and, when it
 is `Aborted` (`canceled:0 finished:0` — what a reboot or an unmount that kills a scrub mid-write
 leaves behind) *and* the kernel confirms no scrub is running, issues `btrfs scrub resume -B` (plus the priority flags above) to
-continue from the saved position rather than restarting from zero. A `finished` or deliberately
+continue from the saved position rather than restarting from zero — unless 72 hours have passed since
+that scrub first began: resumed, it could no longer count as one complete pass (below), so it starts
+afresh with `btrfs scrub start -B -f` (bd `DAS-Backup-Manager-zyz6`). A `finished` or deliberately
 `canceled` record, a running scrub, or unreadable liveness all fall through to a plain start — the
 decision never acts on a guess. If `resume` finds no resumable state after all ("nothing to resume"),
 the runner falls back to `btrfs scrub start -B -f` (same flags), which also clears a genuinely stale record. This
 matters specifically because the DAS targets are unmounted between backup runs: the position record
 lives on the host root keyed by FS UUID, so it survives the unmount, and the next monthly pass
 finishes what an interruption left undone instead of silently abandoning it. The decision is a pure
-`decide_from(outcome, live_state)` function so every combination is unit-testable; end-to-end resume
+`decide_from(outcome, live_state, counts_until, now)` function so every combination is unit-testable; end-to-end resume
 across an unmount/remount is proven by `indexer/tests/scrub_loopback.rs`.
+
+**Reading the record** (bd `DAS-Backup-Manager-zyz6`): the `scrub.status` file is parsed and judged by the
+`btrfs-scrub-verdict` crate, shared with other tools that read the same records; `parse_scrub_status`
+is a thin adapter and this project keeps the policy (what passes, warns, fails or pays an owed scrub).
+The format comes from btrfs-progs, not the kernel, so nothing here is tied to a kernel version. A record
+with a missing, duplicated or non-numeric field, another filesystem's row, a cut-off end or an
+impossible time is refused whole. btrfs's `duration` leaves out the pauses of a resumed scrub, so such
+a scrub's finish is the record file's modification time, not `t_start + duration`. A resumed scrub is one
+complete pass only when it finished within 72 hours of its first start. That is a rule about one
+filesystem's scrub; the 7 days a paused *pass* can wait (`RESUME_WINDOW_SECS`) is a separate one.
 
 `das-scrub.service` is deliberately dumb (`Type=oneshot`, unbounded `TimeoutStartSec=infinity`,
 no `Conflicts=`, no `ExecStopPost` cancel, no `RuntimeMaxSec=`). All ordering against a running
@@ -498,7 +510,9 @@ reports per-filesystem age (days since the last `finished`, zero-error scrub), W
 latest attempt or nonzero error counter — regardless of how recent or clean an earlier success was.
 A `finished`, error-free attempt that read no data (metadata alone does not count) is **unproven** (bd `DAS-Backup-Manager-nsvh`): WARN, never
 OK, and no success age is taken from it, including one an earlier version filed as a success; `scrub status`
-shows `UNPROVEN` and the pass report reads `COMPLETED WITH WARNINGS` when nothing failed.
+shows `UNPROVEN` and the pass report reads `COMPLETED WITH WARNINGS` when nothing failed. A resumed scrub
+that finished more than 72 hours after its first start (`late` in `scrub-state.json`, bd
+`DAS-Backup-Manager-zyz6`) is unproven too; errors it found still fail.
 A scrub is recorded `running` (pid and boot id) before it starts and replaced by its result as soon as
 its filesystem is done; a pass caught by SIGTERM/SIGINT/SIGHUP stops its `btrfs scrub`, records
 `interrupted` with the signal, skips the remaining targets, unmounts, and dies of that signal, so the

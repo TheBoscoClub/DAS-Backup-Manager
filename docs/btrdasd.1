@@ -3698,7 +3698,9 @@ a refusal there is that target's error), run
 .BR "btrfs scrub start \-B" ,
 parse the result, unmount, persist state, and email a report \(em the
 same path the scheduled systemd timer uses. A filesystem whose last scrub was
-interrupted, with nothing scrubbing it now, is resumed with
+interrupted, with nothing scrubbing it now, is resumed (within 72 hours of when
+that scrub first began; after that it is scrubbed afresh, since a resumed scrub
+counts as one complete pass only when it finishes in that time) with
 .B "btrfs scrub resume \-B"
 instead, falling back to
 .B "btrfs scrub start \-B \-f"
@@ -3879,7 +3881,8 @@ is a scrub ended by
 the line says since when and by whom; it is resumable and not a failure.
 .PP
 .B UNPROVEN
-is a scrub that finished with no errors having read no data
+is a scrub that finished with no errors but was resumed and finished more than
+72 hours after it first began, or read no data
 (metadata alone does not count: a backup target holds data; an empty one
 reads this until a scrub that follows its first backup). It is a warning, not a failure and not a clean scrub: no age is taken
 from it, the pass report reads

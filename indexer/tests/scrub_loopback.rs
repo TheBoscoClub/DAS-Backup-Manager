@@ -27,6 +27,13 @@ use buttered_dasd::scrub::{
 // Harness
 // ---------------------------------------------------------------------------
 
+fn now_secs() -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(now.as_secs()).unwrap()
+}
+
 fn is_root() -> bool {
     // SAFETY: geteuid() is always safe.
     unsafe { libc::geteuid() == 0 }
@@ -512,7 +519,9 @@ fn loopback_full_pass_then_forced_recovery_from_aborted_record() {
 
     // ---- pass 2: an aborted record is in the way ------------------------
     println!("== pass 2: aborted record present ==");
-    rig.forge_aborted_record(1_700_000_000); // 2023-11-14
+    // Begun an hour ago: a resume can still finish as one complete pass.
+    let forged_start = now_secs() - 3600;
+    rig.forge_aborted_record(forged_start);
     assert!(rig.read_record().contains("finished:0"));
 
     // With nothing running, the engine must decide to RESUME (bd -292): an
@@ -560,25 +569,47 @@ fn loopback_full_pass_then_forced_recovery_from_aborted_record() {
     // The falsifiable proof that the ENGINE (run_btrfs_scrub) actually issued a
     // RESUME, not a fresh start: resume preserves the interrupted record's
     // `t_start`, whereas `btrfs scrub start` stamps a new one. The forged
-    // record's `t_start` is 1_700_000_000 (2023); a resumed completion inherits
+    // record's `t_start` is an hour old; a resumed completion inherits
     // it, a restarted one would carry ~now. This is the assertion that goes RED
     // if the Resume arm is reverted to a force-start — the runner dispatch is
     // otherwise invisible, because a forged near-complete position finishes
     // cleanly either way.
     assert_eq!(
-        result2.started_epoch, 1_700_000_000,
+        result2.started_epoch, forged_start,
         "engine must RESUME (preserving the forged t_start), not restart fresh — \
          got started_epoch {}",
         result2.started_epoch
     );
 
-    // NOTE: this pass deliberately does NOT assert the success timestamp
-    // advanced past pass 1. Resume preserves the interrupted record's
-    // `t_start`, and `last_success_epoch` is derived from it, so a resumed
-    // completion inherits the prior (2023) start time rather than stamping a
-    // fresh one — that is the whole point of resume. Continuation from a *real*
-    // interrupted position is proven by `interrupted_scrub_resumes_across_unmount`.
-    println!("== both passes OK ==");
+    // The finish is when btrfs wrote the record, not the forged start plus
+    // the time worked (bd DAS-Backup-Manager-zyz6).
+    assert!(
+        result2.finished_epoch >= forged_start + 3600,
+        "a resumed scrub finished now, not at {}",
+        result2.finished_epoch
+    );
+
+    // ---- pass 3: the interrupted scrub is too old to resume ---------------
+    println!("== pass 3: aborted record from 2023 ==");
+    rig.forge_aborted_record(1_700_000_000); // 2023-11-14
+    let pass3 = with_env(
+        "DAS_SCRUB_PAUSE_REQUEST",
+        rig_pause.to_str().unwrap(),
+        || {
+            with_env("DAS_SCRUB_STATE", state_file.to_str().unwrap(), || {
+                scrub::run_scrub_pass(&config, &|| Ok(config.clone()), &Echo)
+                    .expect("pass must run")
+            })
+        },
+    );
+    let result3 = &pass3.results[0];
+    assert!(result3.ok(), "a fresh scrub must be clean: {result3:?}");
+    assert!(
+        result3.started_epoch >= forged_start + 3600,
+        "past 72 h the engine must start afresh, not resume: started_epoch {}",
+        result3.started_epoch
+    );
+    println!("== all three passes OK ==");
 }
 
 /// The load-bearing claim of bd DAS-Backup-Manager-292: a scrub interrupted
@@ -759,7 +790,7 @@ fn live_scrub_is_never_force_restarted() {
 
     // Now put an aborted record in place as well — the one condition that
     // would otherwise trigger a resume. Liveness must still win.
-    rig.forge_aborted_record(1_700_000_000);
+    rig.forge_aborted_record(now_secs() - 3600);
     match scrub::decide_scrub_start_mode(&rig.uuid, &mnt) {
         ScrubStartMode::Normal => println!("  decision: NORMAL (correct — a scrub is running)"),
         other => panic!("must not resume over a running scrub, but chose {other:?}"),

@@ -172,6 +172,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Scrub records are read by the shared `btrfs-scrub-verdict` crate** (bd `DAS-Backup-Manager-zyz6`): a public, MIT-licensed git dependency pinned by commit, in place of this project's own parser; building now needs Rust 1.99 and access to GitHub
+
 - **The first backup after more than 7 days off is a WARN, no longer FAILED** (`backup-run.sh` 4.30.0, bd `DAS-Backup-Manager-su1b.37`): when the only objection is that the last recorded run is over 7 days old, the `Retired expiry` row reads `WARN` and the run exits 0, from the timers, the command line and the GUI alike
   - Still nothing of a retired subvolume is deleted on that run; the next one expires as usual
   - `btrdasd subvol expire` exits 4 in this case; a clock before 2026 or an index that cannot be read still fails with 1
@@ -263,6 +265,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The `target_usage` table and its two functions** (bd `DAS-Backup-Manager-3gzs.16`): nothing ever wrote or read it; the growth figures come from `growth.log`. A new index no longer creates it, an existing one keeps its empty table, and the schema version is unchanged
 
 ### Fixed
+
+- **A resumed scrub's finish time and age are its real ones** (bd `DAS-Backup-Manager-zyz6`): btrfs's `duration` leaves the pauses out, so a scrub paused for hours was filed as finished that much too early; the finish is now when btrfs last wrote the record
+  - A resumed scrub counts as one complete pass only when it finished within 72 hours of its first start; later it reads `UNPROVEN` (a warning), refreshes no success age and pays no scrub owed after a degraded period. Errors it found still fail
+  - An interrupted scrub that first began more than 72 hours ago is started afresh, not resumed
+  - A scrub record with a field missing or its end cut off is refused; a missing error counter was read as 0
 
 - **The recovery-drive VMs can be defined on Debian and Fedora** (`recovery-os-vm.sh` 2.10.0, bd `DAS-Backup-Manager-vv0`): `define` accepted only the firmware paths of Arch Linux's `edk2-ovmf`, though the Debian and Fedora packages suggest the VM's tools
   - Where the template's own pair is not installed, the first fitting pair of QEMU's firmware descriptors is used: x86_64, no Secure Boot, code and variables in two raw files. A host with the template's pair keeps it

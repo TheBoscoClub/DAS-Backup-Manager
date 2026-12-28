@@ -126,13 +126,13 @@ jobs:
           }
           grep -E '^(btrfs|dm_delay) ' /proc/modules
 
-      # let-chains (edition 2024) need 1.88; fail here, not as a compile error.
+      # Cargo.toml's rust-version is 1.99; fail here, before anything is built.
       - name: Rust toolchain
         run: |
           rustc --version
           cargo --version
           minor=$(rustc --version | sed -E 's/^rustc [0-9]+\.([0-9]+)\..*/\1/')
-          [ "$minor" -ge 88 ] || { echo "::error::rustc is older than 1.88"; exit 1; }
+          [ "$minor" -ge 99 ] || { echo "::error::rustc is older than 1.99"; exit 1; }
 
       # One sync test shows the bare-mountpoint trap: `btrfs subvolume list` on
       # a bare directory answers for the filesystem under it, which takes a

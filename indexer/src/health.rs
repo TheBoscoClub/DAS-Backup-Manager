@@ -283,7 +283,8 @@ pub fn scrub_health_for(
         };
     }
     if attempt.is_unproven() {
-        // Finished having read nothing (bd DAS-Backup-Manager-nsvh): a WARN,
+        // Finished having read nothing (bd DAS-Backup-Manager-nsvh) or too
+        // late (bd DAS-Backup-Manager-zyz6): a WARN,
         // never OK; only the age of the last proven success can make it FAIL.
         let success = fs.proven_success_epoch();
         let age = success.map(|t| age_days_between(now_epoch, t));
@@ -354,7 +355,8 @@ pub fn scrub_health_for(
     }
 }
 
-/// [`ScrubHealth::last_outcome`] of a scrub that read nothing.
+/// [`ScrubHealth::last_outcome`] of a scrub that read nothing, or finished
+/// too late to count.
 const UNPROVEN: &str = "unproven";
 
 /// The health line of a scrub paused by hand (bd DAS-Backup-Manager-su1b.15):
@@ -1451,10 +1453,15 @@ pub fn get_health_with(
                 warnings.push(paused_scrub_line(&target.label, &scrub_health, now_epoch))
             }
             ScrubHealthStatus::Warn if scrub_health.last_outcome.as_deref() == Some(UNPROVEN) => {
+                let attempt = scrub_state
+                    .as_ref()
+                    .zip(scrub_health.fsuuid.as_ref())
+                    .and_then(|(s, fsuuid)| s.filesystems.get(fsuuid))
+                    .map(|fs| &fs.last_attempt);
                 warnings.push(format!(
                     "Target '{}': {}",
                     target.label,
-                    scrub::UNPROVEN_WHY
+                    attempt.map_or(scrub::UNPROVEN_WHY, scrub::AttemptState::unproven_why)
                 ))
             }
             ScrubHealthStatus::Warn => warnings.push(format!(

@@ -22,6 +22,7 @@ These are the direct dependencies declared in `indexer/Cargo.toml` for the
 | `console` | 0.16.6 | Terminal styling and interaction (used by dialoguer) | MIT |
 | `libc` | 0.2.191 | Low-level C bindings for `geteuid()` root detection in setup module | MIT / Apache-2.0 |
 | `serde_json` | 1.0.154 | JSON parsing for `lsblk --json` output in system detection and for SMART/health readings and the scrub state file | MIT / Apache-2.0 |
+| `btrfs-scrub-verdict` | 0.2.0 | Reads btrfs's `scrub.status.<uuid>` records: parsing, finish time and the 72-hour rule for a resumed scrub. A git dependency on <https://github.com/TheBoscoClub/btrfs-scrub-verdict>, pinned by `rev` (not on crates.io; `deny.toml` allows that one git source) | MIT |
 | `clap_complete` | 4.6.11 | Shell completion generation for bash, zsh, fish, elvish, and PowerShell | MIT / Apache-2.0 |
 | `tokio` | 1.54.1 | Async runtime for `btrdasd-helper` D-Bus daemon; job execution with cancellation (optional, `dbus` feature) | MIT |
 | `zbus` | 6.9.0 | D-Bus implementation for `btrdasd-helper` system bus daemon (optional, `dbus` feature) | MIT |
@@ -108,7 +109,7 @@ Required to compile the `btrdasd` indexer binary from source.
 
 | Tool | Version | Purpose |
 | --- | --- | --- |
-| Rust toolchain | **1.88 or later** | Cargo.toml specifies `edition = "2024"` and no `rust-version`. 1.88 (needs let-chains, used in the library and CLI; not compile-tested below 1.98.1). |
+| Rust toolchain | **1.99 or later** | `rust-version` in `Cargo.toml` (`edition = "2024"`), set by `btrfs-scrub-verdict`. |
 | `cargo` | ships with Rust | Package manager and build system |
 | `cc` (C compiler, gcc/clang) | system | Required by `libsqlite3-sys` to compile bundled SQLite from C source |
 | `pkg-config` | system | Used by `libsqlite3-sys` to locate system SQLite if the `bundled` feature is removed |
@@ -126,8 +127,8 @@ sudo btrdasd setup           # required: writes /etc/das-backup/config.toml and 
 CMake runs cargo with `--target-dir build/cargo-target`; the install step reads the binaries from there, so avoid a bare `cargo build` in this tree. The helper is built with `--features dbus` (pulls in `zbus` and `tokio`); the `btrdasd` CLI alone has no D-Bus or async dependency.
 
 No `rust-toolchain.toml` is present; the stable channel is assumed. The
-minimum is Rust 1.88 (needs let-chains; not compile-tested below 1.98.1) — inferred
-from the code, since `Cargo.toml` declares no `rust-version`.
+minimum is Rust 1.99, the `rust-version` in `Cargo.toml`: `btrfs-scrub-verdict`
+needs it.
 
 ---
 

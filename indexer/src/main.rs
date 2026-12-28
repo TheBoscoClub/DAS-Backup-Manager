@@ -6035,6 +6035,7 @@ t_resumed:0|duration:120|canceled:0|finished:1\n"
             paused: None,
             stopped: Vec::new(),
             interruption_record_read: false,
+            late: false,
         }
     }
 

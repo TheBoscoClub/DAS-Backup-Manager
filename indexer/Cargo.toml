@@ -2,6 +2,7 @@
 name = "buttered-dasd"
 version = "0.7.24"  # 0.7.24.x tags — Cargo semver forbids 4-segment versions; btrdasd --version reports CMakeLists.txt's
 edition = "2024"
+rust-version = "1.99"
 description = "ButteredDASD — content indexer for DAS backup snapshots with SQLite FTS5 span-based storage"
 license = "MIT"
 
@@ -42,6 +43,9 @@ dialoguer = { version = "0.12", features = ["fuzzy-select"] }
 console = "0.16"
 libc = "0.2"
 serde_json = "1"
+# The shared reader of btrfs's scrub records (bd DAS-Backup-Manager-zyz6). Not
+# on crates.io; deny.toml allows this one git source.
+btrfs-scrub-verdict = { version = "0.2.0", git = "https://github.com/TheBoscoClub/btrfs-scrub-verdict", rev = "a3b37b90608cb855507b8b3b71de435074d4c5f9" }
 zbus = { version = "6.9", features = ["tokio"], optional = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "signal", "time"], optional = true }
 

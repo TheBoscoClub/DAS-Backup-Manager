@@ -88,7 +88,7 @@ DAS-Backup-Manager/
 - DAS enclosure (any manufacturer, any interface -- USB, Thunderbolt, eSATA)
 - One or more BTRFS-formatted drives (any technology: HDD, SSD, NVMe)
 - btrbk 0.32+, smartmontools
-- Rust 1.88+ with Cargo (needs let-chains; not compile-tested below 1.98.1) for building the indexer and installer
+- Rust 1.99+ with Cargo (the scrub-record reader needs it) for building the indexer and installer
 - **Optional**: Qt6 6.6+ (with Qt6::DBus), KDE Frameworks 6.0+ (with KNotifications, KStatusNotifierItem), CMake 3.25+ (for the GUI)
 
 ## Installation

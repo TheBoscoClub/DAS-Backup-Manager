@@ -91,6 +91,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "btrfs-scrub-verdict"
+version = "0.2.0"
+source = "git+https://github.com/TheBoscoClub/btrfs-scrub-verdict?rev=a3b37b90608cb855507b8b3b71de435074d4c5f9#a3b37b90608cb855507b8b3b71de435074d4c5f9"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -100,6 +110,7 @@ checksum = "5d20789868f4b01b2f2caec9f5c4e0213b41e3e5702a50157d699ae31ced2fcb"
 name = "buttered-dasd"
 version = "0.7.24"
 dependencies = [
+ "btrfs-scrub-verdict",
  "buttered-dasd",
  "clap",
  "clap_complete",
