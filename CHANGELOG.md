@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The Debian package and the AppImage build again** (bd `DAS-Backup-Manager-2kb1.29`): GCC 14 reports a false `maybe-uninitialized` inside Qt's list code, which `-Werror` made fatal, so 0.7.25.0's release build stopped in both; that one warning no longer fails the GUI's build
+
 ## [0.7.25.0] - 2026-12-28
 
 ### Added

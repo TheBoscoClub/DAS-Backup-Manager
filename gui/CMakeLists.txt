@@ -63,7 +63,11 @@ target_sources(btrdasd-gui PRIVATE
 )
 
 target_compile_features(btrdasd-gui PRIVATE cxx_std_20)
-target_compile_options(btrdasd-gui PRIVATE -Wall -Wextra -Wpedantic -Werror)
+# GCC 14 (Debian trixie) reports a false maybe-uninitialized inside Qt's list
+# code for a moved std::optional<QString>; it stays a warning, not an error
+# (bd DAS-Backup-Manager-2kb1.29).
+target_compile_options(btrdasd-gui PRIVATE -Wall -Wextra -Wpedantic -Werror
+    $<$<CXX_COMPILER_ID:GNU>:-Wno-error=maybe-uninitialized>)
 target_compile_definitions(btrdasd-gui PRIVATE
     BTRDASD_VERSION="${CMAKE_PROJECT_VERSION}")
 
