@@ -436,8 +436,9 @@ fn step_subvolumes(
 
         say!(
             p,
-            "\n  Detected {} top-level subvolumes:\n",
-            subvol_names.len()
+            "\n  Detected {} top-level subvolume{}:\n",
+            subvol_names.len(),
+            if subvol_names.len() == 1 { "" } else { "s" }
         );
 
         // Build selection items: "Select All" and "Deselect All" at top, then subvolumes
@@ -1665,6 +1666,24 @@ mod tests {
         p.assert_said("[2/9] Backup Sources (BTRFS Subvolumes)");
         p.assert_said("Note: No BTRFS subvolumes detected. Enter manually.");
         p.assert_said("✓ 2 source(s) configured.");
+    }
+
+    #[test]
+    fn one_detected_subvolume_is_not_called_subvolumes() {
+        let mut sys = bare_system();
+        sys.subvolumes = vec![subvol("@", 5)];
+        let mut config = Config::default();
+        let mut p = Script::new(vec![
+            Reply::Accept,
+            Reply::Accept,
+            Reply::Text("/dev/nvme0n1p2"),
+            Reply::Accept,
+            Reply::Accept,
+        ]);
+
+        step_subvolumes(&mut p, &sys, &mut config).unwrap();
+
+        p.assert_said("Detected 1 top-level subvolume:");
     }
 
     #[test]

@@ -2803,6 +2803,511 @@ mod splice {
             }
         }
     }
+
+    /// Byte-exact boundary cases of the helpers a save cannot steer one by
+    /// one (bd DAS-Backup-Manager-3gzs.2, 3gzs.1).
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn plan_of(raw: &str) -> Plan<'_> {
+            Plan {
+                raw,
+                edits: Vec::new(),
+                warnings: Vec::new(),
+                comments: Vec::new(),
+                headers: Vec::new(),
+                unplaceable: Vec::new(),
+                appended_at_end: false,
+            }
+        }
+
+        fn parsed(raw: &str) -> toml_edit::Document<&str> {
+            toml_edit::Document::parse(raw).unwrap()
+        }
+
+        /// A plan over `doc`, its comments and headers indexed.
+        fn indexed<'a>(doc: &'a toml_edit::Document<&'a str>, raw: &'a str) -> Plan<'a> {
+            let mut p = plan_of(raw);
+            p.index(doc);
+            p
+        }
+
+        fn table(text: &str) -> toml::Table {
+            toml::from_str(text).unwrap()
+        }
+
+        fn del(at: Range<usize>) -> Edit {
+            Edit {
+                at,
+                text: String::new(),
+            }
+        }
+
+        fn ins(at: usize, text: &str) -> Edit {
+            Edit {
+                at: at..at,
+                text: text.into(),
+            }
+        }
+
+        #[test]
+        fn a_byte_order_mark_is_three_bytes_and_no_mark_none() {
+            assert_eq!(plan_of("\u{feff}a = 1\n").bom(), 3);
+            assert_eq!(plan_of("a = 1\n").bom(), 0);
+        }
+
+        #[test]
+        fn line_ends_at_their_edges() {
+            // On the '\n' of a CRLF line the content end is that position.
+            assert_eq!(plan_of("a\r\n").line_end(2), (2, 3));
+            assert_eq!(plan_of("a\r\n").line_end(0), (1, 3));
+            // The line's own end, else the line before's, else LF.
+            assert_eq!(plan_of("a\r\nb\n").eol(3), "\n");
+            assert_eq!(plan_of("a\r\nb").eol(3), "\r\n");
+            assert_eq!(plan_of("abc").eol(0), "\n");
+            // Past the last line of the file there is no blank line.
+            assert!(!plan_of("a\n").blank_line(2));
+            assert!(plan_of("a\n  \n").blank_line(2));
+        }
+
+        #[test]
+        fn a_comment_line_is_a_comment_and_nothing_else() {
+            let raw = "x = 1 # c\ny = \"\"\"\n# no comment\n\"\"\"\n  # yes\n";
+            let doc = parsed(raw);
+            let p = indexed(&doc, raw);
+            let at = |s: &str| raw.find(s).unwrap();
+            assert!(!p.comment_line(0));
+            assert!(!p.comment_line(at("# no comment")));
+            assert!(p.comment_line(at("  # yes")));
+        }
+
+        #[test]
+        fn every_comment_and_header_is_indexed() {
+            let raw = "x = 1\nb.c = 2\n[t]\n# last\n# and without a line end";
+            let doc = parsed(raw);
+            let p = indexed(&doc, raw);
+            assert_eq!(
+                p.comments,
+                [raw.find("# last").unwrap(), raw.find("# and").unwrap()]
+            );
+            assert_eq!(p.headers, [raw.find("[t]").unwrap()]);
+        }
+
+        #[test]
+        fn a_blank_line_above_a_header() {
+            for (raw, want) in [
+                ("[t]\n", false),
+                ("a = 1\n\n[t]\n", true),
+                ("a = 1\n[t]\n", false),
+            ] {
+                let doc = parsed(raw);
+                let t = doc.as_table()["t"].as_table().unwrap();
+                assert_eq!(plan_of(raw).blank_line_above(t), want, "{raw:?}");
+            }
+        }
+
+        #[test]
+        fn a_table_with_a_foreign_header_inside_is_taken_table_by_table() {
+            let raw = "[a]\nk.d = 1\n\n[[other]]\n\n[a.sub]\nx = 1\n\n[[a.list]]\ny = 1\n";
+            let doc = parsed(raw);
+            let p = indexed(&doc, raw);
+            let t = doc.as_table()["a"].as_table().unwrap();
+            let texts: Vec<&str> = p.subtree_ranges(t).into_iter().map(|r| &raw[r]).collect();
+            assert_eq!(
+                texts,
+                ["[a]\nk.d = 1\n", "[a.sub]\nx = 1\n", "[[a.list]]\ny = 1\n"]
+            );
+        }
+
+        #[test]
+        fn what_moves_with_a_table() {
+            for (raw, want) in [
+                ("[t]\na = 1\n", "[t]\na = 1\n"),
+                // A comment block at the very top of the file.
+                ("# head\n[t]\na = 1\n", "# head\n[t]\na = 1\n"),
+                ("z = 0\n\n# mine\n[t]\n# under\n", "# mine\n[t]\n# under\n"),
+                // No blank line above the comment: it belongs to what is above.
+                ("z = 0\n# theirs\n[t]\na = 1\n", "[t]\na = 1\n"),
+            ] {
+                let doc = parsed(raw);
+                let p = indexed(&doc, raw);
+                let t = doc.as_table()["t"].as_table().unwrap();
+                assert_eq!(&raw[p.move_range(t).unwrap()], want, "{raw:?}");
+            }
+        }
+
+        #[test]
+        fn an_entry_at_every_edge_of_the_text() {
+            // (text, comma, last_on_line, first_on_line) of the entry `x`.
+            for (raw, comma, last, first) in [
+                ("x", None, Some(1), true),
+                ("x ", None, Some(2), true),
+                ("x\t,", Some(2), Some(3), true),
+                ("x,\t ", Some(1), Some(4), true),
+                ("x ,\ty", Some(2), None, true),
+                ("x , # c\n", Some(2), Some(7), true),
+                ("x\r\ny", None, Some(1), true),
+            ] {
+                let e = plan_of(raw).entry(0, 1, Vec::new());
+                assert_eq!(
+                    (e.comma, e.last_on_line, e.first_on_line),
+                    (comma, last, first),
+                    "{raw:?}"
+                );
+            }
+            assert!(!plan_of("y x").entry(2, 3, Vec::new()).first_on_line);
+        }
+
+        /// `finish_seq` on the array `a` of `raw`, the entries at `removed`
+        /// taken out and `appended` added: the text that results.
+        fn finished(raw: &str, removed: &[usize], appended: &[&str]) -> String {
+            let doc = parsed(raw);
+            let mut p = indexed(&doc, raw);
+            let mut seq = p.array_seq(doc.as_table()["a"].as_array().unwrap());
+            for &i in removed {
+                seq.removed[i] = true;
+            }
+            seq.appended = appended.iter().map(|s| s.to_string()).collect();
+            p.finish_seq(seq);
+            assert!(p.unplaceable.is_empty(), "{:?}", p.unplaceable);
+            p.apply().unwrap()
+        }
+
+        #[test]
+        fn removing_entries_takes_their_commas_and_spacing() {
+            for (raw, removed, want) in [
+                // The space or tabs before a removed last entry of a line go.
+                ("a = [\n  1,\t\t2,\n  3]\n", &[1][..], "a = [\n  1,\n  3]\n"),
+                // The comma before it is on the line above: gone with it.
+                ("a = [\n  1,\n  2 ]\n", &[1], "a = [\n  1 ]\n"),
+                // A comment between keeps the comma and the comment.
+                ("a = [\n  1, # c\n  2 ]\n", &[1], "a = [\n  1, # c\n   ]\n"),
+                ("a = [1, 2]\n", &[1], "a = [1]\n"),
+                ("a = [1, 2]\n", &[0], "a = [2]\n"),
+            ] {
+                assert_eq!(finished(raw, removed, &[]), want, "{raw:?}");
+            }
+        }
+
+        #[test]
+        fn appending_to_an_array_keeps_its_commas() {
+            for (raw, removed, appended, want) in [
+                (
+                    "a = [\n  1\n]\n",
+                    &[][..],
+                    &["8", "9"][..],
+                    "a = [\n  1,\n  8,\n  9\n]\n",
+                ),
+                (
+                    "a = [\n  1,\n]\n",
+                    &[],
+                    &["8", "9"],
+                    "a = [\n  1,\n  8,\n  9,\n]\n",
+                ),
+                // The closing bracket shares the line, a space before the comma.
+                ("a = [\n  1 , ]\n", &[], &["9"], "a = [\n  1 ,\n  9, ]\n"),
+                // Every entry replaced, each on its own line.
+                (
+                    "a = [\n  1\n]\n",
+                    &[0],
+                    &["8", "9"],
+                    "a = [\n  8,\n  9\n]\n",
+                ),
+                (
+                    "a = [\n  1,\n]\n",
+                    &[0],
+                    &["8", "9"],
+                    "a = [\n  8,\n  9,\n]\n",
+                ),
+                // Every entry replaced, the first sharing the bracket's line.
+                ("a = [1,\n]\n", &[0], &["9"], "a = [9\n]\n"),
+                // An empty multi-line array.
+                ("a = [\n]\n", &[], &["8", "9"], "a = [\n8,\n9\n]\n"),
+            ] {
+                assert_eq!(finished(raw, removed, appended), want, "{raw:?}");
+            }
+        }
+
+        /// Sequences no parsed document gives: a removed entry at the very
+        /// start or end of the text, and no comment known between two entries.
+        #[test]
+        fn a_sequence_at_the_edges_of_the_text() {
+            let run = |raw: &str, spans: &[(usize, usize)], gone: usize| {
+                let mut p = plan_of(raw);
+                let entries: Vec<Entry> = spans
+                    .iter()
+                    .map(|&(a, b)| p.entry(a, b, Vec::new()))
+                    .collect();
+                let mut removed = vec![false; entries.len()];
+                removed[gone] = true;
+                p.finish_seq(Seq {
+                    span: 0..raw.len(),
+                    inline: false,
+                    entries,
+                    removed,
+                    appended: Vec::new(),
+                });
+                p.apply().unwrap()
+            };
+            assert_eq!(run("  x ", &[(2, 3)], 0), "");
+            assert_eq!(run("x,", &[(0, 1)], 0), "");
+            // Something other than spacing between the comma and the entry on
+            // the next line: the comma is not this entry's.
+            assert_eq!(run("a,z\nb", &[(0, 1), (4, 5)], 1), "a,z\n");
+        }
+
+        #[test]
+        fn a_sequence_without_a_place_is_refused_only_when_it_changes() {
+            for (removed, appended, refused) in [
+                (false, false, false),
+                (true, false, true),
+                (false, true, true),
+            ] {
+                let mut p = plan_of("x");
+                let entry = p.entry(0, 1, Vec::new());
+                p.finish_seq(Seq {
+                    span: 0..0,
+                    inline: false,
+                    entries: vec![entry],
+                    removed: vec![removed],
+                    appended: if appended {
+                        vec!["1".into()]
+                    } else {
+                        Vec::new()
+                    },
+                });
+                assert_eq!(!p.unplaceable.is_empty(), refused, "{removed} {appended}");
+                assert!(p.edits.is_empty());
+            }
+        }
+
+        #[test]
+        fn an_array_that_does_not_match_the_known_one_is_refused() {
+            let raw = "a = [1, 2]\n";
+            let doc = parsed(raw);
+            let mut p = indexed(&doc, raw);
+            let one = [toml::Value::Integer(1)];
+            p.merge_array(
+                doc.as_table()["a"].as_array().unwrap(),
+                &one,
+                &one,
+                &At::default().key("a"),
+            );
+            assert_eq!(p.unplaceable, ["a"]);
+            assert!(p.edits.is_empty());
+        }
+
+        #[test]
+        fn blank_text_is_spacing_and_line_ends_only() {
+            let p = plan_of(" \t\r\nx");
+            assert!(p.blank_text(0, 4));
+            assert!(!p.blank_text(0, 5));
+            assert!(!p.blank_text(2, 1));
+        }
+
+        #[test]
+        fn a_top_level_section_goes_after_one_blank_line() {
+            let one = toml::Value::Table(table("k = 1\n"));
+            for (raw, first, both) in [
+                ("", "[s]\nk = 1\n", "[s]\nk = 1\n\n[t]\nk = 1\n"),
+                (
+                    "a = 1",
+                    "a = 1\n\n[s]\nk = 1\n",
+                    "a = 1\n\n[s]\nk = 1\n\n[t]\nk = 1\n",
+                ),
+                (
+                    "a = 1\n",
+                    "a = 1\n\n[s]\nk = 1\n",
+                    "a = 1\n\n[s]\nk = 1\n\n[t]\nk = 1\n",
+                ),
+                (
+                    "a = 1\n\n",
+                    "a = 1\n\n[s]\nk = 1\n",
+                    "a = 1\n\n[s]\nk = 1\n\n[t]\nk = 1\n",
+                ),
+            ] {
+                let doc = parsed(raw);
+                let mut p = indexed(&doc, raw);
+                p.insert_section(doc.as_table(), true, &one, &At::default().key("s"));
+                assert_eq!(p.apply().unwrap(), first, "{raw:?}");
+                p.insert_section(doc.as_table(), true, &one, &At::default().key("t"));
+                assert_eq!(p.apply().unwrap(), both, "{raw:?}");
+            }
+        }
+
+        #[test]
+        fn a_nested_section_goes_right_under_its_table() {
+            let one = toml::Value::Table(table("k = 1\n"));
+            for (raw, want) in [
+                ("[a]\nx = 1", "[a]\nx = 1\n[a.s]\nk = 1\n"),
+                ("[a]\nx = 1\n\n[b]\n", "[a]\nx = 1\n[a.s]\nk = 1\n\n[b]\n"),
+            ] {
+                let doc = parsed(raw);
+                let mut p = indexed(&doc, raw);
+                let t = doc.as_table()["a"].as_table().unwrap();
+                p.insert_section(t, false, &one, &At::default().key("a").key("s"));
+                assert_eq!(p.apply().unwrap(), want, "{raw:?}");
+            }
+            let list = toml::Value::Array(vec![one.clone(), one]);
+            let raw = "a = 1\n";
+            let doc = parsed(raw);
+            let mut p = indexed(&doc, raw);
+            p.insert_section(doc.as_table(), true, &list, &At::default().key("s"));
+            assert_eq!(
+                p.apply().unwrap(),
+                "a = 1\n\n[[s]]\nk = 1\n\n[[s]]\nk = 1\n"
+            );
+        }
+
+        #[test]
+        fn what_counts_as_a_blank_line_before_the_end() {
+            assert!(plan_of("a\n\n").blank_line_before_end());
+            assert!(plan_of("a\n\r\n").blank_line_before_end());
+            assert!(!plan_of("a\n").blank_line_before_end());
+        }
+
+        #[test]
+        fn a_key_line_in_a_table_with_no_header() {
+            // A table with neither a header nor a key takes the line first. No
+            // parsed file gives one that is not implicit.
+            let bare = Table::new();
+            let mut p = plan_of("\u{feff}[t]\n");
+            p.insert_line(&bare, "k = 1");
+            assert_eq!(p.apply().unwrap(), "\u{feff}k = 1\n[t]\n");
+            // An implicit one with no place of its own refuses.
+            let mut implicit = Table::new();
+            implicit.set_implicit(true);
+            let mut p = plan_of("[t]\n");
+            p.insert_line(&implicit, "k = 1");
+            assert_eq!(p.unplaceable.len(), 1);
+            assert!(p.edits.is_empty());
+        }
+
+        #[test]
+        fn removing_a_dotted_key_or_a_whole_table() {
+            for (raw, want) in [
+                ("a.b = 1\na.c = 2\nz = 3\n", "z = 3\n"),
+                ("z = 3\n[a]\nx = 1\n", "z = 3\n"),
+            ] {
+                let doc = parsed(raw);
+                let mut p = indexed(&doc, raw);
+                let root = doc.as_table();
+                p.remove(&mut Cont::Body(root), &[], "a", &root["a"]);
+                assert_eq!(p.apply().unwrap(), want, "{raw:?}");
+            }
+        }
+
+        /// A key path only as long as the prefix is the prefix's own entry,
+        /// never a key under it.
+        #[test]
+        fn removing_under_a_prefix_skips_the_prefix_itself() {
+            let raw = "a = 1\n";
+            let doc = parsed(raw);
+            let root = doc.as_table();
+            let prefix = ["a".to_string()];
+            let mut p = indexed(&doc, raw);
+            p.remove(&mut Cont::Body(root), &prefix, "k", &root["a"]);
+            assert!(p.edits.is_empty());
+            let mut entry = p.entry(4, 5, Vec::new());
+            entry.path = prefix.to_vec();
+            let mut cont = Cont::Seq(Seq {
+                span: 0..5,
+                inline: true,
+                entries: vec![entry],
+                removed: vec![false],
+                appended: Vec::new(),
+            });
+            p.remove(&mut cont, &prefix, "k", &root["a"]);
+            let Cont::Seq(seq) = cont else { unreachable!() };
+            assert_eq!(seq.removed, [false]);
+        }
+
+        #[test]
+        fn deleting_lines_keeps_a_missing_final_newline_missing() {
+            for (raw, r, want) in [
+                ("a\nb", 2..3, "a"),
+                ("a\r\nb", 3..4, "a"),
+                ("a\nb", 0..3, ""),
+                ("a\nb\nc", 0..2, "b\nc"),
+                ("a\nb\n", 2..4, "a\n"),
+            ] {
+                let mut p = plan_of(raw);
+                p.delete_lines(r.clone());
+                assert_eq!(p.apply().unwrap(), want, "{raw:?} {r:?}");
+            }
+        }
+
+        #[test]
+        fn edits_are_merged_and_blank_lines_kept_single() {
+            for (raw, edits, want) in [
+                // Overlapping deletions are one.
+                ("abcdef\n", vec![del(0..4), del(2..6)], "\n"),
+                // Apart by a blank line: one deletion, one blank line left.
+                ("x\n\na\n\nb\n\ny\n", vec![del(3..5), del(6..8)], "x\n\ny\n"),
+                // With no blank line around them the one between goes too.
+                ("x\naa\n\nbb\ny\n", vec![del(2..5), del(6..9)], "x\ny\n"),
+                // The second starts inside its line: not whole lines.
+                ("a\n\n  b\nc\n", vec![del(0..2), del(5..7)], "\n  c\n"),
+                // An insertion eats no blank line.
+                ("a\n\n\nb\n", vec![ins(3, "X\n")], "a\n\nX\n\nb\n"),
+                // Deletions that are not whole lines eat none either.
+                ("\n  x\n\ny\n", vec![del(3..5)], "\n  \ny\n"),
+                ("\n\nxy  \n\ny\n", vec![del(2..3)], "\n\ny  \n\ny\n"),
+                ("\n\nx\n\ny\n", vec![del(2..3)], "\n\n\n\ny\n"),
+                // At the very start of the text.
+                ("a\n\nb\n", vec![del(0..2)], "\nb\n"),
+            ] {
+                let got = apply_within(raw, &(0..raw.len()), &edits).unwrap();
+                assert_eq!(got, want, "{raw:?} {edits:?}");
+            }
+        }
+
+        #[test]
+        fn edits_that_overlap_are_refused() {
+            let why = Err("two edits of the file overlap".to_string());
+            let raw = "abcdef\n";
+            assert_eq!(apply_within(raw, &(0..7), &[del(0..4), ins(2, "X")]), why);
+            assert_eq!(apply_within(raw, &(0..3), &[del(1..5)]), why);
+            assert_eq!(apply_within(raw, &(2..7), &[del(1..3)]), why);
+        }
+
+        #[test]
+        fn blank_lines_between_two_places() {
+            for (raw, a, b, want) in [
+                ("x\n\ny", 2, 3, true),
+                ("\n\nx", 0, 2, true),
+                ("x \n\ny", 1, 4, false),
+                ("x\n  \ny", 2, 5, true),
+                // No whole line between them.
+                ("x\n  y", 2, 4, false),
+                ("x\n\ny", 3, 2, false),
+                ("x\nq\ny", 2, 4, false),
+            ] {
+                assert_eq!(blank_lines_between(raw, a, b), want, "{raw:?} {a} {b}");
+            }
+        }
+
+        #[test]
+        fn the_pinned_part_of_a_value() {
+            let all = toml::Value::Table(table("daily = 1\nother = 2\n"));
+            assert_eq!(
+                pinned_part(&["target", "*", "retention"], &all),
+                Some(toml::Value::Table(table("daily = 1\n")))
+            );
+            assert_eq!(pinned_part(&["schedule"], &all), None);
+        }
+
+        #[test]
+        fn the_changed_part_of_a_table_the_file_left_out() {
+            let old = table("same = 1\nchanged = 1\n[sub]\nx = 1\ny = 1\n");
+            let new = table("same = 1\nchanged = 2\nadded = 3\n[sub]\nx = 1\ny = 2\n");
+            assert_eq!(
+                changed_part(&["recovery_os"], &old, &new),
+                table("changed = 2\nadded = 3\n[sub]\ny = 2\n")
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2909,9 +3414,10 @@ impl Config {
 
     /// Save `text` — a whole `config.toml` as the operator typed it (the GUI's
     /// editor) — to `path`, as typed: comments and keys this version does not
-    /// know are kept verbatim. The only change made to it is the one every
-    /// save makes, writing out the backup-scoping keys and snapshot names it
-    /// leaves out (`Config::edited_into_with`). Refused, with nothing written, when `text`
+    /// know are kept verbatim. The only changes made to it are the ones every
+    /// save makes (`Config::edited_into_with`): writing out the backup-scoping
+    /// keys and snapshot names it leaves out, and dropping a removed key
+    /// (`REMOVED_KEYS`). Refused, with nothing written, when `text`
     /// is not a config this version can read. Atomic, mode kept, every error
     /// naming `path` once, as [`Config::save`].
     ///
@@ -7240,17 +7746,33 @@ enabled = false
     fn a_text_save_drops_manual_only_too() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let typed = pinned(&minimal_toml(
+        // Pinned first: `pinned` is a structured save, which would take the
+        // removed key out before the text save ever saw it.
+        let pinned = pinned(&minimal_toml(
             "[[source]]\nlabel = \"s\"\nvolume = \"/vol\"\ndevice = \"/dev/sda\"\n\
-             subvolumes = [{ name = \"@\", manual_only = false, future_inline = 1 }]\n\
+             subvolumes = [{ name = \"@\", future_inline = 1 }]\n\
              [[source]]\nlabel = \"t\"\nvolume = \"/vol2\"\ndevice = \"/dev/sdb\"\n\
-             [[source.subvolumes]]\nname = \"@a\"\nmanual_only = true\nfuture = 2\n",
+             [[source.subvolumes]]\nname = \"@a\"\nfuture = 2\n",
         ));
+        let typed = spliced(
+            &pinned,
+            &[
+                (
+                    "future_inline = 1",
+                    "manual_only = false, future_inline = 1",
+                ),
+                ("future = 2\n", "manual_only = true\nfuture = 2  # mine\n"),
+            ],
+        );
         Config::save_text(&typed, &path).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("manual_only"), "{text}");
-        assert!(text.contains("future_inline = 1"), "{text}");
-        assert!(text.contains("future = 2"), "{text}");
+        // Every other byte as typed.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            spliced(
+                &typed,
+                &[("manual_only = false, ", ""), ("manual_only = true\n", "")]
+            )
+        );
     }
 
     /// The Backup panel's contract: gui/tests/fixtures/panel-config.json IS
@@ -8328,6 +8850,109 @@ enabled = false
 
     /// Renames are never inferred: an added element never takes a removed
     /// one's unknown keys.
+    /// bd DAS-Backup-Manager-3gzs.1: a reorder of elements that do not lie in
+    /// one piece has no place in the file and is refused, the file unchanged.
+    #[test]
+    fn splice_reordering_a_source_with_another_table_inside_it_is_refused() {
+        let file = format!("{SPLICE_HEAD}{}{}{}", src("s", ""), tgt(0), sub_entry("a"))
+            + &src(
+                "s1",
+                "subvolumes = [{ name = \"@b\", snapshot_name = \"b\" }]\n",
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, &file).unwrap();
+        let mut cfg = Config::load(&path).unwrap();
+        cfg.sources.swap(0, 1);
+        let err = cfg.save(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("the edit has no place in the file (source (reordered))"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
+    }
+
+    /// bd DAS-Backup-Manager-3gzs.1: an edit of a `[[source.subvolumes]]`
+    /// entry of the middle one of three sources touches that entry only.
+    #[test]
+    fn splice_editing_a_nested_entry_of_a_middle_source_touches_only_it() {
+        let entry = |n: &str| sub_entry(n);
+        let file = format!(
+            "{SPLICE_HEAD}{}{}{}{}",
+            src("s", &entry("a")),
+            src("s1", &entry("b")),
+            src("s2", &entry("c")),
+            tgt(0)
+        );
+        let text = exact_text(&file, |c| {
+            c.sources[1].subvolumes[0].retired = Some("2026-01-02".into());
+        });
+        assert_eq!(
+            text,
+            spliced(
+                &file,
+                &[(
+                    "snapshot_name = \"b\"\n",
+                    "snapshot_name = \"b\"\nretired = \"2026-01-02\"\n"
+                )]
+            )
+        );
+    }
+
+    /// A new element goes after the last one, on a line of its own whether or
+    /// not the file ends with a line end.
+    #[test]
+    fn splice_a_new_element_after_the_last_line_of_the_file() {
+        let base = format!("{SPLICE_HEAD}{}{}", tgt(0), src("s", &sub_entry("a")));
+        let add = |c: &mut Config| c.sources[0].subvolumes.push(sub("@b", "b"));
+        let want = format!("{base}{}", sub_entry("b"));
+        assert_eq!(exact_text(&base, add), want);
+        assert_eq!(exact_text(base.strip_suffix('\n').unwrap(), add), want);
+    }
+
+    /// A table the file leaves out gets only what changed, not every default.
+    #[test]
+    fn splice_a_changed_key_of_an_omitted_table_writes_only_that_key() {
+        let file = format!("{SPLICE_HEAD}{}{}", src("s", SUB_A), tgt(0));
+        let text = exact_text(&file, |c| c.recovery_os.egress_org = Some("AS64500".into()));
+        assert_eq!(
+            text,
+            format!("{file}\n[recovery_os]\negress_org = \"AS64500\"\n")
+        );
+    }
+
+    /// Dotted keys inside an inline table take what is pinned beside them.
+    #[test]
+    fn splice_pinned_keys_join_the_dotted_keys_of_an_inline_target() {
+        let target = "target = [{ label = \"t0\", serials = [\"SERIAL01\"], \
+                      mount = \"/mnt/backup-0\", role = \"primary\", retention.daily = 7 }]\n";
+        let file = format!("{target}{SPLICE_HEAD}{}", src("s", SUB_A));
+        assert_eq!(
+            exact_text(&file, |_| {}),
+            spliced(
+                &file,
+                &[(
+                    "retention.daily = 7",
+                    "retention.daily = 7, retention.weekly = 0, \
+                     retention.monthly = 0, retention.yearly = 0"
+                )]
+            )
+        );
+    }
+
+    #[test]
+    fn splice_a_value_added_to_a_plain_array() {
+        let file = format!("{SPLICE_HEAD}{}{}", src("s", SUB_A), tgt(0));
+        let text = exact_text(&file, |c| c.restore.allowed_roots.push("/srv".into()));
+        assert_eq!(
+            text,
+            spliced(
+                &file,
+                &[("[\"/home\", \"/tmp\"]", "[\"/home\", \"/tmp\", \"/srv\"]")]
+            )
+        );
+    }
+
     #[test]
     fn splice_a_rename_never_carries_keys_to_the_added_element() {
         let entries = "[[source.subvolumes]]\nname = \"@a\"\nsnapshot_name = \"a\"\nfuture = 1\n";
