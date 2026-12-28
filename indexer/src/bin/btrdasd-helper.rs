@@ -5634,7 +5634,7 @@ mod tests {
             std::fs::create_dir(&services).unwrap();
             std::fs::write(
                 services.join(format!("{HELPER_NAME}.service")),
-                format!("[D-BUS Service]\nName={HELPER_NAME}\nExec=/usr/bin/sleep 15\n"),
+                format!("[D-BUS Service]\nName={HELPER_NAME}\nExec=/usr/bin/sleep 5\n"),
             )
             .unwrap();
             let config = dir.path().join("bus.conf");
