@@ -6328,6 +6328,27 @@ check "repo-level v3, no v3 mirrorlist: pacman.conf untouched" "$(cat "$T/pacman
 run_level_script "${GENERIC/\[cachyos\]/[cachyos-local]}" ld-v3
 check "repo-level v3, no [cachyos] section: exit 3" "$RC" "3"
 has "repo-level v3, no [cachyos] section: says so" "$OUT" "no [cachyos] section"
+# pacman trims a line before it reads a section header, so CRLF line ends and
+# a trailing blank are the same header to it, and must be to this step (bd
+# 3gzs.8).
+for how in crlf blank; do
+    case "$how" in
+        crlf) conf=${GENERIC//$'\n'/$'\r\n'}$'\r' ;;
+        blank) conf=${GENERIC/\[cachyos\]/[cachyos] } ;;
+    esac
+    run_level_script "$conf" ld-v3
+    check "repo-level v3, $how: exit 0" "$RC" "0"
+    check "repo-level v3, $how: the -v3 sections above [cachyos]" \
+        "$(sed -n 's/^\[\(.*\)\][[:space:]]*$/\1/p' "$T/pacman.conf" | tr '\n' ' ')" "options cachyos-v3 cachyos-core-v3 cachyos-extra-v3 cachyos core extra "
+done
+run_level_script "${GENERIC/\[cachyos\]/$'[cachyos-v3] \nInclude = \/etc\/pacman.d\/cachyos-v3-mirrorlist\n\n[cachyos]'}" ld-v3
+check "repo-level v3, already in with a trailing blank: exit 0" "$RC" "0"
+has "repo-level v3, already in with a trailing blank: seen" "$OUT" "[cachyos-v3] is already in"
+check "repo-level v3, already in with a trailing blank: not put in twice" "$(grep -c '^\[cachyos-v3\]' "$T/pacman.conf")" "1"
+# pacman has no comment in the middle of a line (pacman.conf(5)): "# note" is
+# more architectures to it, and one more at the end counts like the first.
+run_level_script "${GENERIC/Architecture = auto/Architecture = x86_64 # note}" ld-v3
+has "repo-level v3, Architecture with a trailing note: x86_64_v3 added" "$(cat "$T/pacman.conf")" $'Architecture = x86_64 # note x86_64_v3\n'
 # The upgrade step's own log line, only when pacman ended well having done
 # nothing: pacman logs that like an attempt that failed (bd eg4j.41).
 unattended_fixture

@@ -5056,7 +5056,8 @@ EOF
 # so @.pre-update.* holds the file as it was. Unset: nothing changes, the
 # generic x86-64 repositories provision gave the drive stay, and it boots any
 # 64-bit x86 machine. Refused, changing nothing, on a CPU without x86-64-v3
-# (its packages would not run) or without the v3 mirrorlist. PACMAN_CONF,
+# (its packages would not run) or without the v3 mirrorlist. A section header
+# is matched as pacman reads it, with blanks (a CR too) around it. PACMAN_CONF,
 # LDSO and V3_MIRRORLIST are for the test suite.
 step_repo_level() {
     printf 'level=%s\n' "$REPO_LEVEL"
@@ -5067,17 +5068,17 @@ mirrorlist=${V3_MIRRORLIST:-/etc/pacman.d/cachyos-v3-mirrorlist}
 [ -n "$level" ] || { echo "repository level: not set ([recovery_os].repo_level): the generic x86-64 repositories stay"; exit 0; }
 [ "$level" = v3 ] || { echo "repository level $level: not one this step knows -- refused"; exit 3; }
 [ -r "$conf" ] || { echo "cannot read $conf"; exit 2; }
-if grep -qx '\[cachyos-v3\]' "$conf"; then echo "repository level v3: [cachyos-v3] is already in $conf"; exit 0; fi
+if grep -q '^[[:space:]]*\[cachyos-v3\][[:space:]]*$' "$conf"; then echo "repository level v3: [cachyos-v3] is already in $conf"; exit 0; fi
 levels=$("$ldso" --help 2>/dev/null) || levels=
 case "$levels" in
     *"x86-64-v3 (supported"*) ;;
     *) echo "this CPU does not support x86-64-v3 ($ldso --help): the v3 packages would not run here -- refused"; exit 3 ;;
 esac
 [ -r "$mirrorlist" ] || { echo "$mirrorlist is missing: install cachyos-v3-mirrorlist, then run the session again -- refused"; exit 3; }
-grep -qx '\[cachyos\]' "$conf" || { echo "no [cachyos] section in $conf to put the -v3 repositories above -- refused"; exit 3; }
+grep -q '^[[:space:]]*\[cachyos\][[:space:]]*$' "$conf" || { echo "no [cachyos] section in $conf to put the -v3 repositories above -- refused"; exit 3; }
 new="$conf.repo-level.new"
 awk -v ml=/etc/pacman.d/cachyos-v3-mirrorlist '
-    /^\[cachyos\]$/ && !done {
+    /^[[:space:]]*\[cachyos\][[:space:]]*$/ && !done {
         printf "[cachyos-v3]\nInclude = %s\n\n[cachyos-core-v3]\nInclude = %s\n\n[cachyos-extra-v3]\nInclude = %s\n\n", ml, ml, ml
         done = 1
     }
