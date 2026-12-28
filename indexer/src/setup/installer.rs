@@ -987,7 +987,12 @@ fn install_to_prefix(
         let path = Path::new(stale);
         // Only ever remove something the manifest says WE installed, and never
         // the config itself.
-        if path == config_path || !path.exists() {
+        // `exists()` follows a link: a unit's link whose file was removed a
+        // line earlier reads as absent and would be left dangling (bd
+        // DAS-Backup-Manager-5237.14). Only a link into the units directory
+        // is ours to remove when it leads nowhere.
+        let our_link = std::fs::read_link(path).is_ok_and(|t| t.parent() == Some(unit_dirs.units));
+        if path == config_path || !(path.exists() || our_link) {
             continue;
         }
         match std::fs::remove_file(path) {
@@ -4360,6 +4365,40 @@ auth = "starttls""#,
         assert!(
             config_path.exists(),
             "the config was pruned as a stale file"
+        );
+    }
+
+    /// bd DAS-Backup-Manager-5237.14: a change of init system drops the
+    /// units from the generated set. The unit's file goes first, so the link
+    /// at systemd's name dangles by the time the stale-file pass reaches it,
+    /// and must be removed all the same. A dangling link there that leads
+    /// anywhere else is not one of ours, and stays.
+    #[test]
+    fn upgrade_to_another_init_system_leaves_no_dangling_unit_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = valid_config(dir.path());
+        config.init.system = InitSystem::Systemd;
+        let (_, manifest_path) = install_config_into(&config, dir.path());
+        let (systemd, _) = schedule_dirs(dir.path());
+        let ours = systemd.join("das-backup.timer");
+        assert!(std::fs::symlink_metadata(&ours).is_ok());
+        let foreign = dir.path().join("elsewhere-link");
+        std::os::unix::fs::symlink(dir.path().join("not-mounted/unit"), &foreign).unwrap();
+        let mut manifest = std::fs::read_to_string(&manifest_path).unwrap();
+        manifest.push('\n');
+        manifest.push_str(&foreign.to_string_lossy());
+        std::fs::write(&manifest_path, manifest).unwrap();
+
+        config.init.system = InitSystem::Sysvinit;
+        install_config_into(&config, dir.path());
+
+        assert!(
+            std::fs::symlink_metadata(&ours).is_err(),
+            "the unit's dangling link was left"
+        );
+        assert!(
+            std::fs::symlink_metadata(&foreign).is_ok(),
+            "a link that is not a unit's was removed"
         );
     }
 
