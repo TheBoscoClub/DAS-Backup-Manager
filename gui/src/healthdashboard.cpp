@@ -371,9 +371,13 @@ void HealthDashboard::updateScrubButtons()
 
 void HealthDashboard::onScrubAction(const QString &action, bool ok, const QString &text)
 {
-    Q_UNUSED(action);
     m_scrubBusy = false;
-    m_scrubResult->setText(text);
+    if (ok)
+        m_scrubResult->setText(text);
+    else if (action == QLatin1String("pause"))
+        m_scrubResult->setText(i18n("Pause Scrub failed: %1", text));
+    else
+        m_scrubResult->setText(i18n("Resume Scrub failed: %1", text));
     m_scrubResult->setStyleSheet(ok ? QString()
                                     : QStringLiteral("color: #cc0000;"));
     updateScrubButtons();
@@ -630,7 +634,9 @@ void HealthDashboard::updateDrives(const QString &json)
         return;
 
     model->removeRows(0, model->rowCount());
-    m_scrubRunning = false;
+    // A pass holds the scrub lock before any target has an attempt of this
+    // pass, so the helper says so too (bd DAS-Backup-Manager-su1b.28).
+    m_scrubRunning = doc.object().value(QLatin1String("scrub_running")).toBool();
     m_scrubPaused = false;
 
     for (const QJsonValue &val : drives) {
@@ -652,7 +658,7 @@ void HealthDashboard::updateDrives(const QString &json)
         const QString     scrubOutcome = scrub.value(QLatin1String("last_outcome")).toString();
         const bool        scrubIsPaused = scrubOutcome == QLatin1String("paused");
         // A pass is going (or has stepped aside for a backup) while the
-        // latest attempt reads running or yielded.
+        // latest attempt reads running or yielded, whatever the lock says.
         if (scrubOutcome == QLatin1String("running") || scrubOutcome == QLatin1String("yielded"))
             m_scrubRunning = true;
         if (scrubIsPaused)

@@ -489,15 +489,16 @@ of letting it wait:
   reading in the same JSON's `growth` series (from `growth.log`), with its date in the tooltip; a dash when the
   log holds none.
 - *In the GUI* (bd `DAS-Backup-Manager-su1b.18`): the Health dashboard's Drives tab has **Pause Scrub** (offered
-  while a target's latest attempt reads `running` or `yielded`) and **Resume Scrub** (offered while one reads
-  `paused`). They call the helper's `ScrubPause` / `ScrubResume`, which call `pause_pass_at` /
+  while the reply's `scrub_running` is true or a target's latest attempt reads `running` or `yielded`) and
+  **Resume Scrub** (offered while one reads `paused` and neither says a pass runs). They call the helper's `ScrubPause` / `ScrubResume`, which call `pause_pass_at` /
   `resume_pass_at` directly (resume starts `das-scrub.service`, `--no-block`); each has its own polkit
   action (`org.dasbackup.scrub.pause`, `org.dasbackup.scrub.resume`, `auth_admin_keep` for an active
   session, nothing for an inactive one). The client calls them asynchronously on the long-timeout
   interface, because a pause waits up to `PAUSE_ANSWER_SECS` (240 s); a pass that does not end in time is
   an error naming the request left in place, as on the command line. The `HealthQuery` JSON's `scrub`
   object carries `paused_since_epoch` and `paused_by` for a paused target; the Scrub column then reads
-  `Paused` (amber) with since and by in the tooltip.
+  `Paused` (amber) with since and by in the tooltip. A failed request is shown as
+  `Pause Scrub failed: …` or `Resume Scrub failed: …`.
 - *Reading it*: `paused` is not in progress and never `interrupted`; `scrub status` shows `PAUSED`
   with since and by; health is a WARN naming since, how long and by whom (a FAIL only when the last
   success is older than `fail_age_days`); the report's status line reads `PAUSED`. The resumed pass
@@ -544,6 +545,7 @@ The `HealthQuery()` reply carries these readings (`btrdasd-helper.rs`, from `hea
 
 - `targets[].snapshot_reading_age_secs`: age in seconds of that target's `snapshot_count` when it is the kept reading served because a job held the targets; `null` when the count was read for this reply
 - `services.targets_busy`: `true` when a backup, scrub or other job held the targets, so their snapshot directories were not walked
+- `scrub_running`: `true` while a scrub pass (or `setup`, which takes the same lock) holds `/run/das-scrub.lock`, read without taking it; the GUI offers **Pause Scrub** on it, also before any target of the pass has an attempt recorded
 - `last_backup`, and the same value under `services.last_backup`: when the newest successful run ended, `YYYY-MM-DD HH:MM` in UTC; `null` when none has succeeded or the history could not be read
 - `services.last_backup_age_secs`: seconds from `last_backup` to now, computed by the helper; `null` when `last_backup` is `null` (the GUI's `Last Backup` line says so rather than showing a number)
 

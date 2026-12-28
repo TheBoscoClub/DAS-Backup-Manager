@@ -2466,6 +2466,14 @@ impl HelperInterface {
                     });
                 let labels: Vec<&str> = config.targets.iter().map(|t| t.label.as_str()).collect();
                 kept.keep_only(&labels);
+                // Whether a scrub pass (or setup, which takes the same lock)
+                // holds the scrub singleton, read without taking it: the GUI
+                // offers Pause before any target has an attempt of this pass
+                // (bd DAS-Backup-Manager-su1b.28). Unread is not "running".
+                let scrub_running = health::lock_file_state(
+                    &buttered_dasd::scrub::PausePaths::production().singleton,
+                )
+                .unwrap_or(false);
                 let now_epoch = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -2578,6 +2586,7 @@ impl HelperInterface {
                     "last_backup": report.last_backup,
                     "warnings": report.warnings,
                     "growth": growth_json,
+                    "scrub_running": scrub_running,
                     "scrub_thresholds": {
                         "enabled": config.scrub.enabled,
                         "warn_age_days": config.scrub.warn_age_days,

@@ -2583,6 +2583,34 @@ private Q_SLOTS:
         QCOMPARE(scrubCell().data().toString(), QStringLiteral("WARN"));
     }
 
+    // bd DAS-Backup-Manager-su1b.28: a pass that holds the scrub lock before
+    // any target's first attempt can be paused too, and a failed request says
+    // which one failed.
+    void aScrubPassWithNoAttemptYetCanBePausedAndAFailureNamesTheRequest()
+    {
+        DBusClient client;
+        HealthDashboard health(&client);
+        auto *pause = health.findChild<QPushButton *>(QStringLiteral("healthScrubPauseButton"));
+        auto *resume = health.findChild<QPushButton *>(QStringLiteral("healthScrubResumeButton"));
+        auto *result = health.findChild<QLabel *>(QStringLiteral("healthScrubResult"));
+        QVERIFY(pause && resume && result);
+        const QString reading = QStringLiteral(
+            R"({"scrub_running":%1,"targets":[{"serial":"SER1","label":"primary","mounted":true,)"
+            R"("total_bytes":100,"used_bytes":40,"smart_status":"PASSED","scrub":{}}]})");
+        Q_EMIT client.healthQueryResult(reading.arg(QStringLiteral("true")));
+        QVERIFY(pause->isEnabled());
+        QVERIFY(!resume->isEnabled());
+        Q_EMIT client.healthQueryResult(reading.arg(QStringLiteral("false")));
+        QVERIFY(!pause->isEnabled());
+
+        Q_EMIT client.scrubActionFinished(QStringLiteral("pause"), false, QStringLiteral("not allowed"));
+        QCOMPARE(result->text(), QStringLiteral("Pause Scrub failed: not allowed"));
+        Q_EMIT client.scrubActionFinished(QStringLiteral("resume"), false, QStringLiteral("not allowed"));
+        QCOMPARE(result->text(), QStringLiteral("Resume Scrub failed: not allowed"));
+        Q_EMIT client.scrubActionFinished(QStringLiteral("resume"), true, QStringLiteral("Scrub started."));
+        QCOMPARE(result->text(), QStringLiteral("Scrub started."));
+    }
+
     void theDashboardKeepsItsLastReadingAndSaysWhenItWasTaken()
     {
         DBusClient client;
