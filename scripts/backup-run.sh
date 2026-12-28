@@ -709,6 +709,9 @@
 #   1        top level, flock              the lock cannot be taken for any other reason
 #                                          (ENOLCK: 71; a flock that answers 1 to anything):
 #                                          says so, with flock's status (ismb)
+#   129-143  top level, singleton wait     killed by a signal while it waits for setup or
+#                                          a config edit: no trap yet, so bash dies of it at
+#                                          once, holding nothing (the unit fails)
 #   1        top level                     btrdasd missing: a required tool
 #   1        top level, load_config_env    the config cannot be read
 #   1        top level, set -u             the config lacks a value this script reads
@@ -801,6 +804,15 @@ set -euo pipefail
 # The file is opened `<>`, never `>`: `>` would empty the holder's record on
 # open, before this run holds anything (the maintenance lock's fix, v4.9.0).
 LOCKFILE="/run/das-backup.lock"
+#
+# The wait is over before anything is read from the config, so a run that
+# waited for `setup --uninstall` finds no config and could not start: exit 1.
+# Accepted limits (bd DAS-Backup-Manager-s5jv.12): no trap covers the wait (one
+# would be answered only when flock returns, up to SINGLETON_WAIT_SECS later);
+# and a run that waited for `setup --upgrade`, which replaces this file by
+# rename, goes on as the OLD script with the new btrdasd and config: what does
+# not fit fails that run (3, or 1), and the next run is the new script. The
+# same run goes on after `setup --uninstall --keep-config`.
 # 15 minutes: setup holds the lock only while it writes (seconds, longer when
 # an upgrade restarts the helper) and a config edit for the edit; a hold longer than the bound is something else, and a
 # backup that began hours late helps nobody.

@@ -166,7 +166,7 @@ fails the run with `still mounted: …`), then report and record. A failed sync 
 stops the run, but marks it failed in the result, the report and `backup_runs`. After btrbk
 the run reads the USB link (`run_steps::check_usb_link`, FAIL below
 `[das].expected_link_mbit_s`), appends `growth.log` and `throughput.jsonl`, and — only
-when the selection is everything the configuration declares — expires retired
+when the selection is everything the configuration declares and the run sends — expires retired
 subvolumes (`run_steps::expire_at`, a dry run when the sync failed); the boot-archive
 pruner runs only in `backup-run.sh`, which the timers start. In the helper, a job's
 progress goes through one ordered queue (`progress::OrderedProgress`) and ends with
