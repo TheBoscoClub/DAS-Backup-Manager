@@ -10,6 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A table of every disk in the local recovery documents** (bd `DAS-Backup-Manager-riwa.3`): a `btrdasd:devices` block in a document of your own holds one row per device of every configured source volume and target — filesystem, what uses it, devid, disk serial, model and size
+  - Read only while every target is mounted, else left as it is; a template cannot hold one
+
+- **`scrub status --json` has `figures_unknown`** (bd `DAS-Backup-Manager-su1b.28`), true when the byte count and error counters were never read
+
+- **Two scrub and RAID-1 warnings** (bd `DAS-Backup-Manager-su1b.13`, `DAS-Backup-Manager-su1b.39`): a whole RAID-1 target with a configured drive serial that is not attached, and the errors an interrupted scrub had found when it is started over
+
+- **`DAS_RECOVERY_VM_TEST_LOOPS`** (bd `DAS-Backup-Manager-ofv7`): names a test loop per recovery drive, so a two-drive run can be proven on image copies; one file is never lent to both, a drive it does not name is refused, and `DAS_RECOVERY_VM_TEST_LOOP` is refused for two drives
+
+- **A stand-in recovery drive** (bd `DAS-Backup-Manager-fgeq`): `tests/lib/make-recovery-standin.sh` lays one out inside a test VM, for `provision` to build a real recovery OS on
+
 - **An update session can upgrade das-backup-manager on a recovery drive** (`recovery-os-vm.sh` 2.8.0, bd `DAS-Backup-Manager-eg4j.31`): `session <drive> --unattended --package <path> --package-sha256 <hex>`; no repository carries it, so a drive kept the version it was provisioned with
   - Three steps more: `payload` (copied and checked before anything changes), `das-package` and `state-sync` (proven after the reboot)
   - The lines the state sync needs are added to a drive provisioned before them, ahead of the package
@@ -265,6 +276,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The `target_usage` table and its two functions** (bd `DAS-Backup-Manager-3gzs.16`): nothing ever wrote or read it; the growth figures come from `growth.log`. A new index no longer creates it, an existing one keeps its empty table, and the schema version is unchanged
 
 ### Fixed
+
+- **Two recovery-drive sessions at once no longer lose one drive's session time** (bd `DAS-Backup-Manager-uk3v.12`), which could have let that drive's next session trust an outdated boot record
+
+- **`recovery-os-vm.sh provision` refuses a configuration without the backup series before anything is held** (bd `DAS-Backup-Manager-uk3v.11`), not after the old OS is set aside
+
+- **The repo-level step reads `pacman.conf` section headers as pacman does** (bd `DAS-Backup-Manager-3gzs.8`): blanks and a CR around them are accepted
+
+- **A failed target mount is never mounted over** (bd `DAS-Backup-Manager-s5jv.4`): a mount by UUID that fails yet stays mounted ends that target's attempts, and the job reports it as still mounted
+
+- **Static subvolumes refuse a mount inside `target_subdir`** (bd `DAS-Backup-Manager-3gzs.4`), which would have taken the sends and the deletes; only a symlink was refused before
+
+- **A snapshot-only `btrdasd backup run` no longer expires retired subvolumes** (bd `DAS-Backup-Manager-s5jv.7`): it writes nothing on the targets, so it deletes nothing there
+
+- **A scrub that ends while it waits behind a backup keeps the figures it had measured** (bd `DAS-Backup-Manager-su1b.28`), instead of `unknown` or 0
+
+- **`backup-verify.sh` no longer reports the primary as OK when the RAID-1 guard warned** (bd `DAS-Backup-Manager-su1b.28`), for example that a scrub is owed
+
+- **Pause Scrub is offered as soon as a scrub pass holds its lock** (bd `DAS-Backup-Manager-su1b.28`), before any target records an attempt; a failed pause or resume says which request failed
+
+- **Backup history keeps the column widths you dragged** (bd `DAS-Backup-Manager-3gzs.1`) and re-fits the others when the font changes
+
+- **`setup --upgrade` leaves no dangling unit link after a change of init system** (bd `DAS-Backup-Manager-5237.14`)
+
+- **The setup wizard says `1 top-level subvolume`** (bd `DAS-Backup-Manager-5237.14`)
 
 - **A resumed scrub's finish time and age are its real ones** (bd `DAS-Backup-Manager-zyz6`): btrfs's `duration` leaves the pauses out, so a scrub paused for hours was filed as finished that much too early; the finish is now when btrfs last wrote the record
   - A resumed scrub counts as one complete pass only when it finished within 72 hours of its first start; later it reads `UNPROVEN` (a warning), refreshes no success age and pays no scrub owed after a degraded period. Errors it found still fail

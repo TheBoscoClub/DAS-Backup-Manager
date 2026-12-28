@@ -158,7 +158,7 @@ struct PairActions {
     QString modeDefault;
 };
 
-constexpr qint64 ScheduleMinLeadSeconds = 120; // panel.rs SCHEDULE_MIN_LEAD
+constexpr qint64 ScheduleMinLeadSeconds = 120; // schedule.rs SCHEDULE_MIN_LEAD
 // recovery-os-vm.sh MAX_RECORD_AGE_DAYS: a session refuses an older boot record.
 constexpr int RecordMaxAgeDays = 8;
 
