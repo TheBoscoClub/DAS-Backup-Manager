@@ -809,8 +809,13 @@ pub(crate) mod tests {
 
     #[test]
     fn the_script_runs_in_a_built_environment_with_no_seam_reachable() {
-        const POISON: [(&str, &str); 4] = [
+        const POISON: [(&str, &str); 6] = [
             ("DAS_RECOVERY_VM_TEST_ROOT", "/tmp/poison"),
+            ("DAS_RECOVERY_VM_TEST_LOOP", "/dev/poison"),
+            (
+                "DAS_RECOVERY_VM_TEST_LOOPS",
+                "system-recovery-A-2tb=/dev/poison",
+            ),
             ("DAS_RECOVERY_OS_STATE", "/tmp/poison.json"),
             ("DAS_CONFIG", "/tmp/poison.toml"),
             ("BTRDASD_BIN", "/tmp/poison-bin"),

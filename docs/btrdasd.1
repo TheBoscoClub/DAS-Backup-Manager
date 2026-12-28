@@ -3103,9 +3103,18 @@ creates at boot; what the kernel command line starts when it comes from
 anywhere but
 .I etc/kernel/cmdline
 (a loader entry on the drive's ESP, which this never reads for it, or a boot
-manager's own config); units udev, D\-Bus or a mount starts; user units, and
+manager's own config); a mount the kernel command line adds
+.RB ( systemd.mount\-extra= );
+units udev, D\-Bus or a mount starts; user units, and
 a user manager that starts them, but a lingering root user's; and
 .IR /etc/rc.local .
+.IP \- 2
+A target whose
+.B mount_opts
+name a subvolume
+.RB ( subvol= ):
+what that OS mounts from its own filesystem is read in the directories beside
+its root, taken to be the filesystem's top level, and that is not checked.
 .PP
 .B systemd
 is the version of that OS's own systemd package, whose rules what follows is

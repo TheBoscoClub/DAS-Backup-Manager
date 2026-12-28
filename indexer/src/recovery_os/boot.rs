@@ -123,8 +123,12 @@
 //! directory the script added hides it; units a generator in
 //! `/usr/lib/systemd/system-generators` creates at boot, the kernel command
 //! line from anywhere but `etc/kernel/cmdline` (a loader entry on the ESP, a
-//! boot manager's own config), units udev, D-Bus or mounts start, user units
-//! and user managers but a lingering root's, and `/etc/rc.local`.
+//! boot manager's own config), a mount the kernel command line adds
+//! (`systemd.mount-extra=`), units udev, D-Bus or mounts start, user units
+//! and user managers but a lingering root's, and `/etc/rc.local`. Nor is it
+//! checked that the target is mounted at its filesystem's top level: with a
+//! `subvol=` in the target's mount options, the directories beside the root
+//! are not the subvolumes that OS's fstab names (bd DAS-Backup-Manager-eg4j.42).
 
 mod tmpfiles;
 

@@ -328,7 +328,16 @@
 #                               backed by a regular file, to lend instead of the
 #                               drive. Only with a full target label; it
 #                               replaces the drive's identity checks (serial,
-#                               filesystem UUID) and nothing else.
+#                               filesystem UUID) and nothing else. One drive
+#                               only: a two-drive run refuses it.
+#   DAS_RECOVERY_VM_TEST_LOOPS  the same for each drive by name, so a two-drive
+#                               run can be proven on two copies:
+#                               "<label>=/dev/loopN <label>=/dev/loopM" (full
+#                               labels, separated by blanks). Every entry is
+#                               checked at every use; two entries that lead to
+#                               one file are refused, and so is a drive it does
+#                               not name -- its real drive is never lent
+#                               instead. Never both forms.
 #   DAS_RECOVERY_OS_STATE       the boot record to read instead (and the session
 #                               times beside it). Only with the test hatch, and
 #                               the hatch only with it: the record is what keeps
@@ -347,7 +356,9 @@
 #   start), DAS_RECOVERY_VM_AGENT_GRACE_SECS (300: its silence while a step
 #   runs), DAS_RECOVERY_VM_NET_SECS (120: the egress step's wait for the
 #   recovery OS's network), DAS_RECOVERY_VM_CARRIER_SECS (20: a NIC's time
-#   without a carrier before the host toggles its link)      clocks
+#   without a carrier before the host toggles its link),
+#   DAS_RECOVERY_VM_SESSIONS_LOCK_SECS (30: the wait for another session to
+#   finish writing its session time)                         clocks
 #   DAS_RECOVERY_VM_EGRESS_ORG  what the direct path egresses as (ipinfo.io's
 #                               org line begins with it), e.g. AS64500;
 #                               overrides [recovery_os].egress_org; with
@@ -403,6 +414,14 @@ DAS_CONFIG="${DAS_CONFIG:-/etc/das-backup/config.toml}"
 
 readonly TEST_ROOT="${DAS_RECOVERY_VM_TEST_ROOT:-}"
 readonly TEST_LOOP="${DAS_RECOVERY_VM_TEST_LOOP:-}"
+readonly TEST_LOOPS="${DAS_RECOVERY_VM_TEST_LOOPS:-}"
+# Whether this run lends loop files. The map counts even when it is empty: it
+# then names no drive, and no drive is lent -- never the real one instead.
+TEST_HATCH=false
+if [[ -n "$TEST_LOOP" || -n "${DAS_RECOVERY_VM_TEST_LOOPS+set}" ]]; then
+    TEST_HATCH=true
+fi
+readonly TEST_HATCH
 readonly POLL_SECS="${DAS_RECOVERY_VM_POLL_SECS:-5}"
 readonly MINUTE_SECS="${DAS_RECOVERY_VM_MINUTE_SECS:-60}"
 readonly GRACE_SECS="${DAS_RECOVERY_VM_GRACE_SECS:-600}"
@@ -461,6 +480,8 @@ readonly PAYLOAD_DIR="${DAS_RECOVERY_VM_PAYLOAD_DIR:-/var/lib/libvirt/images}"
 # How long the new OS's first boot has, after its agent answers, for the sync
 # unit's status and the desktop.
 readonly FIRSTBOOT_SECS="${DAS_RECOVERY_VM_FIRSTBOOT_SECS:-600}"
+# How long a session waits for another to finish writing its session time.
+readonly SESSIONS_LOCK_SECS="${DAS_RECOVERY_VM_SESSIONS_LOCK_SECS:-30}"
 readonly PROVISION_STEP_NAMES="egress payload capture replace-os pacstrap configure package bootloader repos verify unmount"
 
 # Installed side by side by CMake: ${prefix}/lib/das-backup/{this script,libvirt/}.
@@ -488,8 +509,8 @@ readonly SYS_BLOCK="$TEST_ROOT/sys/block"
 readonly CGROUP_FILE="$TEST_ROOT/proc/self/cgroup"
 # Every exit of a session that is its outcome, not a malfunction: the unit
 # around it must count them as success (SuccessExitStatus), or
-# cachyos-sentinel restarts the session. Must match render_session_unit in
-# indexer/src/recovery_os/panel.rs.
+# cachyos-sentinel restarts the session. Must match render_service in
+# indexer/src/recovery_os/schedule.rs.
 readonly SESSION_OUTCOME_EXITS="1 3 4 5 6 7"
 
 # The boot record (bd DAS-Backup-Manager-1yg): the schemas this reads (4 adds
@@ -1157,8 +1178,8 @@ load_targets() {
     # mistake in them must not keep session-end from giving a drive back.
     CONFIG_PACKAGE="${DAS_RECOVERY_OS_PACKAGE:-}"
     CONFIG_PACKAGE_SHA="${DAS_RECOVERY_OS_PACKAGE_SHA256:-}"
-    # What a drive's marker says of the backups; only a session given a
-    # package reads them (package_preflight checks them).
+    # What a drive's marker says of the backups: a session given a package and
+    # a provision need them (check_series checks them).
     SERIES_SUBDIR="${DAS_RECOVERY_SUBDIR:-}"
     SERIES_ROOT="${DAS_RECOVERY_ROOT_SERIES:-}"
     SERIES_STATE="${DAS_RECOVERY_STATE_SERIES:-}"
@@ -1419,39 +1440,97 @@ require_attachable_serial() {
     fi
 }
 
-resolve_test_loop() {
-    local kind out backing_file backing
-    if [[ "$LABEL_EXPLICIT" != true ]]; then
-        refuse "DAS_RECOVERY_VM_TEST_LOOP needs the target's full label, not a shorthand"
-    fi
-    kind="$(stat -L -c '%F:%t' -- "$TEST_LOOP" 2>&1)" || refuse "DAS_RECOVERY_VM_TEST_LOOP=$TEST_LOOP: $kind"
+# $2, which $1 names, is a whole loop device over a regular file: LOOP_DEV is
+# then the device and LOOP_FILE that file. Refuses anything else.
+check_test_loop() {
+    local kind out backing_file
+    kind="$(stat -L -c '%F:%t' -- "$2" 2>&1)" || refuse "$1=$2: $kind"
     if [[ "$kind" != "block special file:7" ]]; then
-        refuse "DAS_RECOVERY_VM_TEST_LOOP=$TEST_LOOP is not a loop device (stat: $kind) -- the test hatch takes a loop device only"
+        refuse "$1=$2 is not a loop device (stat: $kind) -- the test hatch takes a loop device only"
     fi
-    check_path_chars "$TEST_LOOP"
-    DISK=$TEST_LOOP
-    DISK_DEV="$(readlink -f -- "$DISK")" || refuse "cannot resolve $DISK"
-    out="$(lsblk -dnr -o TYPE -- "$DISK_DEV" 2>&1)" || refuse "lsblk cannot read $DISK_DEV: $out"
+    check_path_chars "$2"
+    LOOP_DEV="$(readlink -f -- "$2")" || refuse "cannot resolve $2"
+    out="$(lsblk -dnr -o TYPE -- "$LOOP_DEV" 2>&1)" || refuse "lsblk cannot read $LOOP_DEV: $out"
     if [[ "$out" != loop ]]; then
-        refuse "$DISK_DEV is a '$out', not a whole loop device"
+        refuse "$LOOP_DEV is a '$out', not a whole loop device"
     fi
     # A loop over a real drive would be that drive under another name.
-    backing_file="$SYS_BLOCK/$(basename -- "$DISK_DEV")/loop/backing_file"
-    backing="$(head -n 1 -- "$backing_file" 2>/dev/null)" || backing=""
-    if [[ -z "$backing" ]]; then
-        refuse "$DISK_DEV has no backing file ($backing_file) -- the test hatch takes a loop over a regular file only"
+    backing_file="$SYS_BLOCK/$(basename -- "$LOOP_DEV")/loop/backing_file"
+    LOOP_FILE="$(head -n 1 -- "$backing_file" 2>/dev/null)" || LOOP_FILE=""
+    if [[ -z "$LOOP_FILE" ]]; then
+        refuse "$LOOP_DEV has no backing file ($backing_file) -- the test hatch takes a loop over a regular file only"
     fi
-    if [[ ! -f "$backing" ]]; then
-        refuse "$DISK_DEV is backed by $backing, not a regular file -- the test hatch takes a loop over a regular file only"
+    if [[ ! -f "$LOOP_FILE" ]]; then
+        refuse "$LOOP_DEV is backed by $LOOP_FILE, not a regular file -- the test hatch takes a loop over a regular file only"
     fi
-    warn "TEST HATCH (DAS_RECOVERY_VM_TEST_LOOP): lending $DISK instead of $LABEL's drive"
+}
+
+# DAS_RECOVERY_VM_TEST_LOOPS, checked whole, into LOOP_OF (label -> the loop as
+# written) -- all of it whichever drive is asked for, so that one file named
+# for two drives is refused by a session of either (bd ofv7). Two loops lead to
+# one file when they are one device, or their files are one (-ef: another name
+# of it too).
+read_test_loops() {
+    local var=DAS_RECOVERY_VM_TEST_LOOPS entries=() entry label loop other
+    local -A dev_of=() file_of=()
+    declare -gA LOOP_OF=()
+    read -rd '' -a entries <<<"$TEST_LOOPS" || :
+    for entry in "${entries[@]}"; do
+        label=${entry%%=*} loop=${entry#*=}
+        if [[ "$entry" != ?*=/* ]]; then
+            refuse "$var: '$entry' is not <label>=<loop device>"
+        fi
+        if [[ "${T_ROLE[$label]:-}" != mirror ]]; then
+            refuse "$var: '$label' is no role = \"mirror\" target's full label (mirror targets: $(mirror_labels))"
+        fi
+        if [[ -n "${LOOP_OF[$label]:-}" ]]; then
+            refuse "$var names $label twice"
+        fi
+        check_test_loop "$var: $label" "$loop"
+        for other in "${!LOOP_OF[@]}"; do
+            if [[ "$LOOP_DEV" == "${dev_of[$other]}" || "$LOOP_FILE" -ef "${file_of[$other]}" ]]; then
+                refuse "$var: $other and $label are both $LOOP_FILE ($LOOP_DEV, ${dev_of[$other]}) -- one file is never lent to two drives"
+            fi
+        done
+        LOOP_OF[$label]=$loop dev_of[$label]=$LOOP_DEV file_of[$label]=$LOOP_FILE
+    done
+}
+
+# The loop the test hatch lends for LABEL, into TEST_LOOP_NOW and the variable
+# that named it into TEST_LOOP_VAR. Refuses when it names none.
+pick_test_loop() {
+    if [[ -n "$TEST_LOOP" && -n "${DAS_RECOVERY_VM_TEST_LOOPS+set}" ]]; then
+        refuse "DAS_RECOVERY_VM_TEST_LOOP and DAS_RECOVERY_VM_TEST_LOOPS are both set -- give one"
+    fi
+    TEST_LOOP_VAR=DAS_RECOVERY_VM_TEST_LOOP TEST_LOOP_NOW=$TEST_LOOP
+    if [[ -z "$TEST_LOOP" ]]; then
+        TEST_LOOP_VAR=DAS_RECOVERY_VM_TEST_LOOPS
+    fi
+    if [[ "$LABEL_EXPLICIT" != true ]]; then
+        refuse "$TEST_LOOP_VAR needs the target's full label, not a shorthand"
+    fi
+    if [[ -z "$TEST_LOOP" ]]; then
+        read_test_loops
+        TEST_LOOP_NOW=${LOOP_OF[$LABEL]:-}
+        if [[ -z "$TEST_LOOP_NOW" ]]; then
+            refuse "DAS_RECOVERY_VM_TEST_LOOPS names no loop for $LABEL -- with the test hatch set, its real drive is never lent instead"
+        fi
+    fi
+}
+
+resolve_test_loop() {
+    pick_test_loop
+    check_test_loop "$TEST_LOOP_VAR" "$TEST_LOOP_NOW"
+    DISK=$TEST_LOOP_NOW
+    DISK_DEV=$LOOP_DEV
+    warn "TEST HATCH ($TEST_LOOP_VAR): lending $DISK instead of $LABEL's drive"
 }
 
 # Sets DISK (the by-id path) and DISK_DEV, after checking the disk is the
 # one config names: by its serial, read back from the disk itself.
 resolve_disk() {
     local serials=() matches=() out type serial
-    if [[ -n "$TEST_LOOP" ]]; then
+    if [[ "$TEST_HATCH" == true ]]; then
         resolve_test_loop
         return 0
     fi
@@ -1755,7 +1834,42 @@ is_target_label() {
 # another target's line whose time cannot be read is written back at $1, so
 # that drive's next session waits for a new record too; any other bad line
 # is dropped. 1, with SESSIONS_FAILURE set, when it cannot be written.
+#
+# Two sessions may run at once and share the file, so its read and its
+# replacement are one step under a lock (bd DAS-Backup-Manager-uk3v.12), on a
+# file beside it: the times' own file is another one after each rename. The
+# lock is opened in a subshell only, so no holder, domain or job this shell
+# starts can carry it off, and a signal's cleanup, which records the
+# session's end, waits for that subshell and never meets a lock of its own.
+# Interrupts are ignored in there: the wait is bounded, the write short. The
+# status travels in the capture: without it the write did not happen.
 record_session_time() {
+    local out lock="$SESSIONS_FILE.lock"
+    out="$(
+        trap '' INT TERM HUP
+        SESSIONS_FAILURE=""
+        if ! { exec 9<>"$lock"; } 2>/dev/null; then
+            SESSIONS_FAILURE="cannot open $lock"
+        elif ! chmod 600 -- "$lock"; then
+            # Root's alone: a lock file anyone can open is one anyone can hold.
+            SESSIONS_FAILURE="cannot make $lock root's alone (0600)"
+        elif ! flock -w "$SESSIONS_LOCK_SECS" 9; then
+            SESSIONS_FAILURE="cannot lock $lock within ${SESSIONS_LOCK_SECS}s: another session has it"
+        elif replace_session_time "$1"; then
+            printf 'status=0'
+            exit 0
+        fi
+        printf '%s\nstatus=1' "$SESSIONS_FAILURE"
+    )" || :
+    SESSIONS_FAILURE=""
+    [[ "$out" != status=0 ]] || return 0
+    SESSIONS_FAILURE=${out%$'\nstatus=1'}
+    [[ -n "$SESSIONS_FAILURE" ]] || SESSIONS_FAILURE="the update of $SESSIONS_FILE did not run"
+    return 1
+}
+
+# record_session_time's read and replace, under its lock.
+replace_session_time() {
     local lines="" line label tmp out="" n=0
     SESSIONS_FAILURE=""
     if [[ -L "$SESSIONS_FILE" ]] || [[ -e "$SESSIONS_FILE" && ! -f "$SESSIONS_FILE" ]]; then
@@ -1808,10 +1922,10 @@ record_session_time() {
 # hatch's loop file must never read, or write the session times of, the real
 # drive its label names.
 resolve_os_state() {
-    if [[ -n "${DAS_RECOVERY_OS_STATE:-}" && -z "$TEST_LOOP" ]]; then
-        refuse "DAS_RECOVERY_OS_STATE is set: it points the boot-record check at another file, and is honoured only with the test hatch DAS_RECOVERY_VM_TEST_LOOP, which lends a loop file -- the record is what keeps a real drive's backups safe from its own OS"
+    if [[ -n "${DAS_RECOVERY_OS_STATE:-}" && "$TEST_HATCH" != true ]]; then
+        refuse "DAS_RECOVERY_OS_STATE is set: it points the boot-record check at another file, and is honoured only with the test hatch (DAS_RECOVERY_VM_TEST_LOOP or _LOOPS), which lends a loop file -- the record is what keeps a real drive's backups safe from its own OS"
     fi
-    if [[ -n "$TEST_LOOP" && -z "${DAS_RECOVERY_OS_STATE:-}" ]]; then
+    if [[ "$TEST_HATCH" == true && -z "${DAS_RECOVERY_OS_STATE:-}" ]]; then
         refuse "the test hatch needs DAS_RECOVERY_OS_STATE: a session on a loop file must not read, or write the session times of, the record of the real drive its label names"
     fi
     if [[ -n "${DAS_RECOVERY_OS_STATE:-}" ]]; then
@@ -4244,7 +4358,7 @@ egress_rule_count() {
 # this process takes it out again. Refuses when it cannot be proven in place.
 egress_add() {
     local out
-    if [[ -n "$TEST_LOOP" && -n "${DAS_RECOVERY_VM_TEST_NO_EGRESS_RULE:-}" ]]; then
+    if [[ "$TEST_HATCH" == true && -n "${DAS_RECOVERY_VM_TEST_NO_EGRESS_RULE:-}" ]]; then
         warn "TEST (DAS_RECOVERY_VM_TEST_NO_EGRESS_RULE): no egress rule -- the VM's traffic follows the host's default route"
         EGRESS_RESULT="not put in place (test)"
         return 0
@@ -4981,7 +5095,8 @@ EOF
 # so @.pre-update.* holds the file as it was. Unset: nothing changes, the
 # generic x86-64 repositories provision gave the drive stay, and it boots any
 # 64-bit x86 machine. Refused, changing nothing, on a CPU without x86-64-v3
-# (its packages would not run) or without the v3 mirrorlist. PACMAN_CONF,
+# (its packages would not run) or without the v3 mirrorlist. A section header
+# is matched as pacman reads it, with blanks (a CR too) around it. PACMAN_CONF,
 # LDSO and V3_MIRRORLIST are for the test suite.
 step_repo_level() {
     printf 'level=%s\n' "$REPO_LEVEL"
@@ -4992,17 +5107,17 @@ mirrorlist=${V3_MIRRORLIST:-/etc/pacman.d/cachyos-v3-mirrorlist}
 [ -n "$level" ] || { echo "repository level: not set ([recovery_os].repo_level): the generic x86-64 repositories stay"; exit 0; }
 [ "$level" = v3 ] || { echo "repository level $level: not one this step knows -- refused"; exit 3; }
 [ -r "$conf" ] || { echo "cannot read $conf"; exit 2; }
-if grep -qx '\[cachyos-v3\]' "$conf"; then echo "repository level v3: [cachyos-v3] is already in $conf"; exit 0; fi
+if grep -q '^[[:space:]]*\[cachyos-v3\][[:space:]]*$' "$conf"; then echo "repository level v3: [cachyos-v3] is already in $conf"; exit 0; fi
 levels=$("$ldso" --help 2>/dev/null) || levels=
 case "$levels" in
     *"x86-64-v3 (supported"*) ;;
     *) echo "this CPU does not support x86-64-v3 ($ldso --help): the v3 packages would not run here -- refused"; exit 3 ;;
 esac
 [ -r "$mirrorlist" ] || { echo "$mirrorlist is missing: install cachyos-v3-mirrorlist, then run the session again -- refused"; exit 3; }
-grep -qx '\[cachyos\]' "$conf" || { echo "no [cachyos] section in $conf to put the -v3 repositories above -- refused"; exit 3; }
+grep -q '^[[:space:]]*\[cachyos\][[:space:]]*$' "$conf" || { echo "no [cachyos] section in $conf to put the -v3 repositories above -- refused"; exit 3; }
 new="$conf.repo-level.new"
 awk -v ml=/etc/pacman.d/cachyos-v3-mirrorlist '
-    /^\[cachyos\]$/ && !done {
+    /^[[:space:]]*\[cachyos\][[:space:]]*$/ && !done {
         printf "[cachyos-v3]\nInclude = %s\n\n[cachyos-core-v3]\nInclude = %s\n\n[cachyos-extra-v3]\nInclude = %s\n\n", ml, ml, ml
         done = 1
     }
@@ -5067,7 +5182,7 @@ step_packages() {
 # PKG_DIR, PKG_DISC and MARKER are for the test suite.
 package_env_lines() {
     # The file name is one plain word, the hash hex and the series plain names
-    # (package_preflight checked them).
+    # (check_series checked them).
     printf 'file=%s\nsha=%s\nseries="target_subdir=%s root_series=%s state_series=%s"\n' \
         "$(basename -- "$PACKAGE_FILE")" "$PACKAGE_SHA" "$SERIES_SUBDIR" "$SERIES_ROOT" "$SERIES_STATE"
     cat <<'EOF'
@@ -5760,6 +5875,13 @@ cmd_session_pair() {
     load_targets
     for l in "$first" "$second"; do
         resolve_label "$l"
+        # Before the lock: each drive's session checks its own loop again.
+        if [[ "$TEST_HATCH" == true ]]; then
+            if [[ -n "$TEST_LOOP" ]]; then
+                refuse "DAS_RECOVERY_VM_TEST_LOOP lends one loop, and a two-drive run would give it to both drives -- name one for each in DAS_RECOVERY_VM_TEST_LOOPS"
+            fi
+            pick_test_loop
+        fi
         labels+=("$LABEL")
     done
     if [[ "${labels[0]}" == "${labels[1]}" ]]; then
@@ -6643,10 +6765,24 @@ use_configured_package() {
     PACKAGE_CONFIGURED=true
 }
 
+# The three names a drive's marker says its backups by (load_targets reads
+# them) are there and plain: for a session that installs a package and for a
+# provision, before either holds or changes anything.
+check_series() {
+    local k v
+    for k in SUBDIR ROOT STATE; do
+        v="SERIES_$k"
+        v=${!v}
+        [[ -n "$v" ]] || refuse "btrdasd config dump-env names no $k series: $DAS_CONFIG needs exactly one source holding the root subvolume @ and its after_index state subvolume, or the drive's marker cannot say where the backups are"
+        [[ "$v" =~ ^[${ASCII_LETTERS}[:digit:]._-]+(/[${ASCII_LETTERS}[:digit:]._-]+)*$ && ! "$v" =~ (^|/)\.\.?(/|$) && ("$k" == SUBDIR || "$v" != */*) ]] ||
+            refuse "the $k series '$v' from $DAS_CONFIG is not a plain name"
+    done
+}
+
 # A session's package, before anything is taken: the file, its hash, and what
 # the drive's marker must say, checked as the installer checks it.
 package_preflight() {
-    local got k v
+    local got
     command -v xorriso >/dev/null || refuse "xorriso is not installed (package libisoburn): the package cdrom cannot be built"
     [[ "$(basename -- "$PACKAGE_FILE")" =~ ^[${ASCII_LETTERS}[:digit:]._+-]+$ ]] ||
         refuse "the package's file name '$(basename -- "$PACKAGE_FILE")' is not one word (letters, digits, . _ + -): the step scripts name it unquoted"
@@ -6656,13 +6792,7 @@ package_preflight() {
             refuse "[recovery_os].package_sha256 in $DAS_CONFIG is $PACKAGE_SHA, but the sha256 of $PACKAGE_FILE is $got"
         refuse "package sha256 is $got, not $PACKAGE_SHA"
     fi
-    for k in SUBDIR ROOT STATE; do
-        v="SERIES_$k"
-        v=${!v}
-        [[ -n "$v" ]] || refuse "btrdasd config dump-env names no $k series: $DAS_CONFIG needs exactly one source holding the root subvolume @ and its after_index state subvolume, or the drive's marker cannot say where the backups are"
-        [[ "$v" =~ ^[${ASCII_LETTERS}[:digit:]._-]+(/[${ASCII_LETTERS}[:digit:]._-]+)*$ && ! "$v" =~ (^|/)\.\.?(/|$) && ("$k" == SUBDIR || "$v" != */*) ]] ||
-            refuse "the $k series '$v' from $DAS_CONFIG is not a plain name"
-    done
+    check_series
     row package "$(basename -- "$PACKAGE_FILE"), sha256 as $([[ "$PACKAGE_CONFIGURED" == true ]] && printf 'configured' || printf 'given')"
 }
 
@@ -7190,6 +7320,9 @@ provision_preflight() {
     if [[ "$P_UNDO" != true && -z "$INSTALL_USER" ]]; then
         refuse "no account for the new OS is configured: set install_user under [recovery_os] in $DAS_CONFIG (the recovery OS's login user) -- nothing was touched"
     fi
+    # An undo writes no marker either. The installer reads the series only after the
+    # old OS is aside and partition 1 formatted (bd DAS-Backup-Manager-uk3v.11).
+    [[ "$P_UNDO" == true ]] || check_series
     resolve_label "$TARGET_ARG"
     if [[ ! "$LABEL" =~ ^[${ASCII_LETTERS}[:digit:]:_.-]+$ ]]; then
         refuse "the label '$LABEL' has characters a systemd unit name cannot carry"

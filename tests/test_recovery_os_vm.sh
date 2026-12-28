@@ -3055,6 +3055,57 @@ lacks "session time cannot be recorded: the OS never ran" "$(events)" "virsh res
 has "session time cannot be recorded: torn down while still paused" "$(events)" "virsh destroy"
 check "session time cannot be recorded: lock free" "$(lock_state)" "free"
 
+# Two sessions at once read and replace the one file (bd uk3v.12): the second
+# waits for the first, or the first puts back a file without the second's line.
+# write_time: one drive's record_session_time, in a shell of its own; it says
+# its status, why it failed, and whether that shell still has the lock file open.
+write_time() { # $1 label, $2 seconds, [$3] the wait for the lock
+    env PATH="$T/bin:$PATH" STUB="$S" REAL_FLOCK="$REAL_FLOCK" REAL_STAT="$REAL_STAT" DAS_RECOVERY_VM_TEST_ROOT="$T" \
+        DAS_RECOVERY_VM_SESSIONS_LOCK_SECS="${3:-20}" bash -c 'source "$1"
+            LABEL=$2 SESSIONS_FILE=$4 TARGET_LABELS=(system-recovery-A-2tb system-recovery-B-2tb) rc=0
+            record_session_time "$3" || rc=$?
+            printf "rc=%s why=%s open=%s\n" "$rc" "$SESSIONS_FAILURE" "$(find "/proc/$$/fd" -lname "*sessions.lock" 2>/dev/null | wc -l)"' \
+        _ "$DRIVER" "$1" "$2" "$SESSIONS" 2>&1
+}
+fixture
+# The first writer to reach its flush has read the file and not replaced it:
+# it stays there until the second has ended or has had 2 seconds to.
+cat >"$T/bin/sync" <<'STUB'
+#!/bin/bash
+if mkdir "$STUB/first_sync" 2>/dev/null; then
+    for ((i = 0; i < 40; i++)); do [[ -e "$STUB/second.done" ]] && break; sleep 0.05; done
+fi
+STUB
+write_time system-recovery-A-2tb 1111 >"$S/first.out" &
+first=$!
+for ((i = 0; i < 200; i++)); do [[ -d "$S/first_sync" ]] && break; sleep 0.05; done
+second_out="$(write_time system-recovery-B-2tb 2222)"
+: >"$S/second.done"
+wait "$first" || :
+check "two session times at once: the first written" "$(file "$S/first.out")" "rc=0 why= open=0"
+check "two session times at once: the second written" "$second_out" "rc=0 why= open=0"
+check "two session times at once: both drives' lines kept" "$(sort "$SESSIONS")" "system-recovery-A-2tb 1111
+system-recovery-B-2tb 2222"
+
+# A lock that does not come free is a time that cannot be written: said, and
+# at a session's start nothing is resumed.
+fixture
+printf 'system-recovery-B-2tb 1000\n' >"$SESSIONS"
+exec {held}>"$SESSIONS.lock"
+"$REAL_FLOCK" "$held"
+matches "session times locked by another: a failure, with why" "$(write_time system-recovery-A-2tb 1111 1 {held}>&-)" "^rc=1 why=.*sessions\.lock.* open=0$"
+DRIVER_EXTRA_ENV=(DAS_RECOVERY_VM_SESSIONS_LOCK_SECS=1)
+run_driver session A
+unset DRIVER_EXTRA_ENV
+exec {held}>&-
+check "session times locked by another: the session is refused" "$RC" "1"
+has "session times locked by another: says why" "$OUT" "cannot record the start of this session"
+lacks "session times locked by another: the OS never ran" "$(events)" "virsh resume"
+check "session times locked by another: the file untouched" "$(file "$SESSIONS")" "system-recovery-B-2tb 1000"
+run_driver session A
+check "session times free again: exit 0" "$RC" "0"
+check "session times: the lock file is its owner's alone" "$(stat -c %a "$SESSIONS.lock")" "600"
+
 fixture
 touch "$S/start_fail"
 run_driver session A
@@ -5478,7 +5529,10 @@ check "both, parallel: no egress rule left" "$(file "$S/ip.rules")" ""
 # disposition. Before the fix a Ctrl-C (or the helper's JobCancel) stopped
 # nothing in parallel mode: both drives ran to the end. Each drive's first
 # step hangs, so the signal lands after both sessions started their domain
-# and launched a step, and before either reaches its upgrade.
+# and launched a step, and before either reaches its upgrade. A drive whose
+# egress hangs writes one line to stages.log, so two lines are two drives; and
+# it can reach no upgrade, so the upgrade check below only watches the fixture:
+# that the signal stopped the drives is shown by their exit 3.
 unattended_fixture
 touch "$S/stage.egress.hangs"
 # shellcheck disable=SC2016 # expanded by run_interrupted's eval, at the signal
@@ -5573,6 +5627,47 @@ run_driver session-end A
 check "kept pair, A's holder killed, then A: ended" "$((RC == 0 || RC == 5))" "1"
 has "kept pair, A's holder killed, then A: given back" "$(events)" "virsh detach"
 
+# bd 56lh: the first drive's holder will not stop once the record was handed to
+# the other's: it keeps the lock too, so the record names it again.
+unattended_fixture
+touch "$S/stage.egress.hangs" "$S/holder_ignores_term"
+# shellcheck disable=SC2016 # expanded by run_interrupted's eval, at the signal
+BEFORE_SIG='for ((k = 0; k < 400; k++)); do [[ "$(grep -c . "$S/stages.log" 2>/dev/null)" -ge 2 ]] && break; sleep 0.05; done' \
+    run_interrupted session A B --unattended --mode parallel
+check "kept pair, A's holder will not stop: precondition, the run exits 3" "$RC" "3"
+pid_a="$(holder_pid A)"
+pid_b="$(holder_pid B)"
+printf 'shut off\n' >"$S/states"
+printf 'shut off\n' >"$S/domB/states"
+run_driver session-end A
+check "kept pair, A's holder will not stop: exit 4" "$RC" "4"
+check "kept pair, A's holder will not stop: it still runs" "$(alive "$pid_a")" "alive"
+check "kept pair, A's holder will not stop: the record names it again" "$(head -n 1 "$LOCK")" \
+    "recovery-os VM session system-recovery-A-2tb pid $pid_a"
+kill -KILL "$pid_a" "$pid_b" 2>/dev/null || :
+
+# bd 56lh: a two-drive run's epilogue passes over a kept drive whose recorded
+# holder is gone and names the one that lives. The epilogue on its own: in a
+# whole run the first holder would have to die between two of its last steps.
+fixture
+setsid env STUB="$S" REAL_FLOCK="$REAL_FLOCK" DAS_RECOVERY_VM_TEST_ROOT="$T" \
+    "$T/bin/btrdasd" recovery-os hold-disk --device "$DISK_B" </dev/null >"$S/stray.out" 2>&1 &
+stray=$!
+for ((i = 0; i < 200; i++)); do grep -q '^held ' "$S/stray.out" 2>/dev/null && break; sleep 0.05; done
+mkdir -p "$STATE"
+printf '999999999\n%s\n' "$DISK_A" >"$STATE/system-recovery-A-2tb.holder"
+printf '%s\n%s\n' "$stray" "$DISK_B" >"$STATE/system-recovery-B-2tb.holder"
+RC=0
+# shellcheck disable=SC2016 # expanded by the inner shell
+OUT="$(DAS_RECOVERY_VM_TEST_ROOT="$T" bash -c 'source "$1"
+    PAIR_DONE=true PAIR_KEPT=true PAIR_RCS=(3 3) PAIR_LABELS=(system-recovery-A-2tb system-recovery-B-2tb)
+    (exit 3) || pair_on_exit' _ "$DRIVER" 2>&1)" || RC=$?
+check "epilogue, the first holder gone: the run's status kept" "$RC" "3"
+check "epilogue, the first holder gone: the record names the one that lives" "$(head -n 1 "$LOCK")" \
+    "recovery-os VM session system-recovery-B-2tb pid $stray"
+kill -TERM "$stray" 2>/dev/null || :
+wait "$stray" 2>/dev/null || :
+
 # A live holder WITHOUT the lock open is never named for it: another job
 # holds the lock, its record says who, dead pid or not.
 fixture
@@ -5640,6 +5735,118 @@ has "...says so" "$OUT" "is not an open descriptor of"
 fixture
 DAS_RECOVERY_VM_MODE=parallel run_driver session A
 check "DAS_RECOVERY_VM_MODE without the run's lock: a usage error" "$RC" "2"
+
+echo "--- the test hatch, a loop per drive (DAS_RECOVERY_VM_TEST_LOOPS, bd ofv7)"
+# Two loop devices over two files, and the hatch's own boot record.
+LABEL_A=system-recovery-A-2tb
+LABEL_B=system-recovery-B-2tb
+loops_fixture() {
+    local n
+    unattended_fixture
+    for n in 7 8; do
+        : >"$T/dev/loop$n"
+        : >"$T/dev/loop${n}p2"
+        echo "block special file:7" >"$S/stat.loop$n"
+        echo loop >"$S/lsblk.type.loop$n"
+        mkdir -p "$T/sys/block/loop$n/loop"
+        : >"$T/drive$n.img"
+        echo "$T/drive$n.img" >"$T/sys/block/loop$n/loop/backing_file"
+    done
+    mkdir -p "$T/hatch"
+    cp "$STATE_FILE" "$T/hatch/recovery-os.json"
+    OS_STATE="$T/hatch/recovery-os.json"
+    LOOPS="$LABEL_A=$T/dev/loop7 $LABEL_B=$T/dev/loop8"
+}
+run_loops() {
+    DRIVER_EXTRA_ENV=("DAS_RECOVERY_VM_TEST_LOOPS=$LOOPS")
+    run_driver "$@"
+    unset DRIVER_EXTRA_ENV
+}
+# Refused before any drive, real or loop, is claimed or attached: $1 the case,
+# $2 what it says.
+loops_refused() {
+    check "loops, $1: refused" "$RC" "1"
+    has "loops, $1: says why" "$OUT" "$2"
+    check "loops, $1: nothing held" "$(file "$S/holder.calls")" ""
+    check "loops, $1: nothing attached" "$(file "$S/attach.log")$(file "$S/domB/attach.log")" ""
+}
+for mode in sequential parallel; do
+    loops_fixture
+    run_loops session "$LABEL_A" "$LABEL_B" --unattended --mode "$mode"
+    check "loops, both, $mode: exit 0" "$RC" "0"
+    check "loops, both, $mode: each loop claimed, no drive" "$(sort "$S/holder.calls")" "hold-disk $T/dev/loop7
+hold-disk $T/dev/loop8"
+    has "loops, both, $mode: A's VM is lent A's loop" "$(file "$S/attach.log")" "<source dev='$T/dev/loop7'/>"
+    lacks "loops, both, $mode: and not B's" "$(file "$S/attach.log")" "loop8"
+    has "loops, both, $mode: B's VM is lent B's loop" "$(file "$S/domB/attach.log")" "<source dev='$T/dev/loop8'/>"
+    lacks "loops, both, $mode: and not A's" "$(file "$S/domB/attach.log")" "loop7"
+    check "loops, both, $mode: the session times kept beside the hatch's record" \
+        "$(cut -d' ' -f1 "$T/hatch/recovery-os-vm-sessions" | sort -u | tr '\n' ' ')" "$LABEL_A $LABEL_B "
+    check "loops, both, $mode: the usual session times and history untouched" "$(file "$SESSIONS")$(file "$H")" ""
+done
+loops_fixture
+run_loops session "$LABEL_B" --dry-run
+check "loops, one drive: exit 0" "$RC" "0"
+check "loops, one drive: its own loop" "$(file "$S/holder.calls")" "hold-disk $T/dev/loop8"
+
+# One file is never lent to both drives, however it is named twice.
+loops_fixture
+LOOPS="$LABEL_A=$T/dev/loop7 $LABEL_B=$T/dev/loop7"
+run_loops session "$LABEL_A" "$LABEL_B" --unattended
+loops_refused "one loop for both drives" "one file is never lent to two drives"
+check "loops, one loop for both drives: before the lock" "$(file "$S/flock.calls")" ""
+loops_fixture
+echo "$T/drive7.img" >"$T/sys/block/loop8/loop/backing_file"
+run_loops session "$LABEL_A" "$LABEL_B" --unattended --mode parallel
+loops_refused "two loops over one file" "one file is never lent to two drives"
+loops_fixture
+ln -f "$T/drive7.img" "$T/drive8.img"
+run_loops session "$LABEL_A" "$LABEL_B" --unattended
+loops_refused "two loops over two names of one file" "one file is never lent to two drives"
+loops_fixture
+LOOPS="$LABEL_A=$T/dev/loop7 $LABEL_B=$T/dev/loop7"
+run_loops session "$LABEL_A" --dry-run
+loops_refused "one loop for both, a session of one drive" "one file is never lent to two drives"
+loops_fixture
+LOOP="$T/dev/loop7"
+run_driver session "$LABEL_A" "$LABEL_B" --unattended
+loops_refused "the one-loop form for a two-drive run" "DAS_RECOVERY_VM_TEST_LOOP lends one loop"
+LOOP=""
+
+# Anything the map does not say is refused: never the real drive instead.
+loops_fixture
+LOOPS="$LABEL_A=$T/dev/loop7"
+run_loops session "$LABEL_B" --dry-run
+loops_refused "a drive the map does not name" "names no loop for $LABEL_B"
+run_loops session "$LABEL_A" "$LABEL_B" --unattended
+loops_refused "a two-drive run, one drive not named" "names no loop for $LABEL_B"
+LOOPS=""
+run_loops session "$LABEL_A" --dry-run
+loops_refused "set and empty" "names no loop for $LABEL_A"
+LOOPS="$T/dev/loop7"
+run_loops session "$LABEL_A" --dry-run
+loops_refused "an entry without a label" "is not <label>=<loop device>"
+LOOPS="A=$T/dev/loop7"
+run_loops session "$LABEL_A" --dry-run
+loops_refused "a shorthand in the map" "'A' is no role = \"mirror\" target"
+LOOPS="$LABEL_A=$T/dev/loop7 $LABEL_A=$T/dev/loop8"
+run_loops session "$LABEL_A" --dry-run
+loops_refused "a drive named twice" "names $LABEL_A twice"
+LOOPS="$LABEL_A=$T/dev/loop7 $LABEL_B=$DISK_B"
+run_loops session "$LABEL_A" --dry-run
+loops_refused "another drive's entry is no loop" "is not a loop device"
+loops_fixture
+run_loops session A --dry-run
+loops_refused "a shorthand" "needs the target's full label"
+run_loops session A B --unattended
+loops_refused "a two-drive run by shorthand" "needs the target's full label"
+LOOP="$T/dev/loop7"
+run_loops session "$LABEL_A" --dry-run
+loops_refused "both forms set" "are both set"
+LOOP=""
+OS_STATE=""
+run_loops session "$LABEL_A" --dry-run
+loops_refused "without its own record" "the test hatch needs DAS_RECOVERY_OS_STATE"
 
 echo "--- both drives, sequential: past a 5 only on the first drive's own warnings (decision 9)"
 # The classifier, on its own: every cause both ways, and what has none.
@@ -6170,6 +6377,27 @@ check "repo-level v3, no v3 mirrorlist: pacman.conf untouched" "$(cat "$T/pacman
 run_level_script "${GENERIC/\[cachyos\]/[cachyos-local]}" ld-v3
 check "repo-level v3, no [cachyos] section: exit 3" "$RC" "3"
 has "repo-level v3, no [cachyos] section: says so" "$OUT" "no [cachyos] section"
+# pacman trims a line before it reads a section header, so CRLF line ends and
+# a trailing blank are the same header to it, and must be to this step (bd
+# 3gzs.8).
+for how in crlf blank; do
+    case "$how" in
+        crlf) conf=${GENERIC//$'\n'/$'\r\n'}$'\r' ;;
+        blank) conf=${GENERIC/\[cachyos\]/[cachyos] } ;;
+    esac
+    run_level_script "$conf" ld-v3
+    check "repo-level v3, $how: exit 0" "$RC" "0"
+    check "repo-level v3, $how: the -v3 sections above [cachyos]" \
+        "$(sed -n 's/^\[\(.*\)\][[:space:]]*$/\1/p' "$T/pacman.conf" | tr '\n' ' ')" "options cachyos-v3 cachyos-core-v3 cachyos-extra-v3 cachyos core extra "
+done
+run_level_script "${GENERIC/\[cachyos\]/$'[cachyos-v3] \nInclude = \/etc\/pacman.d\/cachyos-v3-mirrorlist\n\n[cachyos]'}" ld-v3
+check "repo-level v3, already in with a trailing blank: exit 0" "$RC" "0"
+has "repo-level v3, already in with a trailing blank: seen" "$OUT" "[cachyos-v3] is already in"
+check "repo-level v3, already in with a trailing blank: not put in twice" "$(grep -c '^\[cachyos-v3\]' "$T/pacman.conf")" "1"
+# pacman has no comment in the middle of a line (pacman.conf(5)): "# note" is
+# more architectures to it, and one more at the end counts like the first.
+run_level_script "${GENERIC/Architecture = auto/Architecture = x86_64 # note}" ld-v3
+has "repo-level v3, Architecture with a trailing note: x86_64_v3 added" "$(cat "$T/pacman.conf")" $'Architecture = x86_64 # note x86_64_v3\n'
 # The upgrade step's own log line, only when pacman ended well having done
 # nothing: pacman logs that like an attempt that failed (bd eg4j.41).
 unattended_fixture
@@ -6624,6 +6852,7 @@ echo "xorriso $*" >>"$STUB/xorriso.log"
 while (($# > 0)); do [[ "$1" != -o ]] || : >"$2"; shift; done
 EOF
     chmod +x "$T/bin/xorriso"
+    printf "DAS_RECOVERY_SUBDIR='recv'\nDAS_RECOVERY_ROOT_SERIES='root-'\nDAS_RECOVERY_STATE_SERIES='st'\n" >>"$S/dump-env"
     PROV=(provision A --iso "$ISO" --package "$PKG" --package-sha256 "$PKG_SHA" --authorized-keys "$KEYS")
     # The suite's own config.toml: the payload carries it, and the host's must
     # never be read by a test (it was, until CI's runner had none).
@@ -6640,7 +6869,6 @@ run_driver_env() {
 echo "--- session --package (bd eg4j.31): our own package, which no repository carries"
 package_fixture() {
     provision_fixture
-    printf "DAS_RECOVERY_SUBDIR='recv'\nDAS_RECOVERY_ROOT_SERIES='root-'\nDAS_RECOVERY_STATE_SERIES='st'\n" >>"$S/dump-env"
     echo "synced 20261226-0400; index current" >"$S/guest.sync-status"
     echo "st.20261226-0400" >"$S/guest.das-state"
     PSESS=(session A --unattended --package "$PKG" --package-sha256 "$PKG_SHA")
@@ -7031,6 +7259,26 @@ run_driver_env "${PROV[@]}" --dry-run
 has "provision, install_user unset: says where to set it" "$OUT" "set install_user under [recovery_os]"
 unset INSTALL_USER_CFG
 
+# The installer writes the backup series into the drive's marker, and reads
+# them only once the old OS is aside: a configuration without one is refused
+# before anything is held or booted (bd uk3v.11).
+for k in SUBDIR ROOT_SERIES STATE_SERIES; do
+    provision_fixture
+    sed -i "/^DAS_RECOVERY_$k=/d" "$S/dump-env"
+    run_driver_env "${PROV[@]}"
+    check "provision, no DAS_RECOVERY_$k: exit 1" "$RC" "1"
+    has "provision, no DAS_RECOVERY_$k: says which" "$OUT" "names no ${k%_SERIES} series"
+    lacks "provision, no DAS_RECOVERY_$k: nothing booted" "$(file "$S/virsh.calls")" "start"
+    check "provision, no DAS_RECOVERY_$k: no lock taken" "$(file "$S/flock.calls")" ""
+    check "provision, no DAS_RECOVERY_$k: nothing held" "$(file "$S/holder.calls")" ""
+    check "provision, no DAS_RECOVERY_$k: no payload built" "$(file "$S/xorriso.log")" ""
+done
+provision_fixture
+sed -i "s/^DAS_RECOVERY_SUBDIR=.*/DAS_RECOVERY_SUBDIR='..\/x'/" "$S/dump-env"
+run_driver_env "${PROV[@]}" --dry-run
+check "provision, a series that is no plain name: exit 1" "$RC" "1"
+has "provision, a series that is no plain name: says so" "$OUT" "is not a plain name"
+
 provision_fixture
 {
     printf '{"label":"system-recovery-B-2tb","start":1791860000,"end":1791863600,"mode":"single","unattended":true,"outcome":"failed","exit":7,"overridden":false,"kernel":null,"stopped_at":"upgrade"}\n'
@@ -7413,6 +7661,8 @@ has "provision dry run, a host mount: still mounted" "$(file "$S/lsblk.mounts.sd
 echo "--- provision --undo (plan 2, Task 3c)"
 provision_fixture
 run_driver_env "${PROV[@]}" --also-replace @.archive.20260301-1200
+# An undo writes no marker: it needs no series in the configuration (uk3v.11).
+sed -i '/^DAS_RECOVERY_[A-Z_]*\(SUBDIR\|SERIES\)=/d' "$S/dump-env"
 check "undo setup: the provision ran" "$RC" "0"
 has "undo setup: the provision row names its archives" "$(file "$H")" '"also_replace":["@.archive.20260301-1200"]'
 STAMP=$(jq -r 'select(.mode == "provision") | .stamp' "$H" | tail -n 1)
