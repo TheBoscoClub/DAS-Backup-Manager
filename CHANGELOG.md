@@ -191,6 +191,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **tokio 1.55.0, mio 1.2.6 and libc 0.2.192**: `indexer/Cargo.lock` only, from the minor-and-patch dependency group
+
 - **Scrub records are read by the shared `btrfs-scrub-verdict` crate** (bd `DAS-Backup-Manager-zyz6`): a public, MIT-licensed git dependency pinned by commit, in place of this project's own parser; building now needs Rust 1.99 and access to GitHub
 
 - **The first backup after more than 7 days off is a WARN, no longer FAILED** (`backup-run.sh` 4.30.0, bd `DAS-Backup-Manager-su1b.37`): when the only objection is that the last recorded run is over 7 days old, the `Retired expiry` row reads `WARN` and the run exits 0, from the timers, the command line and the GUI alike
