@@ -5904,6 +5904,30 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_dated_now_is_judged_and_one_a_second_later_is_not() {
+        let cfg = mirror_config(&[("A", "/nonexistent/a")]);
+        let mut drives = BTreeMap::new();
+        drives.insert(
+            "A".into(),
+            StoredDrive {
+                checked_epoch: 1000,
+                mount_uuid: None,
+                os: Some(os_with(Some(&days_before(TODAY, 2)), &["7.2.1"])),
+                error: None,
+            },
+        );
+        let state = Ok(Some(StoredState {
+            schema_version: STATE_SCHEMA_VERSION,
+            drives,
+        }));
+        let at = |now| judge_records(&cfg, &state, &|| host("7.2.8"), TODAY, now).remove(0);
+        assert!(matches!(at(1000).outcome, RecordOutcome::Judged { .. }));
+        assert!(
+            matches!(at(999).outcome, RecordOutcome::NotChecked { why } if why.contains("after now"))
+        );
+    }
+
+    #[test]
     fn health_reads_live_when_mounted_and_the_stored_record_otherwise() {
         let a = tempfile::tempdir().unwrap();
         full_root(&a.path().join("@"));
