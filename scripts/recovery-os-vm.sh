@@ -328,7 +328,16 @@
 #                               backed by a regular file, to lend instead of the
 #                               drive. Only with a full target label; it
 #                               replaces the drive's identity checks (serial,
-#                               filesystem UUID) and nothing else.
+#                               filesystem UUID) and nothing else. One drive
+#                               only: a two-drive run refuses it.
+#   DAS_RECOVERY_VM_TEST_LOOPS  the same for each drive by name, so a two-drive
+#                               run can be proven on two copies:
+#                               "<label>=/dev/loopN <label>=/dev/loopM" (full
+#                               labels, separated by blanks). Every entry is
+#                               checked at every use; two entries that lead to
+#                               one file are refused, and so is a drive it does
+#                               not name -- its real drive is never lent
+#                               instead. Never both forms.
 #   DAS_RECOVERY_OS_STATE       the boot record to read instead (and the session
 #                               times beside it). Only with the test hatch, and
 #                               the hatch only with it: the record is what keeps
@@ -403,6 +412,14 @@ DAS_CONFIG="${DAS_CONFIG:-/etc/das-backup/config.toml}"
 
 readonly TEST_ROOT="${DAS_RECOVERY_VM_TEST_ROOT:-}"
 readonly TEST_LOOP="${DAS_RECOVERY_VM_TEST_LOOP:-}"
+readonly TEST_LOOPS="${DAS_RECOVERY_VM_TEST_LOOPS:-}"
+# Whether this run lends loop files. The map counts even when it is empty: it
+# then names no drive, and no drive is lent -- never the real one instead.
+TEST_HATCH=false
+if [[ -n "$TEST_LOOP" || -n "${DAS_RECOVERY_VM_TEST_LOOPS+set}" ]]; then
+    TEST_HATCH=true
+fi
+readonly TEST_HATCH
 readonly POLL_SECS="${DAS_RECOVERY_VM_POLL_SECS:-5}"
 readonly MINUTE_SECS="${DAS_RECOVERY_VM_MINUTE_SECS:-60}"
 readonly GRACE_SECS="${DAS_RECOVERY_VM_GRACE_SECS:-600}"
@@ -1419,39 +1436,97 @@ require_attachable_serial() {
     fi
 }
 
-resolve_test_loop() {
-    local kind out backing_file backing
-    if [[ "$LABEL_EXPLICIT" != true ]]; then
-        refuse "DAS_RECOVERY_VM_TEST_LOOP needs the target's full label, not a shorthand"
-    fi
-    kind="$(stat -L -c '%F:%t' -- "$TEST_LOOP" 2>&1)" || refuse "DAS_RECOVERY_VM_TEST_LOOP=$TEST_LOOP: $kind"
+# $2, which $1 names, is a whole loop device over a regular file: LOOP_DEV is
+# then the device and LOOP_FILE that file. Refuses anything else.
+check_test_loop() {
+    local kind out backing_file
+    kind="$(stat -L -c '%F:%t' -- "$2" 2>&1)" || refuse "$1=$2: $kind"
     if [[ "$kind" != "block special file:7" ]]; then
-        refuse "DAS_RECOVERY_VM_TEST_LOOP=$TEST_LOOP is not a loop device (stat: $kind) -- the test hatch takes a loop device only"
+        refuse "$1=$2 is not a loop device (stat: $kind) -- the test hatch takes a loop device only"
     fi
-    check_path_chars "$TEST_LOOP"
-    DISK=$TEST_LOOP
-    DISK_DEV="$(readlink -f -- "$DISK")" || refuse "cannot resolve $DISK"
-    out="$(lsblk -dnr -o TYPE -- "$DISK_DEV" 2>&1)" || refuse "lsblk cannot read $DISK_DEV: $out"
+    check_path_chars "$2"
+    LOOP_DEV="$(readlink -f -- "$2")" || refuse "cannot resolve $2"
+    out="$(lsblk -dnr -o TYPE -- "$LOOP_DEV" 2>&1)" || refuse "lsblk cannot read $LOOP_DEV: $out"
     if [[ "$out" != loop ]]; then
-        refuse "$DISK_DEV is a '$out', not a whole loop device"
+        refuse "$LOOP_DEV is a '$out', not a whole loop device"
     fi
     # A loop over a real drive would be that drive under another name.
-    backing_file="$SYS_BLOCK/$(basename -- "$DISK_DEV")/loop/backing_file"
-    backing="$(head -n 1 -- "$backing_file" 2>/dev/null)" || backing=""
-    if [[ -z "$backing" ]]; then
-        refuse "$DISK_DEV has no backing file ($backing_file) -- the test hatch takes a loop over a regular file only"
+    backing_file="$SYS_BLOCK/$(basename -- "$LOOP_DEV")/loop/backing_file"
+    LOOP_FILE="$(head -n 1 -- "$backing_file" 2>/dev/null)" || LOOP_FILE=""
+    if [[ -z "$LOOP_FILE" ]]; then
+        refuse "$LOOP_DEV has no backing file ($backing_file) -- the test hatch takes a loop over a regular file only"
     fi
-    if [[ ! -f "$backing" ]]; then
-        refuse "$DISK_DEV is backed by $backing, not a regular file -- the test hatch takes a loop over a regular file only"
+    if [[ ! -f "$LOOP_FILE" ]]; then
+        refuse "$LOOP_DEV is backed by $LOOP_FILE, not a regular file -- the test hatch takes a loop over a regular file only"
     fi
-    warn "TEST HATCH (DAS_RECOVERY_VM_TEST_LOOP): lending $DISK instead of $LABEL's drive"
+}
+
+# DAS_RECOVERY_VM_TEST_LOOPS, checked whole, into LOOP_OF (label -> the loop as
+# written) -- all of it whichever drive is asked for, so that one file named
+# for two drives is refused by a session of either (bd ofv7). Two loops lead to
+# one file when they are one device, or their files are one (-ef: another name
+# of it too).
+read_test_loops() {
+    local var=DAS_RECOVERY_VM_TEST_LOOPS entries=() entry label loop other
+    local -A dev_of=() file_of=()
+    declare -gA LOOP_OF=()
+    read -rd '' -a entries <<<"$TEST_LOOPS" || :
+    for entry in "${entries[@]}"; do
+        label=${entry%%=*} loop=${entry#*=}
+        if [[ "$entry" != ?*=/* ]]; then
+            refuse "$var: '$entry' is not <label>=<loop device>"
+        fi
+        if [[ "${T_ROLE[$label]:-}" != mirror ]]; then
+            refuse "$var: '$label' is no role = \"mirror\" target's full label (mirror targets: $(mirror_labels))"
+        fi
+        if [[ -n "${LOOP_OF[$label]:-}" ]]; then
+            refuse "$var names $label twice"
+        fi
+        check_test_loop "$var: $label" "$loop"
+        for other in "${!LOOP_OF[@]}"; do
+            if [[ "$LOOP_DEV" == "${dev_of[$other]}" || "$LOOP_FILE" -ef "${file_of[$other]}" ]]; then
+                refuse "$var: $other and $label are both $LOOP_FILE ($LOOP_DEV, ${dev_of[$other]}) -- one file is never lent to two drives"
+            fi
+        done
+        LOOP_OF[$label]=$loop dev_of[$label]=$LOOP_DEV file_of[$label]=$LOOP_FILE
+    done
+}
+
+# The loop the test hatch lends for LABEL, into TEST_LOOP_NOW and the variable
+# that named it into TEST_LOOP_VAR. Refuses when it names none.
+pick_test_loop() {
+    if [[ -n "$TEST_LOOP" && -n "${DAS_RECOVERY_VM_TEST_LOOPS+set}" ]]; then
+        refuse "DAS_RECOVERY_VM_TEST_LOOP and DAS_RECOVERY_VM_TEST_LOOPS are both set -- give one"
+    fi
+    TEST_LOOP_VAR=DAS_RECOVERY_VM_TEST_LOOP TEST_LOOP_NOW=$TEST_LOOP
+    if [[ -z "$TEST_LOOP" ]]; then
+        TEST_LOOP_VAR=DAS_RECOVERY_VM_TEST_LOOPS
+    fi
+    if [[ "$LABEL_EXPLICIT" != true ]]; then
+        refuse "$TEST_LOOP_VAR needs the target's full label, not a shorthand"
+    fi
+    if [[ -z "$TEST_LOOP" ]]; then
+        read_test_loops
+        TEST_LOOP_NOW=${LOOP_OF[$LABEL]:-}
+        if [[ -z "$TEST_LOOP_NOW" ]]; then
+            refuse "DAS_RECOVERY_VM_TEST_LOOPS names no loop for $LABEL -- with the test hatch set, its real drive is never lent instead"
+        fi
+    fi
+}
+
+resolve_test_loop() {
+    pick_test_loop
+    check_test_loop "$TEST_LOOP_VAR" "$TEST_LOOP_NOW"
+    DISK=$TEST_LOOP_NOW
+    DISK_DEV=$LOOP_DEV
+    warn "TEST HATCH ($TEST_LOOP_VAR): lending $DISK instead of $LABEL's drive"
 }
 
 # Sets DISK (the by-id path) and DISK_DEV, after checking the disk is the
 # one config names: by its serial, read back from the disk itself.
 resolve_disk() {
     local serials=() matches=() out type serial
-    if [[ -n "$TEST_LOOP" ]]; then
+    if [[ "$TEST_HATCH" == true ]]; then
         resolve_test_loop
         return 0
     fi
@@ -1808,10 +1883,10 @@ record_session_time() {
 # hatch's loop file must never read, or write the session times of, the real
 # drive its label names.
 resolve_os_state() {
-    if [[ -n "${DAS_RECOVERY_OS_STATE:-}" && -z "$TEST_LOOP" ]]; then
-        refuse "DAS_RECOVERY_OS_STATE is set: it points the boot-record check at another file, and is honoured only with the test hatch DAS_RECOVERY_VM_TEST_LOOP, which lends a loop file -- the record is what keeps a real drive's backups safe from its own OS"
+    if [[ -n "${DAS_RECOVERY_OS_STATE:-}" && "$TEST_HATCH" != true ]]; then
+        refuse "DAS_RECOVERY_OS_STATE is set: it points the boot-record check at another file, and is honoured only with the test hatch (DAS_RECOVERY_VM_TEST_LOOP or _LOOPS), which lends a loop file -- the record is what keeps a real drive's backups safe from its own OS"
     fi
-    if [[ -n "$TEST_LOOP" && -z "${DAS_RECOVERY_OS_STATE:-}" ]]; then
+    if [[ "$TEST_HATCH" == true && -z "${DAS_RECOVERY_OS_STATE:-}" ]]; then
         refuse "the test hatch needs DAS_RECOVERY_OS_STATE: a session on a loop file must not read, or write the session times of, the record of the real drive its label names"
     fi
     if [[ -n "${DAS_RECOVERY_OS_STATE:-}" ]]; then
@@ -4244,7 +4319,7 @@ egress_rule_count() {
 # this process takes it out again. Refuses when it cannot be proven in place.
 egress_add() {
     local out
-    if [[ -n "$TEST_LOOP" && -n "${DAS_RECOVERY_VM_TEST_NO_EGRESS_RULE:-}" ]]; then
+    if [[ "$TEST_HATCH" == true && -n "${DAS_RECOVERY_VM_TEST_NO_EGRESS_RULE:-}" ]]; then
         warn "TEST (DAS_RECOVERY_VM_TEST_NO_EGRESS_RULE): no egress rule -- the VM's traffic follows the host's default route"
         EGRESS_RESULT="not put in place (test)"
         return 0
@@ -5760,6 +5835,13 @@ cmd_session_pair() {
     load_targets
     for l in "$first" "$second"; do
         resolve_label "$l"
+        # Before the lock: each drive's session checks its own loop again.
+        if [[ "$TEST_HATCH" == true ]]; then
+            if [[ -n "$TEST_LOOP" ]]; then
+                refuse "DAS_RECOVERY_VM_TEST_LOOP lends one loop, and a two-drive run would give it to both drives -- name one for each in DAS_RECOVERY_VM_TEST_LOOPS"
+            fi
+            pick_test_loop
+        fi
         labels+=("$LABEL")
     done
     if [[ "${labels[0]}" == "${labels[1]}" ]]; then

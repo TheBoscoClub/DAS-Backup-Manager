@@ -5682,6 +5682,123 @@ fixture
 DAS_RECOVERY_VM_MODE=parallel run_driver session A
 check "DAS_RECOVERY_VM_MODE without the run's lock: a usage error" "$RC" "2"
 
+echo "--- the test hatch, a loop per drive (DAS_RECOVERY_VM_TEST_LOOPS, bd ofv7)"
+# Two loop devices over two files, and the hatch's own boot record.
+LABEL_A=system-recovery-A-2tb
+LABEL_B=system-recovery-B-2tb
+loops_fixture() {
+    local n
+    unattended_fixture
+    for n in 7 8; do
+        : >"$T/dev/loop$n"
+        : >"$T/dev/loop${n}p2"
+        echo "block special file:7" >"$S/stat.loop$n"
+        echo loop >"$S/lsblk.type.loop$n"
+        mkdir -p "$T/sys/block/loop$n/loop"
+        : >"$T/drive$n.img"
+        echo "$T/drive$n.img" >"$T/sys/block/loop$n/loop/backing_file"
+    done
+    mkdir -p "$T/hatch"
+    cp "$STATE_FILE" "$T/hatch/recovery-os.json"
+    OS_STATE="$T/hatch/recovery-os.json"
+    LOOPS="$LABEL_A=$T/dev/loop7 $LABEL_B=$T/dev/loop8"
+}
+run_loops() {
+    DRIVER_EXTRA_ENV=("DAS_RECOVERY_VM_TEST_LOOPS=$LOOPS")
+    run_driver "$@"
+    unset DRIVER_EXTRA_ENV
+}
+# Refused before any drive, real or loop, is claimed or attached: $1 the case,
+# $2 what it says.
+loops_refused() {
+    check "loops, $1: refused" "$RC" "1"
+    has "loops, $1: says why" "$OUT" "$2"
+    check "loops, $1: nothing held" "$(file "$S/holder.calls")" ""
+    check "loops, $1: nothing attached" "$(file "$S/attach.log")$(file "$S/domB/attach.log")" ""
+}
+for mode in sequential parallel; do
+    loops_fixture
+    run_loops session "$LABEL_A" "$LABEL_B" --unattended --mode "$mode"
+    check "loops, both, $mode: exit 0" "$RC" "0"
+    check "loops, both, $mode: each loop claimed, no drive" "$(sort "$S/holder.calls")" "hold-disk $T/dev/loop7
+hold-disk $T/dev/loop8"
+    has "loops, both, $mode: A's VM is lent A's loop" "$(file "$S/attach.log")" "<source dev='$T/dev/loop7'/>"
+    lacks "loops, both, $mode: and not B's" "$(file "$S/attach.log")" "loop8"
+    has "loops, both, $mode: B's VM is lent B's loop" "$(file "$S/domB/attach.log")" "<source dev='$T/dev/loop8'/>"
+    lacks "loops, both, $mode: and not A's" "$(file "$S/domB/attach.log")" "loop7"
+    # Sequential only: two parallel sessions rewrite this file with no lock
+    # between them, and one drive's line can be lost (a known defect of the
+    # driver, not of the hatch).
+    if [[ "$mode" == sequential ]]; then
+        check "loops, both, $mode: the session times kept beside the hatch's record" \
+            "$(cut -d' ' -f1 "$T/hatch/recovery-os-vm-sessions" | sort -u | tr '\n' ' ')" "$LABEL_A $LABEL_B "
+    fi
+    check "loops, both, $mode: the usual session times and history untouched" "$(file "$SESSIONS")$(file "$H")" ""
+done
+loops_fixture
+run_loops session "$LABEL_B" --dry-run
+check "loops, one drive: exit 0" "$RC" "0"
+check "loops, one drive: its own loop" "$(file "$S/holder.calls")" "hold-disk $T/dev/loop8"
+
+# One file is never lent to both drives, however it is named twice.
+loops_fixture
+LOOPS="$LABEL_A=$T/dev/loop7 $LABEL_B=$T/dev/loop7"
+run_loops session "$LABEL_A" "$LABEL_B" --unattended
+loops_refused "one loop for both drives" "one file is never lent to two drives"
+check "loops, one loop for both drives: before the lock" "$(file "$S/flock.calls")" ""
+loops_fixture
+echo "$T/drive7.img" >"$T/sys/block/loop8/loop/backing_file"
+run_loops session "$LABEL_A" "$LABEL_B" --unattended --mode parallel
+loops_refused "two loops over one file" "one file is never lent to two drives"
+loops_fixture
+ln -f "$T/drive7.img" "$T/drive8.img"
+run_loops session "$LABEL_A" "$LABEL_B" --unattended
+loops_refused "two loops over two names of one file" "one file is never lent to two drives"
+loops_fixture
+LOOPS="$LABEL_A=$T/dev/loop7 $LABEL_B=$T/dev/loop7"
+run_loops session "$LABEL_A" --dry-run
+loops_refused "one loop for both, a session of one drive" "one file is never lent to two drives"
+loops_fixture
+LOOP="$T/dev/loop7"
+run_driver session "$LABEL_A" "$LABEL_B" --unattended
+loops_refused "the one-loop form for a two-drive run" "DAS_RECOVERY_VM_TEST_LOOP lends one loop"
+LOOP=""
+
+# Anything the map does not say is refused: never the real drive instead.
+loops_fixture
+LOOPS="$LABEL_A=$T/dev/loop7"
+run_loops session "$LABEL_B" --dry-run
+loops_refused "a drive the map does not name" "names no loop for $LABEL_B"
+run_loops session "$LABEL_A" "$LABEL_B" --unattended
+loops_refused "a two-drive run, one drive not named" "names no loop for $LABEL_B"
+LOOPS=""
+run_loops session "$LABEL_A" --dry-run
+loops_refused "set and empty" "names no loop for $LABEL_A"
+LOOPS="$T/dev/loop7"
+run_loops session "$LABEL_A" --dry-run
+loops_refused "an entry without a label" "is not <label>=<loop device>"
+LOOPS="A=$T/dev/loop7"
+run_loops session "$LABEL_A" --dry-run
+loops_refused "a shorthand in the map" "'A' is no role = \"mirror\" target"
+LOOPS="$LABEL_A=$T/dev/loop7 $LABEL_A=$T/dev/loop8"
+run_loops session "$LABEL_A" --dry-run
+loops_refused "a drive named twice" "names $LABEL_A twice"
+LOOPS="$LABEL_A=$T/dev/loop7 $LABEL_B=$DISK_B"
+run_loops session "$LABEL_A" --dry-run
+loops_refused "another drive's entry is no loop" "is not a loop device"
+loops_fixture
+run_loops session A --dry-run
+loops_refused "a shorthand" "needs the target's full label"
+run_loops session A B --unattended
+loops_refused "a two-drive run by shorthand" "needs the target's full label"
+LOOP="$T/dev/loop7"
+run_loops session "$LABEL_A" --dry-run
+loops_refused "both forms set" "are both set"
+LOOP=""
+OS_STATE=""
+run_loops session "$LABEL_A" --dry-run
+loops_refused "without its own record" "the test hatch needs DAS_RECOVERY_OS_STATE"
+
 echo "--- both drives, sequential: past a 5 only on the first drive's own warnings (decision 9)"
 # The classifier, on its own: every cause both ways, and what has none.
 judge() {
