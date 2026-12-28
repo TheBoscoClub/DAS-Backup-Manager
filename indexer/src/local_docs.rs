@@ -25,7 +25,11 @@
 //! [`render_filesystem`]. With `target=<label>` in place of `volume=`, it
 //! holds a backup target's: read only while the target is mounted at its
 //! configured mount point with its configured UUID, never mounted for it, and
-//! the block is kept as it stands while it is not.
+//! the block is kept as it stands while it is not. A fourth,
+//! `btrdasd:devices` (no attributes), is one table of the disks of every
+//! configured source volume and target (bd DAS-Backup-Manager-riwa.3): see
+//! [`render_devices`]. It is kept as it stands while any target is not
+//! mounted.
 //!
 //! Fails closed: a file whose markers do not pair (an open with no close, an
 //! open inside another, a close with no open), name an unknown attribute or
@@ -41,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::btrbk_conf::{resolve_snapshot_names, source_subdir, source_targets};
-use crate::config::{Config, Target};
+use crate::config::{Config, Target, TargetRole};
 use crate::fsutil::CommandRunner;
 
 /// Every block marker opens with this; the word after it is the block's kind.
@@ -60,6 +64,8 @@ enum Kind {
     Table,
     /// A volume's devices, profiles and usage (bd DAS-Backup-Manager-riwa.2).
     Filesystem,
+    /// The disks of every configured filesystem (bd DAS-Backup-Manager-riwa.3).
+    Devices,
 }
 
 impl Kind {
@@ -68,6 +74,7 @@ impl Kind {
             "subvolumes" => Some(Kind::List),
             "subvolume-table" => Some(Kind::Table),
             "filesystem" => Some(Kind::Filesystem),
+            "devices" => Some(Kind::Devices),
             _ => None,
         }
     }
@@ -76,6 +83,7 @@ impl Kind {
             Kind::List => "subvolumes",
             Kind::Table => "subvolume-table",
             Kind::Filesystem => "filesystem",
+            Kind::Devices => "devices",
         }
     }
     /// The attributes it takes, the required one first (a filesystem block
@@ -85,6 +93,7 @@ impl Kind {
             Kind::List => &["source", "under"],
             Kind::Table => &["volume", "under", "level"],
             Kind::Filesystem => &["volume", "target"],
+            Kind::Devices => &[],
         }
     }
     fn close(self) -> String {
@@ -301,7 +310,9 @@ fn marker(line: &str) -> Result<(Kind, BTreeMap<String, String>), String> {
     let mut words = inner.split_whitespace();
     let first = words.next().unwrap_or_default();
     let kind = Kind::from_word(first).ok_or_else(|| {
-        format!("{line:?}: {first:?} is not a block (subvolumes, subvolume-table, filesystem)")
+        format!(
+            "{line:?}: {first:?} is not a block (subvolumes, subvolume-table, filesystem, devices)"
+        )
     })?;
     let allowed = kind.attributes();
     let mut attrs = BTreeMap::new();
@@ -312,21 +323,24 @@ fn marker(line: &str) -> Result<(Kind, BTreeMap<String, String>), String> {
             .ok_or_else(|| format!("{line:?}: {word:?} is not key=value"))?;
         if !allowed.contains(&k) {
             let names: Vec<String> = allowed.iter().map(|a| format!("{a}=")).collect();
-            return Err(format!(
-                "{line:?}: {k:?} is not an attribute ({})",
+            let takes = if names.is_empty() {
+                "it takes none".to_string()
+            } else {
                 names.join(", ")
-            ));
+            };
+            return Err(format!("{line:?}: {k:?} is not an attribute ({takes})"));
         }
         if attrs.insert(k.to_string(), v.to_string()).is_some() {
             return Err(format!("{line:?}: {k:?} given twice"));
         }
     }
-    let required = allowed[0];
     if kind == Kind::Filesystem {
         if attrs.contains_key("volume") == attrs.contains_key("target") {
             return Err(format!("{line:?}: name one of volume= or target="));
         }
-    } else if !attrs.contains_key(required) {
+    } else if let Some(required) = allowed.first()
+        && !attrs.contains_key(*required)
+    {
         return Err(format!("{line:?}: no {required}= named"));
     }
     Ok((kind, attrs))
@@ -354,6 +368,7 @@ fn fill(
             render_table(config, &attrs["volume"], under, top, &probe.mounts()?)
         }
         Kind::Filesystem => render_filesystem(config, &attrs["volume"], probe),
+        Kind::Devices => return render_devices(config, probe),
     }
     .map(Some)
 }
@@ -361,6 +376,21 @@ fn fill(
 /// What a never-read target block says.
 fn not_read(label: &str) -> String {
     format!("[FILL IN: filesystem of target {label}, not read yet]\n")
+}
+
+/// A target's `mount_uuid`, and whether that filesystem is mounted at its
+/// mount point now; an error when it cannot be told or something else is there.
+fn target_state<'t>(target: &'t Target, probe: &Probe) -> Result<(&'t str, bool), String> {
+    let label = &target.label;
+    let uuid = target
+        .mount_uuid
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| {
+            format!("target {label:?} has no mount_uuid, so its filesystem cannot be checked")
+        })?;
+    let mounted = (probe.target)(target).map_err(|e| format!("target {label:?}: {e}"))?;
+    Ok((uuid, mounted))
 }
 
 /// A backup target's filesystem block (bd DAS-Backup-Manager-riwa.2): read
@@ -373,14 +403,8 @@ fn render_target(config: &Config, label: &str, probe: &Probe) -> Result<Option<S
         .iter()
         .find(|t| t.label == label)
         .ok_or_else(|| format!("the configuration has no target labelled {label:?}"))?;
-    let uuid = target
-        .mount_uuid
-        .as_deref()
-        .filter(|u| !u.is_empty())
-        .ok_or_else(|| {
-            format!("target {label:?} has no mount_uuid, so its filesystem cannot be checked")
-        })?;
-    if !(probe.target)(target).map_err(|e| format!("target {label:?}: {e}"))? {
+    let (uuid, mounted) = target_state(target, probe)?;
+    if !mounted {
         probe.notes.borrow_mut().insert(format!(
             "target {label:?} is not mounted: its filesystem blocks are left as they were"
         ));
@@ -468,9 +492,9 @@ fn refreshed_text(
             fence = t.chars().next();
         } else if t.starts_with(PREFIX) {
             let (kind, attrs) = marker(t).map_err(|e| format!("line {n}: {e}"))?;
-            if !targets && attrs.contains_key("target") {
+            if !targets && (attrs.contains_key("target") || kind == Kind::Devices) {
                 return Err(format!(
-                    "line {n}: a template cannot hold a target= block; put it in a document of your own"
+                    "line {n}: a template cannot hold a target= or devices block; put it in a document of your own"
                 ));
             }
             let body = fill(config, kind, &attrs, probe).map_err(|e| format!("line {n}: {e}"))?;
@@ -479,7 +503,10 @@ fn refreshed_text(
             let body = match body {
                 Some(new) => Body::New(ended(new)),
                 None => Body::Keep {
-                    blank: ended(not_read(&attrs["target"])),
+                    blank: ended(match attrs.get("target") {
+                        Some(label) => not_read(label),
+                        None => "[FILL IN: device inventory, not read yet]\n".into(),
+                    }),
                 },
             };
             block = Some((n, kind, body, String::new()));
@@ -650,9 +677,14 @@ fn render_filesystem(config: &Config, volume: &str, probe: &Probe) -> Result<Str
     describe_filesystem(volume, uuid, probe)
 }
 
-/// The devices, label and usage of the filesystem mounted at `volume`, which
-/// must be `uuid`.
-fn describe_filesystem(volume: &str, uuid: &str, probe: &Probe) -> Result<String, String> {
+/// The label, UUID and devices of the filesystem mounted at `volume`, which
+/// must be `uuid`: one `btrfs filesystem show` of that path, which scans
+/// nothing.
+fn read_filesystem(
+    volume: &str,
+    uuid: &str,
+    probe: &Probe,
+) -> Result<(Option<String>, String, Vec<ShowDevice>), String> {
     let show = probe.output(&["btrfs", "filesystem", "show", "--raw", volume])?;
     let (label, found, devices) = parse_show(&show)?;
     if !found.eq_ignore_ascii_case(uuid) {
@@ -660,28 +692,138 @@ fn describe_filesystem(volume: &str, uuid: &str, probe: &Probe) -> Result<String
             "{volume} is filesystem {found}, but the configuration names {uuid}"
         ));
     }
+    Ok((label, found, devices))
+}
+
+/// What `lsblk` says of every block device.
+struct Disks(Vec<BTreeMap<String, String>>);
+
+/// One device's disk, as table cells; `unknown` for what was not read.
+struct Disk {
+    serial: String,
+    model: String,
+    partition: bool,
+}
+
+impl Disks {
+    fn read(probe: &Probe) -> Result<Self, String> {
+        parse_pairs("lsblk", &probe.output(LSBLK)?).map(Disks)
+    }
+
+    /// The disk behind `path`: a partition takes its disk's serial and model.
+    fn of(&self, path: &str) -> Disk {
+        let row = |path: &str| {
+            self.0
+                .iter()
+                .find(|b| b.get("PATH").is_some_and(|p| p == path))
+        };
+        let field = |b: Option<&BTreeMap<String, String>>, k: &str| {
+            b.and_then(|b| b.get(k))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let own = row(path);
+        let disk = field(own, "PKNAME").and_then(|k| row(&format!("/dev/{k}")));
+        let either = |k: &str| field(own, k).or_else(|| field(disk, k));
+        Disk {
+            serial: either("SERIAL").map_or("unknown".into(), |s| format!("`{}`", cell(&s))),
+            model: cell(&either("MODEL").unwrap_or_else(|| "unknown".into())),
+            partition: disk.is_some(),
+        }
+    }
+}
+
+/// The device inventory (bd DAS-Backup-Manager-riwa.3): one row per device of
+/// every filesystem the configuration names, source volumes first (a
+/// filesystem once, however many sources are on it), then targets. Read only
+/// while every target is mounted: otherwise `None`, the block is kept, so a
+/// refresh never replaces a read row with an unread one.
+fn render_devices(config: &Config, probe: &Probe) -> Result<Option<String>, String> {
+    // (uuid, where to read it, source labels)
+    let mut volumes: Vec<(&str, &str, Vec<&str>)> = Vec::new();
+    for src in &config.sources {
+        let uuid = src.device.strip_prefix("UUID=").ok_or_else(|| {
+            format!(
+                "source {:?}: device {:?} is not UUID=…, so the filesystem cannot be checked",
+                src.label, src.device
+            )
+        })?;
+        match volumes.iter_mut().find(|v| v.0 == uuid) {
+            Some(v) => v.2.push(&src.label),
+            None => volumes.push((uuid, &src.volume, vec![&src.label])),
+        }
+    }
+    let mut targets = Vec::new();
+    let mut absent = Vec::new();
+    for target in &config.targets {
+        let (uuid, mounted) = target_state(target, probe)?;
+        if !mounted {
+            absent.push(format!("{:?}", target.label));
+        }
+        let role = match target.role {
+            TargetRole::Primary => "primary",
+            TargetRole::Mirror => "mirror",
+        };
+        let used = format!("target {} ({role})", target.label);
+        targets.push((uuid, target.mount.as_str(), used));
+    }
+    if volumes.is_empty() && targets.is_empty() {
+        return Err("the configuration names no filesystem".into());
+    }
+    if !absent.is_empty() {
+        probe.notes.borrow_mut().insert(format!(
+            "target {} is not mounted: devices blocks are left as they were",
+            absent.join(", ")
+        ));
+        return Ok(None);
+    }
+    let all = volumes
+        .into_iter()
+        .map(|(uuid, at, labels)| {
+            let s = if labels.len() == 1 { "" } else { "s" };
+            (uuid, at, format!("source{s} {}", labels.join(", ")))
+        })
+        .chain(targets);
+    let mut out = String::from(
+        "| Filesystem | Used by | devid | Disk serial | Model | Size |\n\
+         | --- | --- | --- | --- | --- | --- |\n",
+    );
+    for (uuid, at, used) in all {
+        let (label, found, devices) = read_filesystem(at, uuid, probe)?;
+        let disks = Disks::read(probe)?;
+        let name = label.map_or(String::new(), |l| format!("`{}` ", cell(&l)));
+        for d in &devices {
+            let disk = disks.of(&d.path);
+            out.push_str(&format!(
+                "| {name}`{found}` | {} | {} | {} | {} | {} |\n",
+                cell(&used),
+                d.devid,
+                disk.serial,
+                disk.model,
+                d.figure(d.size)
+            ));
+        }
+    }
+    out.push_str(
+        "\nSize is each device's size as btrfs has it (a partition's own, not its disk's), in \
+         GiB (2^30 bytes) rounded to the nearest whole GiB. Read while every target was mounted; left unchanged while one is not.\n",
+    );
+    Ok(Some(out))
+}
+
+/// The devices, label and usage of the filesystem mounted at `volume`, which
+/// must be `uuid`.
+fn describe_filesystem(volume: &str, uuid: &str, probe: &Probe) -> Result<String, String> {
+    let (label, found, devices) = read_filesystem(volume, uuid, probe)?;
     let df = probe.output(&["btrfs", "filesystem", "df", "-b", volume])?;
-    let blocks = parse_pairs("lsblk", &probe.output(LSBLK)?)?;
-    let row = |path: &str| {
-        blocks
-            .iter()
-            .find(|b| b.get("PATH").is_some_and(|p| p == path))
-    };
-    let field = |b: Option<&BTreeMap<String, String>>, k: &str| {
-        b.and_then(|b| b.get(k))
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    };
+    let disks = Disks::read(probe)?;
     let mut out = String::from(
         "| devid | Disk serial | Model | Device now | Size | Allocated |\n\
          | --- | --- | --- | --- | --- | --- |\n",
     );
     for d in &devices {
-        let own = row(&d.path);
-        let disk = field(own, "PKNAME").and_then(|k| row(&format!("/dev/{k}")));
-        let serial = field(own, "SERIAL").or_else(|| field(disk, "SERIAL"));
-        let model = field(own, "MODEL").or_else(|| field(disk, "MODEL"));
-        let now = if disk.is_some() {
+        let disk = disks.of(&d.path);
+        let now = if disk.partition {
             format!("{} (a partition)", d.path)
         } else {
             d.path.clone()
@@ -689,8 +831,8 @@ fn describe_filesystem(volume: &str, uuid: &str, probe: &Probe) -> Result<String
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} |\n",
             d.devid,
-            serial.map_or("unknown".into(), |s| format!("`{}`", cell(&s))),
-            cell(&model.unwrap_or_else(|| "unknown".into())),
+            disk.serial,
+            disk.model,
             cell(&now),
             d.figure(d.size),
             d.figure(d.used)
@@ -1593,6 +1735,109 @@ Sizes in GiB (2^30 bytes), rounded to the nearest whole GiB, so the text changes
         }
 
         let err = refreshed_template(&target_config(), &target_doc(""), &unmounted()).unwrap_err();
+        assert!(err.contains("template"), "{err}");
+    }
+
+    const DEVICES: &str = "<!-- btrdasd:devices -->\n<!-- /btrdasd:devices -->\n";
+
+    /// [`target_config`] with one source volume and one target, `big`.
+    fn devices_config() -> Config {
+        let mut c = target_config();
+        c.sources.truncate(2);
+        c.targets.truncate(1);
+        c
+    }
+
+    /// Answers for the source volume and for the mounted target.
+    fn devices_probe() -> Probe<'static> {
+        let vol = fs_probe(UUID);
+        Probe::new(move |argv: &[&str]| match argv {
+            ["btrfs", "filesystem", "show", "--raw", "/mnt/big"] => Ok(format!(
+                "Label: none  uuid: {TARGET_UUID}\n\tTotal devices 1 FS bytes used 1\n\
+                 \tdevid    1 size 1099511627776 used 0 path /dev/sdy\n"
+            )),
+            a if a == LSBLK => Ok(format!(
+                "{}PATH=\"/dev/sdy\" SERIAL=\"SERIAL02\" PKNAME=\"\" MODEL=\"Disk Model C\"\n",
+                vol.output(a)?
+            )),
+            a => vol.output(a),
+        })
+        .with_target_check(|_| Ok(true))
+    }
+
+    #[test]
+    fn a_devices_block_lists_each_configured_filesystem_once() {
+        let out = refreshed(&devices_config(), DEVICES, &devices_probe())
+            .unwrap()
+            .unwrap();
+        let expected = format!(
+            "<!-- btrdasd:devices -->\n\
+             | Filesystem | Used by | devid | Disk serial | Model | Size |\n\
+             | --- | --- | --- | --- | --- | --- |\n\
+             | `pool` `{UUID}` | sources base, bulk | 1 | `SERIAL01` | Disk Model A | 1,000 GiB |\n\
+             | `pool` `{UUID}` | sources base, bulk | 2 | `NVMESERIAL01` | NVMe Model B | 1,024 GiB |\n\
+             | `{TARGET_UUID}` | target big (primary) | 1 | `SERIAL02` | Disk Model C | 1,024 GiB |\n\
+             \n\
+             Size is each device's size as btrfs has it (a partition's own, not its disk's), in GiB (2^30 bytes) rounded to the nearest whole GiB. \
+             Read while every target was mounted; left unchanged while one is not.\n\
+             <!-- /btrdasd:devices -->\n"
+        );
+        assert_eq!(out, expected);
+        assert_eq!(
+            refreshed(&devices_config(), &out, &devices_probe()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_devices_block_is_kept_while_any_target_is_not_mounted() {
+        let text = "<!-- btrdasd:devices -->\nlast read\n<!-- /btrdasd:devices -->\n";
+        let probe = unmounted();
+        assert_eq!(refreshed(&devices_config(), text, &probe).unwrap(), None);
+        assert!(probe.notes()[0].contains("\"big\""), "{:?}", probe.notes());
+        let out = refreshed(&devices_config(), DEVICES, &unmounted())
+            .unwrap()
+            .unwrap();
+        assert!(
+            out.contains("[FILL IN: device inventory, not read yet]"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_devices_block_that_cannot_be_vouched_for_is_refused() {
+        let refused = |c: &Config, probe: Probe| refreshed(c, DEVICES, &probe).unwrap_err();
+        // Another filesystem at a source volume.
+        let err = refused(
+            &devices_config(),
+            fs_probe("5eed0009-0000-4000-8000-000000000009").with_target_check(|_| Ok(true)),
+        );
+        assert!(err.contains("5eed0009"), "{err}");
+        // Something else at a target's mount point.
+        let err = refused(
+            &devices_config(),
+            no_mounts().with_target_check(|_| Err("other filesystem".into())),
+        );
+        assert!(
+            err.contains("\"big\"") && err.contains("other filesystem"),
+            "{err}"
+        );
+        // A target that cannot be identified.
+        let mut c = devices_config();
+        c.targets[0].mount_uuid = None;
+        assert!(refused(&c, unmounted()).contains("mount_uuid"));
+        // Sources alone are filesystems to list.
+        let mut c = devices_config();
+        c.targets.clear();
+        let out = refreshed(&c, DEVICES, &devices_probe()).unwrap().unwrap();
+        assert!(out.contains("sources base, bulk"), "{out}");
+        // Nothing configured, and an attribute it does not take.
+        assert!(refused(&Config::default(), unmounted()).contains("no filesystem"));
+        let text = "<!-- btrdasd:devices volume=/srv/vol -->\n<!-- /btrdasd:devices -->\n";
+        let err = refreshed(&devices_config(), text, &unmounted()).unwrap_err();
+        assert!(err.contains("takes none"), "{err}");
+        // A rendered template would put its own body over the last reading.
+        let err = refreshed_template(&devices_config(), DEVICES, &unmounted()).unwrap_err();
         assert!(err.contains("template"), "{err}");
     }
 

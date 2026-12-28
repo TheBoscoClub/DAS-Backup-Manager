@@ -802,7 +802,10 @@ enum DocsAction {
     /// usage in whole GiB (btrfs filesystem show/df, lsblk; needs root). With
     /// `target=<label>` in place of `volume=`, it holds a backup target's: read
     /// only while that target is already mounted with its configured UUID (this
-    /// command never mounts one), and left as it was while it is not. The
+    /// command never mounts one), and left as it was while it is not. A device
+    /// inventory (`btrdasd:devices`) lists the disks of every configured source
+    /// volume and target, and is left as it was while any target is not
+    /// mounted. The
     /// installed guide templates (--templates) are rendered into the directory
     /// first: each `{{name}}` is filled from config.toml or a read-only probe,
     /// and one nothing supplies becomes the blank `[FILL IN: name]`. Exit 0: done (or, with --check, all current); 1: --check

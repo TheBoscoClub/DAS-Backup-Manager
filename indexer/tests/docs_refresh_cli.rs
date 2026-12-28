@@ -76,4 +76,29 @@ enabled = false
     assert_eq!(std::fs::read_to_string(&doc).unwrap(), FRESH);
 
     assert_eq!(refresh(p, true), (Some(0), line("current     ")));
+
+    // A device inventory while its target is not mounted: nothing is read, the
+    // command says so and a never-read block says so.
+    let config = std::fs::read_to_string(p.join("config.toml")).unwrap();
+    let mount = format!(
+        "mount_uuid = \"5eed0002-0000-4000-8000-000000000002\"\nmount = \"{}\"",
+        p.join("mnt").display()
+    );
+    std::fs::write(
+        p.join("config.toml"),
+        config.replace("mount = \"/mnt/t\"", &mount),
+    )
+    .unwrap();
+    std::fs::write(
+        &doc,
+        "<!-- btrdasd:devices -->\n<!-- /btrdasd:devices -->\n",
+    )
+    .unwrap();
+    let note = "not read     target \"t\" is not mounted: devices blocks are left as they were\n";
+    assert_eq!(refresh(p, false), (Some(0), line("updated     ") + note));
+    assert!(
+        std::fs::read_to_string(&doc)
+            .unwrap()
+            .contains("[FILL IN: device inventory, not read yet]")
+    );
 }
