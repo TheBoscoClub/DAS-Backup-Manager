@@ -2955,6 +2955,20 @@ mod recovery_os_report_tests {
     }
 
     #[test]
+    fn any_one_kind_of_recovery_os_item_is_an_item() {
+        assert!(!ran().has_recovery_os_item());
+        for finding in [
+            judged("recov-a", None),
+            judged("recov-a", Some("old")),
+            not_checked("recov-a", "why"),
+        ] {
+            let mut r = ran();
+            r.set_recovery_os(vec![finding]);
+            assert!(r.has_recovery_os_item(), "{r:?}");
+        }
+    }
+
+    #[test]
     fn no_mirror_target_means_no_recovery_os_text_at_all() {
         let mut r = ran();
         r.set_recovery_os(Vec::new());
@@ -3067,6 +3081,29 @@ The old -c CLASS and -n CDATA options were removed, use ionice\n";
             f.detail
         );
         assert!(f.detail.contains("fail"), "{}", f.detail);
+    }
+
+    #[test]
+    fn help_dropping_one_option_is_a_finding_naming_only_that_one() {
+        for (gone, kept) in [("-c CLASS", "-n"), ("-n CDATA", "-c")] {
+            let help = HELP_V73.replace(gone, "--nothing");
+            let r = crate::fsutil::testing::Scripted::new(&[
+                (START_HELP, 0, &help),
+                ("btrfs --version", 0, "btrfs-progs v9.0\n"),
+            ]);
+            let f = scrub_tool_check(&r).unwrap_or_else(|| panic!("{gone} gone, {kept} kept"));
+            let named = format!("no longer lists {};", &gone[..2]);
+            assert!(f.detail.contains(&named), "{}", f.detail);
+        }
+    }
+
+    #[test]
+    fn what_a_failed_version_probe_printed_is_not_the_version() {
+        let r = crate::fsutil::testing::Scripted::new(&[
+            (START_HELP, 0, HELP_DROPPED),
+            ("btrfs --version", 1, "btrfs-progs v9.0\n"),
+        ]);
+        assert_eq!(scrub_tool_check(&r).expect("a finding").version, "unknown");
     }
 
     #[test]
