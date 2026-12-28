@@ -2942,6 +2942,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_drive_named_only_by_a_dead_holder_s_record_has_no_session() {
+        // Both sessions kept, the recorded one's holder killed: the lock's
+        // reader says so, and only the drive whose holder lives is a session
+        // to end (bd 56lh).
+        let cfg = two_mirrors_and_a_primary();
+        let b_holder = "holder pid 104576 (das-recovery-os-holder-system-recovery-B-2tb.scope)";
+        let reads = Scripted {
+            lock: Some(
+                "an unknown holder (the last recorded holder, recovery-os VM session system-recovery-A-2tb pid 104573, is no longer running)".into(),
+            ),
+            holders: HashMap::from([("system-recovery-B-2tb", Ok(Some(b_holder.to_string())))]),
+            ..Default::default()
+        };
+        let j = status_json(
+            &cfg,
+            &Ok(None),
+            &host(),
+            "2026-10-21",
+            1_792_614_000,
+            &reads,
+        );
+        assert!(j["drives"][0]["session"].is_null(), "{}", j["drives"][0]);
+        assert_eq!(j["drives"][1]["session"]["by"], format!("other:{b_holder}"));
+    }
+
+    #[test]
     fn an_unreadable_holder_record_is_a_session_error_never_no_session() {
         let cfg = two_mirrors_and_a_primary();
         let mut holders = HashMap::new();

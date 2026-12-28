@@ -5573,6 +5573,47 @@ run_driver session-end A
 check "kept pair, A's holder killed, then A: ended" "$((RC == 0 || RC == 5))" "1"
 has "kept pair, A's holder killed, then A: given back" "$(events)" "virsh detach"
 
+# bd 56lh: the first drive's holder will not stop once the record was handed to
+# the other's: it keeps the lock too, so the record names it again.
+unattended_fixture
+touch "$S/stage.egress.hangs" "$S/holder_ignores_term"
+# shellcheck disable=SC2016 # expanded by run_interrupted's eval, at the signal
+BEFORE_SIG='for ((k = 0; k < 400; k++)); do [[ "$(grep -c . "$S/stages.log" 2>/dev/null)" -ge 2 ]] && break; sleep 0.05; done' \
+    run_interrupted session A B --unattended --mode parallel
+check "kept pair, A's holder will not stop: precondition, the run exits 3" "$RC" "3"
+pid_a="$(holder_pid A)"
+pid_b="$(holder_pid B)"
+printf 'shut off\n' >"$S/states"
+printf 'shut off\n' >"$S/domB/states"
+run_driver session-end A
+check "kept pair, A's holder will not stop: exit 4" "$RC" "4"
+check "kept pair, A's holder will not stop: it still runs" "$(alive "$pid_a")" "alive"
+check "kept pair, A's holder will not stop: the record names it again" "$(head -n 1 "$LOCK")" \
+    "recovery-os VM session system-recovery-A-2tb pid $pid_a"
+kill -KILL "$pid_a" "$pid_b" 2>/dev/null || :
+
+# bd 56lh: a two-drive run's epilogue passes over a kept drive whose recorded
+# holder is gone and names the one that lives. The epilogue on its own: in a
+# whole run the first holder would have to die between two of its last steps.
+fixture
+setsid env STUB="$S" REAL_FLOCK="$REAL_FLOCK" DAS_RECOVERY_VM_TEST_ROOT="$T" \
+    "$T/bin/btrdasd" recovery-os hold-disk --device "$DISK_B" </dev/null >"$S/stray.out" 2>&1 &
+stray=$!
+for ((i = 0; i < 200; i++)); do grep -q '^held ' "$S/stray.out" 2>/dev/null && break; sleep 0.05; done
+mkdir -p "$STATE"
+printf '999999999\n%s\n' "$DISK_A" >"$STATE/system-recovery-A-2tb.holder"
+printf '%s\n%s\n' "$stray" "$DISK_B" >"$STATE/system-recovery-B-2tb.holder"
+RC=0
+# shellcheck disable=SC2016 # expanded by the inner shell
+OUT="$(DAS_RECOVERY_VM_TEST_ROOT="$T" bash -c 'source "$1"
+    PAIR_DONE=true PAIR_KEPT=true PAIR_RCS=(3 3) PAIR_LABELS=(system-recovery-A-2tb system-recovery-B-2tb)
+    (exit 3) || pair_on_exit' _ "$DRIVER" 2>&1)" || RC=$?
+check "epilogue, the first holder gone: the run's status kept" "$RC" "3"
+check "epilogue, the first holder gone: the record names the one that lives" "$(head -n 1 "$LOCK")" \
+    "recovery-os VM session system-recovery-B-2tb pid $stray"
+kill -TERM "$stray" 2>/dev/null || :
+wait "$stray" 2>/dev/null || :
+
 # A live holder WITHOUT the lock open is never named for it: another job
 # holds the lock, its record says who, dead pid or not.
 fixture
