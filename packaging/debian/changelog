@@ -1,3 +1,11 @@
+das-backup-manager (0.7.25.1-1) unstable; urgency=medium
+
+  * The Debian package and the AppImage build again: a false GCC 14 warning no longer fails the GUI's build
+  * The Flatpak release build no longer depends on the runner it gets
+  * No change to how the program behaves; 0.7.25.0 was published without its packages
+
+ -- TheBoscoClub <theboscoclub@users.noreply.github.com>  Tue, 29 Dec 2026 15:45:00 -0600
+
 das-backup-manager (0.7.25.0-1) unstable; urgency=medium
 
   * RAID-1 targets are mounted only through a guard that never mounts degraded with both drives attached; btrdasd raid accept settles a split brain

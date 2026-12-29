@@ -1,5 +1,5 @@
 Name:           das-backup-manager
-Version:        0.7.25.0
+Version:        0.7.25.1
 Release:        1%{?dist}
 Summary:        DAS backup manager with btrbk, SQLite FTS5, KDE GUI
 
@@ -87,6 +87,11 @@ exit 0
 %{_datadir}/fish/vendor_completions.d/btrdasd.fish
 
 %changelog
+* Tue Dec 29 2026 TheBoscoClub <theboscoclub@users.noreply.github.com> - 0.7.25.1-1
+- The Debian package and the AppImage build again: a false GCC 14 warning no longer fails the GUI's build
+- The Flatpak release build no longer depends on the runner it gets
+- No change to how the program behaves; 0.7.25.0 was published without its packages
+
 * Mon Dec 28 2026 TheBoscoClub <theboscoclub@users.noreply.github.com> - 0.7.25.0-1
 - RAID-1 targets are mounted only through a guard that never mounts degraded with both drives attached; btrdasd raid accept settles a split brain
 - A backup no longer waits behind a scrub pass: the pass pauses and resumes; btrdasd scrub pause and scrub resume, also in the GUI

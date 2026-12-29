@@ -1,6 +1,6 @@
 # DAS-Backup-Manager — Installation Guide
 
-**Version**: 0.7.25.0
+**Version**: 0.7.25.1
 
 ## Before You Begin
 
@@ -385,7 +385,7 @@ The GUI's configuration editor shows the file exactly as it is on disk and saves
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `version` | string | the running build's version, the four-part one `btrdasd --version` prints (e.g. `"0.7.25.0"`) | Config format version |
+| `version` | string | the running build's version, the four-part one `btrdasd --version` prints (e.g. `"0.7.25.1"`) | Config format version |
 | `install_prefix` | string | `"/usr/local"` | Binary and script install prefix |
 | `db_path` | string | `"/var/lib/das-backup/backup-index.db"` | SQLite database path |
 | `log_file` | string | `"/var/log/das-backup.log"` | Backup log path |

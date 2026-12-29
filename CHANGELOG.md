@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+## [0.7.25.1] - 2026-12-29
+
+0.7.25.0 was published without its packages; this release carries them. The program itself behaves the same.
+
+### Fixed
+
 - **The Debian package and the AppImage build again** (bd `DAS-Backup-Manager-2kb1.29`): GCC 14 reports a false `maybe-uninitialized` inside Qt's list code, which `-Werror` made fatal, so 0.7.25.0's release build stopped in both; that one warning no longer fails the GUI's build
 
 - **The Flatpak release build no longer depends on the runner it gets** (bd `DAS-Backup-Manager-2kb1.30`): updating the KDE runtime inside the container could fail with `Invalid cross-device link`; flatpak's own directory is now a Docker volume
@@ -2468,7 +2474,8 @@ project rules; binaries are functionally identical.
 - GitHub repo with full security: Dependabot, CodeQL, secret scanning, branch protection
 - GPL-3.0 license (changed to MIT in v0.4.0)
 
-[Unreleased]: https://github.com/TheBoscoClub/DAS-Backup-Manager/compare/v0.7.25.0...HEAD
+[Unreleased]: https://github.com/TheBoscoClub/DAS-Backup-Manager/compare/v0.7.25.1...HEAD
+[0.7.25.1]: https://github.com/TheBoscoClub/DAS-Backup-Manager/compare/v0.7.25.0...v0.7.25.1
 [0.7.25.0]: https://github.com/TheBoscoClub/DAS-Backup-Manager/compare/v0.7.24.0...v0.7.25.0
 [0.7.24.0]: https://github.com/TheBoscoClub/DAS-Backup-Manager/compare/v0.7.23.3...v0.7.24.0
 [0.7.23.3]: https://github.com/TheBoscoClub/DAS-Backup-Manager/compare/v0.7.23.2...v0.7.23.3
